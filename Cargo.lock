@@ -17,7 +17,11 @@ name = "akiba-messages"
 version = "0.1.0"
 dependencies = [
  "akiba-proto",
+ "akiba-store",
+ "postcard",
+ "tempfile",
  "thiserror",
+ "zeroize",
 ]
 
 [[package]]

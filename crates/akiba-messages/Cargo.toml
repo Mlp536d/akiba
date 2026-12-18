@@ -9,4 +9,10 @@ workspace = true
 
 [dependencies]
 akiba-proto = { version = "0.1.0", path = "../akiba-proto" }
+akiba-store = { version = "0.1.0", path = "../akiba-store" }
+postcard = { version = "1.2.0", default-features = false, features = ["alloc"] }
 thiserror = "2.0.21"
+zeroize = "1.9.2"
+
+[dev-dependencies]
+tempfile = "3.27.0"
