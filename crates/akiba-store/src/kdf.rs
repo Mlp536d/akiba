@@ -24,7 +24,22 @@ impl KdfParams {
         t_cost: 3,
         p_cost: 1,
     };
+
+    /// Whether every cost is within the accepted limits. Costs read from a
+    /// profile file are untrusted: check them before deriving a key.
+    pub fn within_limits(&self) -> bool {
+        (1..=MAX_M_COST_KIB).contains(&self.m_cost_kib)
+            && (1..=MAX_T_COST).contains(&self.t_cost)
+            && (1..=MAX_P_COST).contains(&self.p_cost)
+    }
 }
+
+/// Upper limit for the memory cost: 1 GiB.
+pub const MAX_M_COST_KIB: u32 = 1_048_576;
+/// Upper limit for the number of passes.
+pub const MAX_T_COST: u32 = 16;
+/// Upper limit for the number of lanes.
+pub const MAX_P_COST: u32 = 16;
 
 #[derive(Debug, thiserror::Error)]
 pub enum KdfError {

@@ -1,0 +1,255 @@
+//! Encrypted redb store: every value is sealed and every key is a keyed hash.
+
+use crate::kdf::{KdfParams, StoreKeys, derive_master_key};
+use crate::lock::ProfileLock;
+use crate::record::{self, RecordError, Table};
+use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
+use std::fs;
+use std::path::Path;
+use zeroize::Zeroizing;
+
+const META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
+const RECORDS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("r");
+
+const FORMAT_VERSION: u16 = 1;
+const CHECK_KEY: &[u8] = b"check";
+const CHECK_VALUE: &[u8] = b"akiba-check-v1";
+const DB_FILE: &str = "profile.redb";
+
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    #[error("not found")]
+    NotFound,
+    #[error("already exists")]
+    AlreadyExists,
+    #[error("profile is already open")]
+    AlreadyOpen,
+    #[error("wrong password")]
+    WrongPassword,
+    #[error("profile file is corrupted")]
+    Corrupted,
+    #[error("unsupported profile format {0}")]
+    UnsupportedFormat(u16),
+    #[error("record error: {0}")]
+    Record(#[from] RecordError),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("storage backend error: {0}")]
+    Backend(String),
+}
+
+fn backend<E: std::fmt::Display>(e: E) -> StoreError {
+    StoreError::Backend(e.to_string())
+}
+
+/// One write of a batch.
+#[derive(Clone, Copy, Debug)]
+pub enum WriteOp<'a> {
+    Put(Table, &'a [u8], &'a [u8]),
+    Delete(Table, &'a [u8]),
+}
+
+/// An open profile database. Fields drop in order: the database closes
+/// before the lock is released.
+pub struct EncryptedStore {
+    db: Database,
+    keys: StoreKeys,
+    _lock: ProfileLock,
+}
+
+impl std::fmt::Debug for EncryptedStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("EncryptedStore { .. }")
+    }
+}
+
+impl EncryptedStore {
+    /// Creates a new profile database in `dir` (created if missing).
+    pub fn create(
+        dir: &Path,
+        password: &[u8],
+        params: KdfParams,
+    ) -> Result<EncryptedStore, StoreError> {
+        debug_assert!(params.within_limits());
+        fs::create_dir_all(dir)?;
+        let lock = ProfileLock::acquire(dir)?;
+        let path = dir.join(DB_FILE);
+        if path.exists() {
+            return Err(StoreError::AlreadyExists);
+        }
+        let mut salt = [0u8; 16];
+        getrandom::fill(&mut salt).map_err(backend)?;
+        let master = derive_master_key(password, &salt, &params).map_err(backend)?;
+        let keys = StoreKeys::from_master(&master);
+        drop(master);
+
+        let db = Database::create(&path).map_err(backend)?;
+        let sealed = record::seal(&keys, Table::Check, CHECK_KEY, CHECK_VALUE)?;
+        let rkey = record::record_key(&keys, Table::Check, CHECK_KEY);
+        let mut kdf = Vec::with_capacity(12);
+        kdf.extend_from_slice(&params.m_cost_kib.to_le_bytes());
+        kdf.extend_from_slice(&params.t_cost.to_le_bytes());
+        kdf.extend_from_slice(&params.p_cost.to_le_bytes());
+        let tx = db.begin_write().map_err(backend)?;
+        {
+            let mut meta = tx.open_table(META).map_err(backend)?;
+            meta.insert("format", FORMAT_VERSION.to_le_bytes().as_slice())
+                .map_err(backend)?;
+            meta.insert("salt", salt.as_slice()).map_err(backend)?;
+            meta.insert("kdf", kdf.as_slice()).map_err(backend)?;
+            let mut records = tx.open_table(RECORDS).map_err(backend)?;
+            records
+                .insert(rkey.as_slice(), sealed.as_slice())
+                .map_err(backend)?;
+        }
+        tx.commit().map_err(backend)?;
+        Ok(EncryptedStore {
+            db,
+            keys,
+            _lock: lock,
+        })
+    }
+
+    /// Opens an existing profile database.
+    pub fn open(dir: &Path, password: &[u8]) -> Result<EncryptedStore, StoreError> {
+        let path = dir.join(DB_FILE);
+        if !path.exists() {
+            return Err(StoreError::NotFound);
+        }
+        let lock = ProfileLock::acquire(dir)?;
+        let db = Database::open(&path).map_err(|_| StoreError::Corrupted)?;
+        let (salt, params) = read_meta(&db)?;
+        // The stored costs are unauthenticated: bound them before deriving.
+        if !params.within_limits() {
+            return Err(StoreError::Corrupted);
+        }
+        let master =
+            derive_master_key(password, &salt, &params).map_err(|_| StoreError::Corrupted)?;
+        let keys = StoreKeys::from_master(&master);
+        drop(master);
+
+        let rkey = record::record_key(&keys, Table::Check, CHECK_KEY);
+        let sealed = {
+            let tx = db.begin_read().map_err(|_| StoreError::Corrupted)?;
+            let records = tx.open_table(RECORDS).map_err(|_| StoreError::Corrupted)?;
+            let value = records
+                .get(rkey.as_slice())
+                .map_err(|_| StoreError::Corrupted)?;
+            match value {
+                Some(v) => v.value().to_vec(),
+                // The record key is keyed by the password: a wrong password
+                // looks up a key that does not exist.
+                None => return Err(StoreError::WrongPassword),
+            }
+        };
+        match record::open(&keys, Table::Check, CHECK_KEY, &sealed) {
+            Ok(v) if v.as_slice() == CHECK_VALUE => {}
+            _ => return Err(StoreError::WrongPassword),
+        }
+        Ok(EncryptedStore {
+            db,
+            keys,
+            _lock: lock,
+        })
+    }
+
+    pub fn put(&self, table: Table, key: &[u8], value: &[u8]) -> Result<(), StoreError> {
+        self.write_batch(&[WriteOp::Put(table, key, value)])
+    }
+
+    pub fn get(&self, table: Table, key: &[u8]) -> Result<Option<Zeroizing<Vec<u8>>>, StoreError> {
+        let rkey = record::record_key(&self.keys, table, key);
+        let tx = self.db.begin_read().map_err(backend)?;
+        let records = tx.open_table(RECORDS).map_err(backend)?;
+        let Some(guard) = records.get(rkey.as_slice()).map_err(backend)? else {
+            return Ok(None);
+        };
+        Ok(Some(record::open(&self.keys, table, key, guard.value())?))
+    }
+
+    /// Returns whether a record was removed.
+    pub fn delete(&self, table: Table, key: &[u8]) -> Result<bool, StoreError> {
+        let rkey = record::record_key(&self.keys, table, key);
+        let tx = self.db.begin_write().map_err(backend)?;
+        let existed = {
+            let mut records = tx.open_table(RECORDS).map_err(backend)?;
+            let removed = records.remove(rkey.as_slice()).map_err(backend)?;
+            removed.is_some()
+        };
+        tx.commit().map_err(backend)?;
+        Ok(existed)
+    }
+
+    /// Applies all operations in one transaction, in order.
+    pub fn write_batch(&self, ops: &[WriteOp<'_>]) -> Result<(), StoreError> {
+        // Seal everything first so a record error aborts before any write.
+        let mut prepared = Vec::with_capacity(ops.len());
+        for op in ops {
+            match *op {
+                WriteOp::Put(table, key, value) => {
+                    let rkey = record::record_key(&self.keys, table, key);
+                    let sealed = record::seal(&self.keys, table, key, value)?;
+                    prepared.push((rkey, Some(sealed)));
+                }
+                WriteOp::Delete(table, key) => {
+                    prepared.push((record::record_key(&self.keys, table, key), None));
+                }
+            }
+        }
+        let tx = self.db.begin_write().map_err(backend)?;
+        {
+            let mut records = tx.open_table(RECORDS).map_err(backend)?;
+            for (rkey, sealed) in &prepared {
+                match sealed {
+                    Some(s) => {
+                        records
+                            .insert(rkey.as_slice(), s.as_slice())
+                            .map_err(backend)?;
+                    }
+                    None => {
+                        records.remove(rkey.as_slice()).map_err(backend)?;
+                    }
+                }
+            }
+        }
+        tx.commit().map_err(backend)?;
+        Ok(())
+    }
+}
+
+/// Reads and strictly parses `meta`. Any damage is `Corrupted`.
+fn read_meta(db: &Database) -> Result<([u8; 16], KdfParams), StoreError> {
+    fn bad<E>(_: E) -> StoreError {
+        StoreError::Corrupted
+    }
+    let tx = db.begin_read().map_err(bad)?;
+    let meta = tx.open_table(META).map_err(bad)?;
+    let fetch = |name: &str| -> Result<Vec<u8>, StoreError> {
+        match meta.get(name).map_err(bad)? {
+            Some(v) => Ok(v.value().to_vec()),
+            None => Err(StoreError::Corrupted),
+        }
+    };
+    let format: [u8; 2] = fetch("format")?
+        .try_into()
+        .map_err(|_| StoreError::Corrupted)?;
+    let format = u16::from_le_bytes(format);
+    if format != FORMAT_VERSION {
+        return Err(StoreError::UnsupportedFormat(format));
+    }
+    let salt: [u8; 16] = fetch("salt")?
+        .try_into()
+        .map_err(|_| StoreError::Corrupted)?;
+    let kdf: [u8; 12] = fetch("kdf")?
+        .try_into()
+        .map_err(|_| StoreError::Corrupted)?;
+    let word = |i: usize| u32::from_le_bytes([kdf[i], kdf[i + 1], kdf[i + 2], kdf[i + 3]]);
+    Ok((
+        salt,
+        KdfParams {
+            m_cost_kib: word(0),
+            t_cost: word(4),
+            p_cost: word(8),
+        },
+    ))
+}

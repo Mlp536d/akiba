@@ -16,3 +16,5 @@ Une ligne par crate ajoutée, avec sa justification (règle : pas de nouvelle d�
 | hkdf | Sous-clés du profil (HKDF-SHA256) | Bibliothèque RustCrypto, une sous-clé par usage (chiffrement, index) | 0009 |
 | hmac | Clés d'enregistrement (HMAC-SHA256) | Bibliothèque RustCrypto, identifiants illisibles dans le fichier ; `zeroize` activée | 0009 |
 | chacha20poly1305 | Chiffrement des enregistrements (XChaCha20-Poly1305) | Bibliothèque RustCrypto (audit NCC Group de 2020 sur la version de l'époque), nonce aléatoire de 24 octets ; `zeroize` activée | 0009 |
+| redb | Base locale du profil | Base clé-valeur embarquée en Rust pur, transactionnelle ; ne voit que des clés opaques et des valeurs scellées | 0009 |
+| tempfile | Tests (développement) | Dossiers temporaires pour les tests de la base ; dépendance de développement seulement | - |

@@ -2,4 +2,6 @@
 //! sealed, padded records.
 
 pub mod kdf;
+pub mod lock;
 pub mod record;
+pub mod store;
