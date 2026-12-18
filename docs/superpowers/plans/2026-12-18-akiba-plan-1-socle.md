@@ -61,7 +61,7 @@ git commit -m "docs: project framing, approved design and ADRs"
 
 ---
 
-### Tâche 1 : Workspace, lints, CI, registre des dépendances
+### Task 1: Workspace, lints, CI, registre des dépendances
 
 **Fichiers :**
 - Créer : `Cargo.toml`, `rust-toolchain.toml`, `deny.toml`, `.github/workflows/ci.yml`, `docs/dependances.md`
@@ -93,7 +93,7 @@ git rm -q src/.gitkeep tests/.gitkeep
 git commit -m "build: cargo workspace, lints, CI and dependency policy"
 ```
 
-### Tâche 2 : Identité, empreinte courte, pseudo
+### Task 2: Identité, empreinte courte, pseudo
 
 **Fichiers :**
 - Créer : `crates/akiba-proto/src/identity.rs`
@@ -210,7 +210,7 @@ git add crates/akiba-proto docs/dependances.md Cargo.lock
 git commit -m "feat(proto): identity keys, short fingerprint and nick rules"
 ```
 
-### Tâche 3 : Message signé par son auteur et format binaire
+### Task 3: Message signé par son auteur et format binaire
 
 **Fichiers :**
 - Créer : `crates/akiba-proto/src/message.rs`, `crates/akiba-proto/src/wire.rs`
@@ -340,7 +340,7 @@ git add crates/akiba-proto docs/dependances.md Cargo.lock
 git commit -m "feat(proto): author-signed messages and bounded binary format"
 ```
 
-### Tâche 4 : Clés du profil et scellement des enregistrements
+### Task 4: Clés du profil et scellement des enregistrements
 
 **Fichiers :**
 - Créer : `crates/akiba-store/src/kdf.rs`, `crates/akiba-store/src/record.rs`
@@ -466,7 +466,7 @@ git add crates/akiba-store docs/dependances.md docs/decisions/0009-stockage-redb
 git commit -m "feat(store): profile key derivation and sealed padded records"
 ```
 
-### Tâche 5 : Base chiffrée redb et verrou d'instance
+### Task 5: Base chiffrée redb et verrou d'instance
 
 **Fichiers :**
 - Créer : `crates/akiba-store/src/store.rs`, `crates/akiba-store/src/lock.rs`
@@ -603,7 +603,7 @@ git add crates/akiba-store docs/dependances.md Cargo.lock
 git commit -m "feat(store): encrypted redb store with single-instance lock"
 ```
 
-### Tâche 6 : Profil local
+### Task 6: Profil local
 
 **Fichiers :**
 - Créer : `crates/akiba-store/src/profile.rs`
@@ -684,7 +684,7 @@ git add crates/akiba-store Cargo.lock
 git commit -m "feat(store): password-protected local profile"
 ```
 
-### Tâche 7 : Horloge et messages éphémères en mémoire
+### Task 7: Horloge et messages éphémères en mémoire
 
 **Fichiers :**
 - Créer : `crates/akiba-messages/src/clock.rs`, `crates/akiba-messages/src/ephemeral.rs`
@@ -818,7 +818,7 @@ git add crates/akiba-messages Cargo.lock
 git commit -m "feat(messages): in-memory ephemeral store with 12h lifetime"
 ```
 
-### Tâche 8 : Journal des messages permanents
+### Task 8: Journal des messages permanents
 
 **Fichiers :**
 - Créer : `crates/akiba-messages/src/permanent.rs`
