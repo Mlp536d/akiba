@@ -12,6 +12,7 @@ const META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
 const RECORDS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("r");
 
 const FORMAT_VERSION: u16 = 1;
+const CHECK_NAME: &str = "check";
 const CHECK_KEY: &[u8] = b"check";
 const CHECK_VALUE: &[u8] = b"akiba-check-v1";
 const DB_FILE: &str = "profile.redb";
@@ -84,8 +85,9 @@ impl EncryptedStore {
         drop(master);
 
         let db = Database::create(&path).map_err(backend)?;
+        // The check record lives in `meta` under a plaintext key, so its
+        // absence is detectable without the password (unlike records in `r`).
         let sealed = record::seal(&keys, Table::Check, CHECK_KEY, CHECK_VALUE)?;
-        let rkey = record::record_key(&keys, Table::Check, CHECK_KEY);
         let mut kdf = Vec::with_capacity(12);
         kdf.extend_from_slice(&params.m_cost_kib.to_le_bytes());
         kdf.extend_from_slice(&params.t_cost.to_le_bytes());
@@ -97,10 +99,10 @@ impl EncryptedStore {
                 .map_err(backend)?;
             meta.insert("salt", salt.as_slice()).map_err(backend)?;
             meta.insert("kdf", kdf.as_slice()).map_err(backend)?;
-            let mut records = tx.open_table(RECORDS).map_err(backend)?;
-            records
-                .insert(rkey.as_slice(), sealed.as_slice())
+            meta.insert(CHECK_NAME, sealed.as_slice())
                 .map_err(backend)?;
+            // Create the records table so reads never hit a missing table.
+            tx.open_table(RECORDS).map_err(backend)?;
         }
         tx.commit().map_err(backend)?;
         Ok(EncryptedStore {
@@ -118,7 +120,7 @@ impl EncryptedStore {
         }
         let lock = ProfileLock::acquire(dir)?;
         let db = Database::open(&path).map_err(|_| StoreError::Corrupted)?;
-        let (salt, params) = read_meta(&db)?;
+        let (salt, params, check) = read_meta(&db)?;
         // The stored costs are unauthenticated: bound them before deriving.
         if !params.within_limits() {
             return Err(StoreError::Corrupted);
@@ -128,23 +130,10 @@ impl EncryptedStore {
         let keys = StoreKeys::from_master(&master);
         drop(master);
 
-        let rkey = record::record_key(&keys, Table::Check, CHECK_KEY);
-        let sealed = {
-            let tx = db.begin_read().map_err(|_| StoreError::Corrupted)?;
-            let records = tx.open_table(RECORDS).map_err(|_| StoreError::Corrupted)?;
-            let value = records
-                .get(rkey.as_slice())
-                .map_err(|_| StoreError::Corrupted)?;
-            match value {
-                Some(v) => v.value().to_vec(),
-                // The record key is keyed by the password: a wrong password
-                // looks up a key that does not exist.
-                None => return Err(StoreError::WrongPassword),
-            }
-        };
-        match record::open(&keys, Table::Check, CHECK_KEY, &sealed) {
+        match record::open(&keys, Table::Check, CHECK_KEY, &check) {
             Ok(v) if v.as_slice() == CHECK_VALUE => {}
-            _ => return Err(StoreError::WrongPassword),
+            Ok(_) => return Err(StoreError::Corrupted),
+            Err(_) => return Err(StoreError::WrongPassword),
         }
         Ok(EncryptedStore {
             db,
@@ -218,7 +207,7 @@ impl EncryptedStore {
 }
 
 /// Reads and strictly parses `meta`. Any damage is `Corrupted`.
-fn read_meta(db: &Database) -> Result<([u8; 16], KdfParams), StoreError> {
+fn read_meta(db: &Database) -> Result<([u8; 16], KdfParams, Vec<u8>), StoreError> {
     fn bad<E>(_: E) -> StoreError {
         StoreError::Corrupted
     }
@@ -243,6 +232,7 @@ fn read_meta(db: &Database) -> Result<([u8; 16], KdfParams), StoreError> {
     let kdf: [u8; 12] = fetch("kdf")?
         .try_into()
         .map_err(|_| StoreError::Corrupted)?;
+    let check = fetch(CHECK_NAME)?;
     let word = |i: usize| u32::from_le_bytes([kdf[i], kdf[i + 1], kdf[i + 2], kdf[i + 3]]);
     Ok((
         salt,
@@ -251,5 +241,6 @@ fn read_meta(db: &Database) -> Result<([u8; 16], KdfParams), StoreError> {
             t_cost: word(4),
             p_cost: word(8),
         },
+        check,
     ))
 }

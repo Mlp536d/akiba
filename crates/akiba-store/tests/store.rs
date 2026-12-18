@@ -167,3 +167,24 @@ fn absurd_stored_kdf_params_are_corrupted_quickly() {
     ));
     assert!(start.elapsed() < std::time::Duration::from_secs(2));
 }
+
+#[test]
+fn missing_check_row_is_corrupted() {
+    use redb::{Database, TableDefinition};
+    let dir = tempfile::tempdir().unwrap();
+    drop(EncryptedStore::create(dir.path(), PW, FAST).unwrap());
+    {
+        let db = Database::open(dir.path().join("profile.redb")).unwrap();
+        let tx = db.begin_write().unwrap();
+        {
+            let meta: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
+            let mut t = tx.open_table(meta).unwrap();
+            assert!(t.remove("check").unwrap().is_some());
+        }
+        tx.commit().unwrap();
+    }
+    assert!(matches!(
+        EncryptedStore::open(dir.path(), PW),
+        Err(StoreError::Corrupted)
+    ));
+}
