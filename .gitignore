@@ -1,0 +1,14 @@
+# Rust
+/target/
+**/target/
+
+# Configuration locale
+.env
+
+# Divers
+*.log
+.DS_Store
+Thumbs.db
+
+# Maquettes de conception
+.superpowers/

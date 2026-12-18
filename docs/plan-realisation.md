@@ -1,0 +1,90 @@
+# Plan de réalisation - Akiba
+
+Suivi d'avancement : cocher au fur et à mesure. Chaque étape se termine par une vérification (tests ou mesure).
+
+**Ordre retenu** : les contacts par phrase et les salons privés viennent avant le lobby et les salons publics. Ce sont les parties les plus exposées (spam, amorçage), et il vaut mieux les ajouter sur une base solide.
+
+## Phase de conception (avant le code)
+
+- [x] Cadrage (`docs/cadrage.md`, `docs/securite.md`, ADR 0001 à 0006)
+- [x] **superpowers:brainstorming** : 12 points ouverts tranchés, maquettes validées, [conception validée](superpowers/specs/2026-12-18-akiba-conception.md) le 18/12/2026, ADR 0007 à 0012
+- [ ] **superpowers:writing-plans** : un plan par phase, voir la [feuille de route](superpowers/plans/2026-12-18-akiba-feuille-de-route.md). Plans 0 (spikes) et 1 (socle) rédigés, les suivants à la fin de chaque phase
+
+## Phase 0 - Spikes (preuves de concept jetables)
+
+- [ ] **Spike Tor** (ADR 0002, 0011) :
+  - deux nœuds hébergent chacun un service onion avec arti et échangent des messages, sur Windows, macOS et Linux ;
+  - « restricted discovery » : fonctionnement et nombre maximal de clés autorisées ;
+  - vanguards, ponts avec lyrebird ;
+  - mesurer la latence, le débit, la fiabilité au démarrage et le nombre de connexions onion simultanées tenables ;
+  - évaluer `tor-interface` face à un trait maison.
+- [ ] **Spike MLS** (ADR 0003, 0008) : groupe de 3 avec OpenMLS et la suite X-Wing. Création, ajout, retrait, renouvellement des clés, validations simultanées, validation par un simple membre.
+- [ ] **Spike interface Slint** (ADR 0007) : BM Biscuit nette à 27, 36, 45 et 54 px, liste de 10 000 messages fluide, paliers selon la largeur, saisie avec accents et méthodes de saisie, copie de texte, accessibilité, paquets sur les 3 OS.
+- [ ] **Spike stockage** (ADR 0009) : intégré au plan 1 (tâches 4 et 5), où la base chiffrée est construite pour de vrai avec les mêmes tests.
+
+## Phase 1 - Socle
+
+- [ ] Workspace Cargo, CI (clippy, fmt, tests, audit, deny)
+- [ ] Profil local : mot de passe, Argon2id, base redb chiffrée, identité durable, empreinte courte
+- [ ] Messages éphémères en mémoire avec durée de vie de 12 h (test avec horloge simulée), et messages permanents chiffrés sur disque, signature interne de l'auteur
+
+## Phase 2 - Contacts et conversations privées
+
+- [ ] Contact par phrase code : 6 mots, Argon2id, service onion temporaire, code de vérification, usage unique, expiration, annulation
+- [ ] Service onion privé avec « restricted discovery », autorisations des contacts
+- [ ] Conversations privées entre deux contacts (MLS à 2), éphémères ou permanentes
+
+## Phase 3 - Salons privés
+
+- [ ] Création, owner, `/op` et `/deop`, `/invite pseudo`, `/invite` avec phrase et confirmation, `/kick`, `/ban`, `/unban`, `/topic`, `/part`, `/owner`
+- [ ] Réglages du owner : « Ephemeral only », « History for new members »
+- [ ] Validation par n'importe quel membre, règle d'ordre (owner, modérateur le plus ancien, plus petite empreinte) et tests de conflit
+- [ ] Départ du owner : transmission, repli sur le modérateur le plus ancien, salon sans owner
+
+## Phase 4 - Mesh
+
+- [ ] Gossip à 6 voisins par salon, déduplication, sujet opaque pour les salons privés
+- [ ] Vérifications avant relais : signature, preuve de travail, limite de débit, bannis
+- [ ] Rattrapage par échange de résumés (éphémère de moins de 12 h, historique permanent)
+- [ ] Banc de test simulé à 20, 200 et 2 000 nœuds, test « salon privé invisible »
+
+## Phase 5 - Lobby et salons publics
+
+- [ ] Nœuds d'amorçage, service public renouvelé à chaque session, saisie manuelle d'une adresse de pair
+- [ ] Clé du owner du lobby (hors ligne), modérateurs du lobby
+- [ ] Salons publics : création, messages et opérations signés, annuaire (`/list`, `/join #nom [empreinte]`), retrait de l'annuaire
+- [ ] Présence, discussion publique éphémère dans le lobby
+- [ ] Demandes de contact par consentement (HPKE hybride), preuves de travail, `/ignore`
+
+## Phase 6 - Médias
+
+- [ ] Ré-encodage JPEG, PNG et WebP, limites d'octets et de pixels
+- [ ] Annonce dans le salon, puis téléchargement à la demande en essaim
+- [ ] Test : 0 métadonnée restante (exiftool)
+
+## Phase 7 - Capacité
+
+- [ ] Test de la machine (processeur, RAM, disque) et débit observé
+- [ ] Estimation affichée localement, comparée au banc de test (écart de 30 % au plus)
+
+## Phase 8 - Interface (Slint)
+
+- [ ] Écrans des maquettes validées (`docs/maquettes/`), en anglais, fenêtre adaptative (paliers 900, 1280 et 1680 px, largeur minimale 640 px)
+- [ ] Commandes IRC (conception, section 5.11), distinction éphémère / permanent visible sans la couleur, accessibilité clavier et contraste
+- [ ] Fenêtre « About » avec la mention « Made with Slint »
+
+## Phase 9 - Livraison au porteur et à ses proches (ADR 0012)
+
+- [ ] Binaires pour les 3 OS, sans signature payante, notice d'installation (Gatekeeper, SmartScreen)
+- [ ] Annonce de version signée par la clé du owner du lobby, avec les empreintes SHA-256
+- [ ] Revue de sécurité externe avant toute ouverture à des inconnus
+
+## Méthode (relais superpowers)
+
+1. **superpowers:brainstorming** : fait.
+2. **superpowers:writing-plans** : plan d'implémentation.
+3. **superpowers:using-git-worktrees** : espace isolé (dépôt git à initialiser à ce moment-là).
+4. **superpowers:test-driven-development**, ou **superpowers:subagent-driven-development** pour les tâches indépendantes.
+5. **superpowers:systematic-debugging** dès qu'un test échoue.
+6. **superpowers:verification-before-completion** avant de déclarer une étape finie.
+7. **superpowers:requesting-code-review**, puis **superpowers:finishing-a-development-branch**.

@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<title>Akiba - maquette 2 : version sombre, invitation, annuaire</title>
+<style>
+  body { margin: 0; padding: 24px; background: #f3f2ee; color: #222; font: 15px/1.5 system-ui, "Segoe UI", sans-serif; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  .sub { color: #555; margin: 0 0 20px; max-width: 75ch; }
+  h2 { font-size: 16px; margin: 30px 0 6px; }
+  .note { color: #444; margin: 0 0 10px; font-size: 14px; max-width: 80ch; }
+  ul.look { max-width: 80ch; padding-left: 20px; font-size: 14px; }
+  ul.look li { margin-bottom: 4px; }
+
+  /* Thème sombre de l'app */
+  .b { background: #16181a; color: #d8d6cf; font: 13px/1.5 Consolas, "Cascadia Mono", "JetBrains Mono", monospace; border: 1px solid #555; }
+  .dim { color: #8f8d86; }
+  .hi { color: #f0c674; }
+
+  /* Fenêtre principale */
+  .win { display: grid; grid-template-columns: 170px 1fr 140px; grid-template-rows: auto 1fr auto auto; height: 430px; overflow: hidden; min-width: 700px; }
+  .side { grid-row: 1 / 4; padding: 8px 0; overflow: hidden; background: #1d2023; border-right: 1px solid #2c3034; }
+  .side .grp { font-size: 11px; letter-spacing: .06em; text-transform: uppercase; padding: 8px 12px 2px; color: #8f8d86; }
+  .side .it { display: flex; justify-content: space-between; padding: 2px 12px; }
+  .side .it .n { color: #8f8d86; font-size: 12px; }
+  .side .it .u { font-weight: 700; font-size: 12px; }
+  .side .sel { background: #2e3338; color: #f0c674; }
+  .side .add { padding: 10px 12px 0; font-size: 13px; text-decoration: underline; }
+  .top { grid-column: 2 / 4; display: flex; justify-content: space-between; align-items: baseline; padding: 6px 12px; border-bottom: 1px solid #2c3034; }
+  .top b { margin-right: 8px; }
+  .msgs { grid-column: 2; padding: 6px 0; overflow: hidden; }
+  .row { display: grid; grid-template-columns: 74px 44px 74px 1fr; gap: 6px; padding: 2px 12px; align-items: baseline; }
+  .row .ts { color: #8f8d86; font-size: 12px; }
+  .row .nick { text-align: right; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .row.sys .txt { font-style: italic; color: #b5b3ac; }
+  .eph { font-size: 11px; color: #a9a7a0; white-space: nowrap; }
+  .perm { font-size: 10px; font-weight: 700; letter-spacing: .05em; border: 1.5px solid currentColor; padding: 0 4px; justify-self: start; color: #f0c674; }
+  .img { display: inline-flex; gap: 10px; align-items: baseline; border: 1px solid currentColor; padding: 2px 8px; font-size: 13px; }
+  .mem { grid-column: 3; padding: 6px 10px; overflow: hidden; font-size: 13px; border-left: 1px solid #2c3034; }
+  .mem .grp { font-size: 11px; letter-spacing: .06em; text-transform: uppercase; color: #8f8d86; margin-top: 6px; }
+  .input { grid-column: 2 / 4; display: flex; gap: 8px; padding: 8px 12px; align-items: center; border-top: 1px solid #2c3034; }
+  .mode { font-size: 13px; padding: 4px 8px; border: 1.5px solid currentColor; white-space: nowrap; color: #f0c674; }
+  .field { flex: 1; padding: 5px 8px; color: #8f8d86; font-size: 13px; border: 1px solid #3a3f44; background: #111315; }
+  .status { grid-column: 1 / 4; display: flex; gap: 18px; padding: 4px 12px; font-size: 12px; background: #1d2023; border-top: 1px solid #2c3034; color: #a9a7a0; }
+
+  /* Invitation par phrase */
+  .split { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  @media (max-width: 900px) { .split { grid-template-columns: 1fr; } }
+  .who { font: 600 13px system-ui, "Segoe UI", sans-serif; color: #444; margin: 0 0 4px; }
+  .panel { padding: 14px 16px; }
+  .panel h3 { font-size: 14px; margin: 0 0 10px; color: #f0c674; font-weight: 700; }
+  .phrase { display: flex; flex-wrap: wrap; gap: 8px; margin: 6px 0 10px; }
+  .phrase span { border: 1px solid #4a4f55; padding: 3px 8px; font-size: 15px; }
+  .code { font-size: 24px; letter-spacing: .12em; margin: 6px 0 10px; color: #f0c674; }
+  .btns { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 8px; }
+  .btn { border: 1.5px solid #d8d6cf; padding: 4px 10px; }
+  .btn.main { border-color: #f0c674; color: #f0c674; font-weight: 700; }
+  hr.sep { border: 0; border-top: 1px dashed #3a3f44; margin: 14px 0; }
+  .inputbox { border: 1px solid #3a3f44; background: #111315; padding: 6px 8px; margin: 6px 0 10px; }
+  .ok { margin-top: 12px; padding: 8px 16px; }
+
+  /* Annuaire */
+  table.dir { border-collapse: collapse; width: 100%; }
+  table.dir th { text-align: left; font-weight: 400; font-size: 11px; letter-spacing: .06em; text-transform: uppercase; color: #8f8d86; padding: 4px 10px; border-bottom: 1px solid #2c3034; }
+  table.dir td { padding: 4px 10px; border-bottom: 1px solid #22262a; }
+  table.dir tr.same td { background: #1f2326; }
+  .fp { color: #8f8d86; }
+</style>
+</head>
+<body>
+
+<h1>Maquette 2 : version sombre, invitation par phrase, annuaire</h1>
+<p class="sub">Ambiance B retenue. Les pseudos sont inventés. Le texte de l'app est en anglais, et le contenu est fictif.</p>
+
+<h2>1. Fenêtre principale</h2>
+<p class="note">Seul changement : la colonne de gauche ne montre que les salons privés dont tu es membre. Un salon privé n'apparaît nulle part ailleurs.</p>
+<div class="b win">
+  <div class="side">
+    <div class="grp">Lobby</div>
+    <div class="it"><span>#lobby</span><span class="n">214</span></div>
+    <div class="grp">Public rooms</div>
+    <div class="it"><span>#rust-fr</span><span class="n">38</span></div>
+    <div class="it"><span>#tor-help</span><span class="n">12</span></div>
+    <div class="grp">My private rooms</div>
+    <div class="it sel"><span>#akiba-dev</span><span class="n">6</span></div>
+    <div class="it"><span>#family</span><span class="u">2 new</span></div>
+    <div class="grp">Direct</div>
+    <div class="it"><span>kenji</span><span></span></div>
+    <div class="it"><span>lina</span><span class="u">1 new</span></div>
+    <div class="add">Join or create a room</div>
+  </div>
+  <div class="top"><span><b>#akiba-dev</b>private room · 6 members · topic: spike results</span><span>Room settings</span></div>
+  <div class="msgs">
+    <div class="row"><span class="eph">EPH 11h50</span><span class="ts">13:58</span><span class="nick">kenji</span><span>pushed the onion spike results, p95 is around 3.1 s</span></div>
+    <div class="row"><span class="perm">PERM</span><span class="ts">14:01</span><span class="nick">lina</span><span>Decision: we keep arti, bridges only through lyrebird</span></div>
+    <div class="row"><span class="eph">EPH 11h54</span><span class="ts">14:02</span><span class="nick">noor</span><span>nice</span></div>
+    <div class="row sys"><span></span><span class="ts">14:03</span><span class="nick">*</span><span class="txt">sam joined with a passphrase from kenji (code verified)</span></div>
+    <div class="row"><span class="eph">EPH 11h57</span><span class="ts">14:05</span><span class="nick">sam</span><span>hi all</span></div>
+    <div class="row"><span class="perm">PERM</span><span class="ts">14:06</span><span class="nick">kenji</span><span><span class="img">image · tor-latency.png · 412 KB · metadata removed <u>Download</u></span></span></div>
+    <div class="row sys"><span class="eph">EPH 11h59</span><span class="ts">14:07</span><span class="nick">*</span><span class="txt">lina waves</span></div>
+  </div>
+  <div class="mem">
+    <div class="grp">Owner</div><div>~orin</div>
+    <div class="grp">Moderators</div><div>@kenji</div><div>@lina</div>
+    <div class="grp">Members</div><div>noor</div><div>sam</div><div>yuki</div>
+  </div>
+  <div class="input"><span class="mode">Ephemeral · 12h ▾</span><span class="field">Message #akiba-dev · Enter to send · /perm to keep</span></div>
+  <div class="status"><span>Tor: connected</span><span>Onion service: up</span><span>Peers: 5</span><span>Capacity here: about 180 members</span><span>Profile: unlocked</span></div>
+</div>
+
+<h2>2. Faire entrer quelqu'un avec une phrase</h2>
+<p class="note">Un modérateur tape <code>/invite</code> dans #akiba-dev. La personne invitée n'est pas encore son contact.</p>
+<div class="split">
+  <div>
+    <p class="who">Côté modérateur (kenji)</p>
+    <div class="b panel">
+      <h3>Invite to #akiba-dev</h3>
+      <div class="dim">Passphrase · single use · expires in 59:12</div>
+      <div class="phrase"><span>orbit</span><span>velvet</span><span>candle</span><span>minor</span><span>tiger</span><span>glide</span></div>
+      <div class="dim">Give it in person or through another channel. Never post it in a room.</div>
+      <div class="btns"><span class="btn">Copy</span><span class="btn">Cancel invitation</span></div>
+      <hr class="sep">
+      <div>Someone used this passphrase.</div>
+      <div class="dim">Compare this code with them, out loud or on a call:</div>
+      <div class="code">4821 · 0736</div>
+      <div class="btns"><span class="btn main">It matches, let them in</span><span class="btn">It doesn't match</span></div>
+    </div>
+  </div>
+  <div>
+    <p class="who">Côté personne invitée (sam)</p>
+    <div class="b panel">
+      <h3>Join with a passphrase</h3>
+      <div class="inputbox">orbit velvet candle minor tiger glide</div>
+      <div class="dim">Connecting through Tor... done</div>
+      <hr class="sep">
+      <div class="dim">Compare this code with the person who invited you:</div>
+      <div class="code">4821 · 0736</div>
+      <div>Waiting for kenji to confirm...</div>
+    </div>
+  </div>
+</div>
+<div class="b ok">You joined <span class="hi">#akiba-dev</span>. kenji is now one of your contacts.</div>
+
+<h2>3. Trouver un salon public : /list</h2>
+<p class="note">Deux salons peuvent porter le même nom. On les distingue par le owner et une empreinte courte de sa clé.</p>
+<div class="b panel">
+  <div class="dim">/list · public rooms announced in the lobby · 4 rooms</div>
+  <table class="dir">
+    <tr><th>Room</th><th>Present</th><th>Topic</th><th>Owner</th></tr>
+    <tr><td>#rust-fr</td><td>38</td><td>Rust en français</td><td>~vexo <span class="fp">a3f9 21c0</span></td></tr>
+    <tr class="same"><td>#rust-fr</td><td>3</td><td>new rust room</td><td>~zed <span class="fp">19be 77d2</span></td></tr>
+    <tr><td>#tor-help</td><td>12</td><td>Tor setup help</td><td>~kito <span class="fp">77c1 0a4e</span></td></tr>
+    <tr><td>#music</td><td>9</td><td>late night playlists</td><td>~ren <span class="fp">5be0 c3a1</span></td></tr>
+  </table>
+  <div class="dim" style="margin-top:8px">Click a room, or type /join #rust-fr a3f9</div>
+</div>
+
+<h2>À regarder</h2>
+<ul class="look">
+  <li><b>Phrase</b> : 6 mots affichés séparément, avec le compte à rebours d'expiration. Le modérateur peut l'annuler.</li>
+  <li><b>Code de vérification</b> : 8 chiffres, affichés des deux côtés. Seul le modérateur confirme, puisque c'est lui qui ajoute la personne au salon.</li>
+  <li><b>Après l'entrée</b> : la personne devient contact de celui qui l'a invitée, et le salon affiche « joined with a passphrase from kenji (code verified) ».</li>
+  <li><b>Annuaire</b> : les salons privés n'y apparaissent jamais.</li>
+</ul>
+
+</body>
+</html>

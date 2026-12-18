@@ -1,0 +1,140 @@
+# Sécurité d'Akiba - modèle de menaces et mesures
+
+Date : 18/12/2026 (version 3, alignée sur la [conception validée](superpowers/specs/2026-12-18-akiba-conception.md)). Complète la section 4 de [cadrage.md](cadrage.md).
+
+## Actifs à protéger
+
+1. **Contenu** des salons privés, des conversations privées et de leurs médias.
+2. **Graphe social** : qui est contact de qui, et qui est dans quel salon privé. L'existence même d'un salon privé.
+3. **Adresse IP** et localisation des membres.
+4. **Phrases code** (contact et salon) pendant leur validité.
+5. **Profil local** : clés d'identité, contacts, état des groupes, messages permanents.
+6. **Clés** : secrets MLS, clés des services onion, clé du owner du lobby (gardée hors ligne par le créateur du projet).
+
+Le lobby et les salons publics ne sont pas des actifs confidentiels : tout ce qui y est écrit est public. Seule leur intégrité compte (messages signés).
+
+## Attaquants et réponses
+
+| Attaquant | Ce qu'il peut faire | Réponse | Reste exposé |
+|---|---|---|---|
+| Observateur réseau (FAI, État) | Voir le trafic de la machine | Tout passe par Tor. Ponts si Tor est bloqué | Le fait d'utiliser Tor (atténué par les ponts). Avec Snowflake ou WebTunnel, du trafic vers le pont sort hors de Tor, par conception |
+| « Enregistrer maintenant, déchiffrer plus tard » (futur ordinateur quantique) | Stocker le trafic chiffré pour le casser dans des années | MLS et HPKE hybrides X25519 + ML-KEM-768 | Circuits Tor classiques : on pourrait plus tard retrouver qui parlait à quelle adresse onion, mais pas le contenu des salons privés |
+| Relais Tor malveillants | Observer ou modifier le trafic qui passe par eux | Connexions onion chiffrées de bout en bout, plus MLS. Vanguards contre la découverte des gardes | Corrélation temporelle (limite de Tor) |
+| Inconnu dans le lobby ou un salon public | Spam, harcèlement, demandes de contact en masse, suivi des heures de présence | Preuve de travail, limites de débit, bannissements appliqués par les relais, `/ignore`, consentement obligatoire pour devenir contact. Adresse publique renouvelée à chaque session | Pseudo et heures de présence visibles par les présents (compromis assumé) |
+| Usurpateur de pseudo | Se faire passer pour quelqu'un | Empreinte courte de la clé, nom local pour les contacts, empreinte affichée en cas de doublon, rôles liés à la clé | Une personne qui ne regarde pas l'empreinte |
+| Personne ayant intercepté une phrase code | Devenir contact, ou entrer dans un salon à la place de la personne prévue | Usage unique, expiration, annulation, code de vérification de 8 chiffres comparé par un autre canal, confirmation par celui qui a émis la phrase | La personne légitime doit signaler si elle n'a pas pu entrer |
+| Membre malveillant d'un salon | Copier, faire des captures, inonder le salon, garder les éphémères avec un client modifié, falsifier l'historique qu'il retransmet | Limites de débit à chaque relais, exclusion et bannissement MLS, signature interne de l'auteur sur chaque message | **Limite assumée** : on ne peut pas empêcher un membre de garder ce qu'il a lu |
+| Modérateur malveillant | Exclure ou bannir à tort | Le owner retire le modérateur et peut débannir. Personne ne peut exclure le owner | Les dégâts commis avant que le owner réagisse |
+| Vol de la clé du owner du lobby | Nommer de faux modérateurs du lobby, annoncer une fausse mise à jour | Clé gardée hors ligne. Empreintes SHA-256 des binaires publiées par un autre canal et à comparer | Les utilisateurs qui installent sans comparer l'empreinte |
+| Vol ou saisie de l'ordinateur | Analyser le disque | Éphémère jamais sur disque. Tout le reste chiffré avec la clé dérivée du mot de passe (Argon2id), clés d'enregistrement opaques | Un mot de passe faible. La taille de la base. Le swap, l'hibernation et les vidages mémoire : recommander le chiffrement du disque |
+| Logiciel malveillant sur le poste | Tout lire en direct | Hors périmètre | Tout |
+| Adversaire global (voit une grande partie d'Internet) | Corréler les horaires d'entrée et de sortie de Tor | Hors périmètre | Limite connue de Tor |
+
+## Surfaces d'attaque
+
+1. **Parseurs réseau** (enveloppes du mesh, messages MLS, demandes de contact, annonces de salon) : format binaire strict, tailles bornées, fuzzing.
+2. **Lobby et salons publics** : ouverts à tous, donc cibles de spam et de déni de service. Preuve de travail, limites de débit, bannissements vérifiés avant tout relais.
+3. **Nœuds d'amorçage** : connus de tous. S'ils tombent ou sont inondés, les nouveaux venus ne trouvent plus le lobby. Saisie manuelle d'un pair en secours.
+4. **Décodeurs d'images** : décodage en Rust (sûr en mémoire), limites d'octets et de pixels.
+5. **Base locale chiffrée** : force du mot de passe, paramètres d'Argon2id, montage de chiffrement par enregistrement (ADR 0009).
+6. **Pile Tor** (arti, et lyrebird si les ponts sont actifs) : mises à jour suivies de près.
+7. **Bibliothèques crypto** (OpenMLS, libcrux) : pré-1.0, failles publiées en 2026 (ADR 0008).
+8. **Dépendances** : `cargo audit`, `cargo deny`, `cargo vet`.
+
+L'interface native (Slint, ADR 0007) supprime la surface « webview » de la version précédente : plus de faille de type XSS, plus de requête qui sortirait hors de Tor depuis l'interface.
+
+## Mesures par fonction
+
+### Profil local
+
+- Le mot de passe passe par Argon2id (paramètres forts, calibrés sur une machine modeste) pour obtenir la clé du profil.
+- Base redb, chaque enregistrement chiffré séparément (ADR 0009) :
+  - clés d'enregistrement remplacées par une empreinte à clé ;
+  - chiffrement authentifié avec nonce aléatoire, lié à la table et à la clé de l'enregistrement ;
+  - valeurs complétées jusqu'à des tailles par paliers ;
+  - un enregistrement de contrôle vérifie le mot de passe.
+- Les clés déchiffrées restent en mémoire pendant la session et sont effacées à la fermeture (`zeroize`).
+
+### Services onion (ADR 0011)
+
+- **Public**, renouvelé à chaque session : lobby, salons publics, demandes de contact.
+- **Privé**, durable, avec « restricted discovery » : seuls les contacts et les co-membres des salons privés peuvent le joindre.
+- **Temporaire**, une heure au plus, le temps d'une phrase.
+- Vanguards « lite » pour les utilisateurs, « full » pour les nœuds d'amorçage.
+
+### Devenir contact
+
+- **Par consentement** :
+  1. on envoie une demande chiffrée en HPKE hybride vers la clé publique de la personne, avec une preuve de travail ;
+  2. la personne accepte ou refuse ;
+  3. en cas d'acceptation, chacun autorise l'autre sur son service privé.
+- **Par phrase code** :
+  1. une personne génère une phrase de **6 mots tirés au hasard** (environ 77 bits, jamais choisie par un humain) ;
+  2. `Argon2id(phrase)` donne la clé d'un service onion temporaire, une clé d'autorisation client et une clé symétrique ;
+  3. l'autre personne dérive les mêmes valeurs et se connecte ;
+  4. les deux écrans affichent un code de vérification de 8 chiffres à comparer ;
+  5. la phrase est à usage unique, expire (1 h par défaut) et peut être annulée.
+
+### Entrer dans un salon privé
+
+- Un salon privé n'est jamais annoncé, listé ni relayé hors de ses membres. Son sujet de gossip est un identifiant opaque.
+- **`/invite pseudo`** : le owner ou un modérateur invite un de ses contacts par leur conversation privée. Le contact accepte, puis est ajouté au groupe MLS.
+- **`/invite` seul** : phrase de salon au porteur, avec les mêmes protections qu'une phrase de contact, plus la confirmation par celui qui l'a émise après comparaison du code de vérification. La personne entrée devient son contact.
+
+### Droits dans un groupe MLS (ADR 0003)
+
+- Seuls le owner et les modérateurs proposent d'ajouter, d'exclure ou de bannir quelqu'un. Personne ne peut exclure ni bannir le owner.
+- N'importe quel membre valide une proposition autorisée, un départ ou le renouvellement de ses propres clés. Chaque membre vérifie qu'une validation reçue ne contient que des changements autorisés.
+- Seul le owner nomme et retire les modérateurs, règle le salon et le transmet.
+- Validations simultanées : owner, puis modérateur le plus ancien, puis plus petite empreinte.
+
+### Salons publics et lobby
+
+- Pas de chiffrement de bout en bout : n'importe qui peut entrer. Messages et opérations (sujet, rôles, bannissements) signés en Ed25519.
+- Lobby : owner = clé dédiée gardée hors ligne, clé publique intégrée à l'app. En éphémère uniquement.
+- Chaque relais vérifie signature, preuve de travail, limite de débit et liste des bannis avant de transmettre.
+
+### Messages éphémères et permanents
+
+- **Éphémère** (mode par défaut) :
+  - gardé en mémoire seulement, avec sa date d'envoi, et purgé 12 h après ;
+  - les dates aberrantes sont refusées (plus de 5 min dans le futur, ou plus de 12 h dans le passé).
+- **Permanent** : stocké chiffré dans la base locale, et synchronisé avec les pairs du salon.
+- **Signature interne de l'auteur** sur chaque message, pour que l'historique retransmis par un autre membre ne puisse pas être falsifié.
+- **Clés MLS** :
+  - chaque membre renouvelle ses clés assez souvent pour que les clés d'un message éphémère disparaissent dans les 12 h ;
+  - les messages permanents sont rechiffrés avec la clé du profil dès leur réception ;
+  - les anciennes clés d'époque sont donc supprimées, et un message éphémère enregistré sur le réseau ne peut plus être déchiffré.
+- Aucun contenu dans les journaux (logs).
+
+### Médias
+
+- **Envoi** : l'image est décodée puis ré-encodée, ce qui supprime les données EXIF, XMP, IPTC, les profils ICC, les vignettes et le GPS. Elle reçoit un nom aléatoire.
+- **Diffusion** : l'image est annoncée dans le salon, puis chacun la télécharge à la demande (ADR 0006). Chiffrée dans un salon privé, empreinte signée dans un salon public.
+- **Réception** : nouveau décodage en Rust, avec limites d'octets et de pixels.
+- **Limites assumées**, à afficher à l'utilisateur : le contenu de l'image elle-même (visages, lieux, reflets, écrans visibles) et l'empreinte du capteur de l'appareil restent.
+- **MVP** : JPEG, PNG et WebP uniquement. Les autres types sont refusés.
+
+### Interface (Slint)
+
+- Rien n'est chargé depuis le réseau. Polices embarquées dans le binaire.
+- Texte des messages toujours affiché brut, sans interprétation.
+- Liens non cliquables, ou ouverts dans le navigateur du système après un avertissement qui rappelle que ce navigateur ne passe pas par Tor.
+- Images affichées seulement après ré-encodage par le cœur.
+
+### Crypto
+
+- Aucune primitive maison. Uniquement MLS (OpenMLS), HPKE, Ed25519, Argon2id et les bibliothèques validées par ADR (0008, 0009).
+- Toujours en **hybride** (classique + post-quantique) pour la confidentialité.
+- Vecteurs de test officiels NIST pour ML-KEM, versions épinglées, veille des avis de sécurité.
+- Numéro de version de protocole dans chaque message, pour pouvoir migrer.
+
+### Diffusion (ADR 0012)
+
+- Binaires transmis à la main au porteur et à ses proches, sans signature payante.
+- Annonce de nouvelle version signée par la clé du owner du lobby, avec l'empreinte SHA-256 de chaque binaire. Pas de mise à jour automatique.
+
+## Hors périmètre
+
+- **Aspects légaux** : projet personnel.
+- **Revue de sécurité externe** : obligatoire avant toute ouverture à des inconnus, et recommandée avant tout usage pour des échanges sensibles.
