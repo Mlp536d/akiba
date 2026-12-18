@@ -1,0 +1,94 @@
+//! Local profile: the identity secret and the nick, kept in the encrypted
+//! store and unlocked with a password.
+
+use std::fmt;
+use std::path::Path;
+
+use akiba_proto::identity::{Identity, Nick};
+use thiserror::Error;
+use zeroize::Zeroizing;
+
+use crate::kdf::KdfParams;
+use crate::record::Table;
+use crate::store::{EncryptedStore, StoreError, WriteOp};
+
+/// Minimum password length, counted in characters.
+pub const MIN_PASSWORD_CHARS: usize = 8;
+
+const IDENTITY_KEY: &[u8] = b"self";
+const NICK_KEY: &[u8] = b"nick";
+
+#[derive(Debug, Error)]
+pub enum ProfileError {
+    #[error("password is too short")]
+    PasswordTooShort,
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    #[error("profile data is missing or damaged")]
+    Damaged,
+}
+
+pub struct Profile {
+    pub nick: Nick,
+    pub identity: Identity,
+}
+
+impl fmt::Debug for Profile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Profile")
+            .field("nick", &self.nick.as_str())
+            .field("fingerprint", &self.identity.public().fingerprint())
+            .finish()
+    }
+}
+
+impl Profile {
+    /// Creates a new profile with a fresh identity.
+    pub fn create(
+        dir: &Path,
+        nick: Nick,
+        password: &str,
+        params: KdfParams,
+    ) -> Result<(EncryptedStore, Profile), ProfileError> {
+        if password.chars().count() < MIN_PASSWORD_CHARS {
+            return Err(ProfileError::PasswordTooShort);
+        }
+        let store = EncryptedStore::create(dir, password.as_bytes(), params)?;
+        let identity = Identity::generate();
+        let secret = identity.secret_bytes();
+        store.write_batch(&[
+            WriteOp::Put(Table::Identity, IDENTITY_KEY, secret.as_slice()),
+            WriteOp::Put(Table::Profile, NICK_KEY, nick.as_str().as_bytes()),
+        ])?;
+        Ok((store, Profile { nick, identity }))
+    }
+
+    /// Opens an existing profile.
+    pub fn unlock(dir: &Path, password: &str) -> Result<(EncryptedStore, Profile), ProfileError> {
+        let store = EncryptedStore::open(dir, password.as_bytes())?;
+        let raw = store
+            .get(Table::Identity, IDENTITY_KEY)?
+            .ok_or(ProfileError::Damaged)?;
+        let mut secret = Zeroizing::new([0u8; 32]);
+        if raw.len() != secret.len() {
+            return Err(ProfileError::Damaged);
+        }
+        secret.copy_from_slice(&raw);
+        let identity = Identity::from_secret_bytes(&secret);
+        let nick_raw = store
+            .get(Table::Profile, NICK_KEY)?
+            .ok_or(ProfileError::Damaged)?;
+        let nick = std::str::from_utf8(&nick_raw)
+            .ok()
+            .and_then(|s| Nick::parse(s).ok())
+            .ok_or(ProfileError::Damaged)?;
+        Ok((store, Profile { nick, identity }))
+    }
+
+    /// Changes the nick and persists it.
+    pub fn set_nick(&mut self, store: &EncryptedStore, nick: Nick) -> Result<(), ProfileError> {
+        store.put(Table::Profile, NICK_KEY, nick.as_str().as_bytes())?;
+        self.nick = nick;
+        Ok(())
+    }
+}

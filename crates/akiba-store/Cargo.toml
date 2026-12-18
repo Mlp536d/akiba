@@ -8,6 +8,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+akiba-proto = { version = "0.1.0", path = "../akiba-proto" }
 argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "zeroize"] }
 chacha20poly1305 = { version = "0.11.0", features = ["zeroize"] }
 getrandom = "0.4.4"

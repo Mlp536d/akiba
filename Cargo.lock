@@ -34,6 +34,7 @@ dependencies = [
 name = "akiba-store"
 version = "0.1.0"
 dependencies = [
+ "akiba-proto",
  "argon2",
  "chacha20poly1305",
  "getrandom",
