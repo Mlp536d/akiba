@@ -17,6 +17,7 @@ pub enum WireError {
     UnsupportedVersion(u16),
 }
 
+/// The returned buffer contains the message text; callers keeping it long-term should wipe it.
 pub fn encode(message: &SignedMessage) -> Vec<u8> {
     postcard::to_allocvec(message).expect("message encoding cannot fail")
 }

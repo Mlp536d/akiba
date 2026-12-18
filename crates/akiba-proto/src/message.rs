@@ -75,6 +75,34 @@ impl fmt::Debug for Body {
     }
 }
 
+/// Postcard flavor that feeds the encoding straight into SHA-256, so no
+/// buffer holding the message text is ever allocated (and left unwiped).
+struct HashFlavor(Sha256);
+
+impl postcard::ser_flavors::Flavor for HashFlavor {
+    type Output = [u8; 32];
+
+    fn try_push(&mut self, data: u8) -> postcard::Result<()> {
+        self.0.update([data]);
+        Ok(())
+    }
+
+    fn try_extend(&mut self, data: &[u8]) -> postcard::Result<()> {
+        self.0.update(data);
+        Ok(())
+    }
+
+    fn finalize(self) -> postcard::Result<[u8; 32]> {
+        Ok(self.0.finalize().into())
+    }
+}
+
+/// SHA-256 of the postcard encoding of `body`, computed without an
+/// intermediate copy of the text.
+fn body_hash(body: &Body) -> [u8; 32] {
+    postcard::serialize_with_flavor(body, HashFlavor(Sha256::new())).expect("hashing cannot fail")
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthoredMessage {
     pub version: u16,
@@ -90,8 +118,7 @@ impl AuthoredMessage {
     /// Canonical bytes to sign: postcard of the header fields plus the
     /// SHA-256 of the postcard-encoded body.
     fn signing_bytes(&self) -> Vec<u8> {
-        let body_bytes = postcard::to_allocvec(&self.body).expect("body encoding cannot fail");
-        let body_hash: [u8; 32] = Sha256::digest(&body_bytes).into();
+        let body_hash = body_hash(&self.body);
         postcard::to_allocvec(&(
             self.version,
             self.room,
@@ -184,5 +211,23 @@ mod sig_bytes {
             }
         }
         deserializer.deserialize_tuple(64, V)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn streamed_body_hash_matches_sha256_of_postcard() {
+        for body in [
+            Body::Text("hello \u{20ac} \u{1f600}".into()),
+            Body::Action("waves".into()),
+            Body::Text("a".repeat(4096)),
+        ] {
+            let bytes = postcard::to_allocvec(&body).unwrap();
+            let expected: [u8; 32] = Sha256::digest(&bytes).into();
+            assert_eq!(body_hash(&body), expected);
+        }
     }
 }
