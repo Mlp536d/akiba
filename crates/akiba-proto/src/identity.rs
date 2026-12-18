@@ -188,3 +188,16 @@ impl fmt::Display for Nick {
         f.write_str(&self.0)
     }
 }
+
+impl serde::Serialize for PublicIdentity {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serde::Serialize::serialize(&self.to_bytes(), serializer)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for PublicIdentity {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let bytes = <[u8; 32] as serde::Deserialize>::deserialize(deserializer)?;
+        PublicIdentity::from_bytes(&bytes).map_err(serde::de::Error::custom)
+    }
+}
