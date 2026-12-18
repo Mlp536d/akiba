@@ -12,7 +12,7 @@ Une ligne par crate ajoutée, avec sa justification (règle : pas de nouvelle d�
 | serde | Sérialisation des types du protocole | Standard de fait, dérivation sans code à l'exécution, requis par postcard | 0009 |
 | postcard | Format binaire des messages | Format binaire strict et borné, sans auto-description (conception 6.1) ; fonctionnalités par défaut désactivées pour éviter `heapless` (avis cargo audit) | - |
 | proptest | Tests par propriétés (développement) | Vérifie que le décodage ne panique sur aucune entrée ; dépendance de développement seulement | - |
-| argon2 | Dérivation de la clé du profil (Argon2id) | Bibliothèque RustCrypto, Argon2id version 0x13 ; fonctionnalités par défaut désactivées (pas de format PHC), `zeroize` activée pour effacer la mémoire de travail | 0009 |
+| argon2 | Dérivation de la clé du profil (Argon2id) | Bibliothèque RustCrypto, Argon2id version 0x13 ; fonctionnalités par défaut désactivées (pas de format PHC), `zeroize` activée : la crate efface le hachage initial et le hachage final ; la mémoire de travail (blocs dérivés du mot de passe) est un tampon `Zeroizing` appartenant à `derive_master_key`, effacé à sa destruction | 0009 |
 | hkdf | Sous-clés du profil (HKDF-SHA256) | Bibliothèque RustCrypto, une sous-clé par usage (chiffrement, index) | 0009 |
 | hmac | Clés d'enregistrement (HMAC-SHA256) | Bibliothèque RustCrypto, identifiants illisibles dans le fichier ; `zeroize` activée | 0009 |
 | chacha20poly1305 | Chiffrement des enregistrements (XChaCha20-Poly1305) | Bibliothèque RustCrypto (audit NCC Group de 2020 sur la version de l'époque), nonce aléatoire de 24 octets ; `zeroize` activée | 0009 |

@@ -1,10 +1,10 @@
 //! Profile key derivation: Argon2id for the master key, HKDF-SHA256 for subkeys.
 
-use argon2::{Algorithm, Argon2, Params, Version};
+use argon2::{Algorithm, Argon2, Block, Params, Version};
 use hkdf::Hkdf;
 use sha2::Sha256;
 use std::fmt;
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 const AEAD_INFO: &[u8] = b"akiba/store/v1/aead";
 const INDEX_INFO: &[u8] = b"akiba/store/v1/index";
@@ -87,10 +87,19 @@ pub fn derive_master_key(
 ) -> Result<MasterKey, KdfError> {
     let argon_params = Params::new(params.m_cost_kib, params.t_cost, params.p_cost, Some(32))
         .map_err(|_| KdfError::InvalidParams)?;
+    // Caller-owned working memory, so the password-derived blocks are wiped on
+    // drop (the argon2 crate frees its own allocation without wiping it).
+    // `try_reserve_exact` keeps an out-of-memory condition an error, not an abort.
+    let block_count = argon_params.block_count();
+    let mut memory: Zeroizing<Vec<Block>> = Zeroizing::new(Vec::new());
+    memory
+        .try_reserve_exact(block_count)
+        .map_err(|_| KdfError::InvalidParams)?;
+    memory.resize(block_count, Block::default());
     let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, argon_params);
     let mut key = MasterKey([0; 32]);
     argon
-        .hash_password_into(password, salt, &mut key.0)
+        .hash_password_into_with_memory(password, salt, &mut key.0, memory.as_mut_slice())
         .map_err(|_| KdfError::InvalidParams)?;
     Ok(key)
 }
