@@ -188,3 +188,63 @@ fn missing_check_row_is_corrupted() {
         Err(StoreError::Corrupted)
     ));
 }
+
+#[test]
+fn short_check_row_is_corrupted() {
+    use redb::{Database, TableDefinition};
+    let dir = tempfile::tempdir().unwrap();
+    drop(EncryptedStore::create(dir.path(), PW, FAST).unwrap());
+    {
+        let db = Database::open(dir.path().join("profile.redb")).unwrap();
+        let tx = db.begin_write().unwrap();
+        {
+            let meta: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
+            let mut t = tx.open_table(meta).unwrap();
+            t.insert("check", [0u8; 10].as_slice()).unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    assert!(matches!(
+        EncryptedStore::open(dir.path(), PW),
+        Err(StoreError::Corrupted)
+    ));
+}
+
+#[test]
+fn write_op_debug_hides_plaintext() {
+    let put = format!(
+        "{:?}",
+        WriteOp::Put(Table::Settings, b"kenji-key", b"lina-secret-value")
+    );
+    let del = format!("{:?}", WriteOp::Delete(Table::Settings, b"kenji-key"));
+    for text in [put, del] {
+        assert!(!text.contains("kenji") && !text.contains("lina") && !text.contains("secret"));
+        assert!(!text.contains("107")); // no byte dump of 'k'
+    }
+    assert_eq!(
+        format!(
+            "{:?}",
+            WriteOp::Put(Table::Settings, b"abc", b"0123456789ab")
+        ),
+        "Put(Settings, key: 3 bytes, value: 12 bytes)"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn sharing_violation_is_io_not_corrupted() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    drop(EncryptedStore::create(dir.path(), PW, FAST).unwrap());
+    // Hold the file with no sharing at all.
+    let _held = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(0)
+        .open(dir.path().join("profile.redb"))
+        .unwrap();
+    assert!(matches!(
+        EncryptedStore::open(dir.path(), PW),
+        Err(StoreError::Io(_))
+    ));
+}

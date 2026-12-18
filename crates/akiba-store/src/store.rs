@@ -3,8 +3,12 @@
 use crate::kdf::{KdfParams, StoreKeys, derive_master_key};
 use crate::lock::ProfileLock;
 use crate::record::{self, RecordError, Table};
-use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
+use redb::{
+    Database, DatabaseError, ReadableDatabase, ReadableTable, StorageError, TableDefinition,
+    TableError, TransactionError,
+};
 use std::fs;
+use std::io::ErrorKind;
 use std::path::Path;
 use zeroize::Zeroizing;
 
@@ -15,6 +19,8 @@ const FORMAT_VERSION: u16 = 1;
 const CHECK_NAME: &str = "check";
 const CHECK_KEY: &[u8] = b"check";
 const CHECK_VALUE: &[u8] = b"akiba-check-v1";
+/// Sealed check record length: nonce (24) + 256-byte bucket + tag (16).
+const CHECK_SEALED_LEN: usize = 296;
 const DB_FILE: &str = "profile.redb";
 
 #[derive(Debug, thiserror::Error)]
@@ -27,12 +33,16 @@ pub enum StoreError {
     AlreadyOpen,
     #[error("wrong password")]
     WrongPassword,
+    /// The file is damaged or malformed (bad structure, truncation, failed
+    /// integrity check). Not a transient system failure.
     #[error("profile file is corrupted")]
     Corrupted,
     #[error("unsupported profile format {0}")]
     UnsupportedFormat(u16),
     #[error("record error: {0}")]
     Record(#[from] RecordError),
+    /// A real operating system I/O failure (permissions, sharing violation,
+    /// device error). The profile may well be intact.
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
     #[error("storage backend error: {0}")]
@@ -43,11 +53,61 @@ fn backend<E: std::fmt::Display>(e: E) -> StoreError {
     StoreError::Backend(e.to_string())
 }
 
-/// One write of a batch.
-#[derive(Clone, Copy, Debug)]
+/// Maps a redb storage error met while opening: real I/O failures stay `Io`,
+/// except `InvalidData` and `UnexpectedEof` (redb's "not a database" and
+/// truncation reports), which mean a damaged file.
+fn storage_error(e: StorageError) -> StoreError {
+    match e {
+        StorageError::Io(io)
+            if !matches!(io.kind(), ErrorKind::InvalidData | ErrorKind::UnexpectedEof) =>
+        {
+            StoreError::Io(io)
+        }
+        _ => StoreError::Corrupted,
+    }
+}
+
+fn open_error(e: DatabaseError) -> StoreError {
+    match e {
+        DatabaseError::Storage(s) => storage_error(s),
+        _ => StoreError::Corrupted,
+    }
+}
+
+fn transaction_error(e: TransactionError) -> StoreError {
+    match e {
+        TransactionError::Storage(s) => storage_error(s),
+        _ => StoreError::Corrupted,
+    }
+}
+
+fn table_error(e: TableError) -> StoreError {
+    match e {
+        TableError::Storage(s) => storage_error(s),
+        _ => StoreError::Corrupted,
+    }
+}
+
+/// One write of a batch. `Debug` shows only tables and lengths: keys and
+/// values are plaintext.
+#[derive(Clone, Copy)]
 pub enum WriteOp<'a> {
     Put(Table, &'a [u8], &'a [u8]),
     Delete(Table, &'a [u8]),
+}
+
+impl std::fmt::Debug for WriteOp<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            WriteOp::Put(t, k, v) => write!(
+                f,
+                "Put({t:?}, key: {} bytes, value: {} bytes)",
+                k.len(),
+                v.len()
+            ),
+            WriteOp::Delete(t, k) => write!(f, "Delete({t:?}, key: {} bytes)", k.len()),
+        }
+    }
 }
 
 /// An open profile database. Fields drop in order: the database closes
@@ -88,6 +148,7 @@ impl EncryptedStore {
         // The check record lives in `meta` under a plaintext key, so its
         // absence is detectable without the password (unlike records in `r`).
         let sealed = record::seal(&keys, Table::Check, CHECK_KEY, CHECK_VALUE)?;
+        debug_assert_eq!(sealed.len(), CHECK_SEALED_LEN);
         let mut kdf = Vec::with_capacity(12);
         kdf.extend_from_slice(&params.m_cost_kib.to_le_bytes());
         kdf.extend_from_slice(&params.t_cost.to_le_bytes());
@@ -119,7 +180,7 @@ impl EncryptedStore {
             return Err(StoreError::NotFound);
         }
         let lock = ProfileLock::acquire(dir)?;
-        let db = Database::open(&path).map_err(|_| StoreError::Corrupted)?;
+        let db = Database::open(&path).map_err(open_error)?;
         let (salt, params, check) = read_meta(&db)?;
         // The stored costs are unauthenticated: bound them before deriving.
         if !params.within_limits() {
@@ -132,8 +193,10 @@ impl EncryptedStore {
 
         match record::open(&keys, Table::Check, CHECK_KEY, &check) {
             Ok(v) if v.as_slice() == CHECK_VALUE => {}
-            Ok(_) => return Err(StoreError::Corrupted),
-            Err(_) => return Err(StoreError::WrongPassword),
+            // Authenticated, so the password is right but the content is not.
+            Ok(_) | Err(RecordError::BadPadding) => return Err(StoreError::Corrupted),
+            Err(RecordError::Decrypt) => return Err(StoreError::WrongPassword),
+            Err(e) => return Err(StoreError::Record(e)),
         }
         Ok(EncryptedStore {
             db,
@@ -208,13 +271,10 @@ impl EncryptedStore {
 
 /// Reads and strictly parses `meta`. Any damage is `Corrupted`.
 fn read_meta(db: &Database) -> Result<([u8; 16], KdfParams, Vec<u8>), StoreError> {
-    fn bad<E>(_: E) -> StoreError {
-        StoreError::Corrupted
-    }
-    let tx = db.begin_read().map_err(bad)?;
-    let meta = tx.open_table(META).map_err(bad)?;
+    let tx = db.begin_read().map_err(transaction_error)?;
+    let meta = tx.open_table(META).map_err(table_error)?;
     let fetch = |name: &str| -> Result<Vec<u8>, StoreError> {
-        match meta.get(name).map_err(bad)? {
+        match meta.get(name).map_err(storage_error)? {
             Some(v) => Ok(v.value().to_vec()),
             None => Err(StoreError::Corrupted),
         }
@@ -233,6 +293,9 @@ fn read_meta(db: &Database) -> Result<([u8; 16], KdfParams, Vec<u8>), StoreError
         .try_into()
         .map_err(|_| StoreError::Corrupted)?;
     let check = fetch(CHECK_NAME)?;
+    if check.len() != CHECK_SEALED_LEN {
+        return Err(StoreError::Corrupted);
+    }
     let word = |i: usize| u32::from_le_bytes([kdf[i], kdf[i + 1], kdf[i + 2], kdf[i + 3]]);
     Ok((
         salt,
