@@ -15,6 +15,10 @@ dependencies = [
 [[package]]
 name = "akiba-messages"
 version = "0.1.0"
+dependencies = [
+ "akiba-proto",
+ "thiserror",
+]
 
 [[package]]
 name = "akiba-proto"
