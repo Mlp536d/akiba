@@ -1,7 +1,7 @@
 # 0009 - Stockage local : redb, chiffré enregistrement par enregistrement
 
 - **Date** : 18/12/2026
-- **Statut** : acceptée (décision du porteur : approche « tout en Rust »). La bibliothèque de chiffrement authentifié est à fixer au spike de stockage.
+- **Statut** : acceptée, construction fixée par le plan 1 (décision du porteur : approche « tout en Rust »).
 
 ## Contexte
 
@@ -10,13 +10,16 @@ Il faut stocker chiffrés les contacts, les clés, l'état des groupes MLS, les 
 ## Décision
 
 - **Base redb** (Rust, transactionnelle).
-- **Clé du profil** dérivée du mot de passe par Argon2id, avec des paramètres calibrés sur une machine modeste.
-- **Clés des enregistrements** remplacées par une empreinte à clé : aucun identifiant lisible dans le fichier.
+- **Clé du profil** : Argon2id (version 0x13) sur le mot de passe et un sel aléatoire de 16 octets, sortie de 32 octets. Paramètres par défaut : 128 Mio, 3 passes, 1 fil, enregistrés dans la base donc modifiables plus tard.
+- **Sous-clés** : HKDF-SHA256 sans sel à partir de la clé du profil, avec les informations `akiba/store/v1/aead` (chiffrement) et `akiba/store/v1/index` (clés d'enregistrement).
+- **Clés des enregistrements** : HMAC-SHA256 avec la sous-clé d'index, sur l'octet de la table suivi de la clé logique. Aucun identifiant lisible dans le fichier.
 - **Valeurs** :
-  - chiffrement authentifié avec un nonce aléatoire. Bibliothèque : celle de libcrux (déjà présente, ADR 0008) ou celle de RustCrypto, choix fixé au spike ;
-  - les données associées lient chaque valeur à sa table et à sa clé ;
-  - les valeurs sont complétées jusqu'à des tailles par paliers.
-- **Un enregistrement de contrôle** vérifie le mot de passe.
+  - chiffrement authentifié XChaCha20-Poly1305 de la crate RustCrypto `chacha20poly1305` (audit NCC Group de 2020 sur la version de l'époque), avec un nonce aléatoire de 24 octets (aléa du système) placé devant le chiffré ;
+  - les données associées sont `akiba/store/v1`, l'octet de la table, puis la clé logique : chaque valeur est liée à sa table et à sa clé ;
+  - avant chiffrement, la valeur est précédée de sa longueur (entier de 32 bits petit-boutiste) puis complétée de zéros jusqu'au palier : 256, 1 024, 4 096, 16 384, 65 536 octets, puis multiples de 65 536. Le retrait du remplissage est strict ;
+  - 16 Mio au plus par valeur.
+- **Un enregistrement de contrôle** (table `Check`) vérifie le mot de passe.
+- **Secrets en mémoire** : clé du profil et sous-clés effacées à la destruction (`zeroize`), sans contenu dans `Debug`.
 - **Jamais de message éphémère ni de fichier temporaire** dans la base.
 
 ## Conséquences
