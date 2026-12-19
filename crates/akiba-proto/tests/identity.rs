@@ -97,3 +97,48 @@ fn nick_rules() {
         assert!(Nick::parse(bad).is_err(), "{bad}");
     }
 }
+
+#[test]
+fn sign_mls_refuses_non_mls_payloads() {
+    let id = Identity::generate();
+    let mut ours = vec![12u8];
+    ours.extend_from_slice(b"akiba/msg/v1");
+    ours.extend_from_slice(b"hello");
+    assert!(matches!(
+        id.sign_mls(&ours),
+        Err(IdentityError::NotMlsPayload)
+    ));
+    assert!(matches!(
+        id.sign_mls(&[]),
+        Err(IdentityError::NotMlsPayload)
+    ));
+    // Label length outside 8..=63, or a label that is not MLS's.
+    let mut long = vec![64u8];
+    long.extend_from_slice(b"MLS 1.0 x");
+    assert!(matches!(
+        id.sign_mls(&long),
+        Err(IdentityError::NotMlsPayload)
+    ));
+    let mut short = vec![7u8];
+    short.extend_from_slice(b"MLS 1.0 ");
+    assert!(matches!(
+        id.sign_mls(&short),
+        Err(IdentityError::NotMlsPayload)
+    ));
+    assert!(matches!(
+        id.sign_mls(b"\x10MLS 1.1 KeyPackageTBS"),
+        Err(IdentityError::NotMlsPayload)
+    ));
+}
+
+#[test]
+fn sign_mls_signs_the_raw_payload() {
+    use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+    let id = Identity::generate();
+    let mut payload = vec![19u8];
+    payload.extend_from_slice(b"MLS 1.0 LeafNodeTBS");
+    payload.extend_from_slice(&[3, 1, 2, 3]);
+    let sig = id.sign_mls(&payload).unwrap();
+    let key = VerifyingKey::from_bytes(&id.public().to_bytes()).unwrap();
+    assert!(key.verify(&payload, &Signature::from_bytes(&sig)).is_ok());
+}

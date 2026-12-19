@@ -17,6 +17,8 @@ pub enum IdentityError {
     WeakKey,
     #[error("bad signature")]
     BadSignature,
+    #[error("not an MLS signature payload")]
+    NotMlsPayload,
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -81,7 +83,21 @@ impl Identity {
     pub fn sign(&self, domain: &[u8], message: &[u8]) -> [u8; 64] {
         self.key.sign(&signed_bytes(domain, message)).to_bytes()
     }
+
+    /// Raw Ed25519 signature for MLS, only over an MLS `SignContent`: a label
+    /// of 8 to 63 bytes (one-byte length) starting with `MLS 1.0 `. Akiba's own
+    /// signatures start with `[len] || "akiba/"`, so the two domains never meet.
+    pub fn sign_mls(&self, payload: &[u8]) -> Result<[u8; 64], IdentityError> {
+        let label_len = *payload.first().ok_or(IdentityError::NotMlsPayload)?;
+        if !(8..=63).contains(&label_len) || payload.get(1..9) != Some(MLS_LABEL_PREFIX) {
+            return Err(IdentityError::NotMlsPayload);
+        }
+        Ok(self.key.sign(payload).to_bytes())
+    }
 }
+
+/// Start of every MLS signature label (RFC 9420, `SignContent`).
+const MLS_LABEL_PREFIX: &[u8] = b"MLS 1.0 ";
 
 impl fmt::Debug for Identity {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

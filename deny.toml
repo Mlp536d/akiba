@@ -25,7 +25,14 @@ unused-allowed-license = "allow"
 private = { ignore = true }
 # LLVM's libFuzzer runtime, linked into the fuzz targets only (fuzz/, outside the workspace,
 # never shipped). NCSA is a permissive BSD-style licence.
-exceptions = [{ allow = ["NCSA"], crate = "libfuzzer-sys" }]
+# hpke-rs (HPKE for OpenMLS's libcrux provider, ADR 0008) is MPL-2.0: file-level copyleft,
+# which only binds changes made to its own files. Akiba uses these crates unmodified.
+exceptions = [
+    { allow = ["NCSA"], crate = "libfuzzer-sys" },
+    { allow = ["MPL-2.0"], crate = "hpke-rs" },
+    { allow = ["MPL-2.0"], crate = "hpke-rs-crypto" },
+    { allow = ["MPL-2.0"], crate = "hpke-rs-libcrux" },
+]
 
 [bans]
 multiple-versions = "warn"
