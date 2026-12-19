@@ -13,7 +13,7 @@
 // The scenario helpers (rule, tie-break) are only used by the tests.
 #![cfg_attr(not(test), allow(dead_code))]
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
 
 use openmls::prelude::tls_codec::{Deserialize as _, Serialize as _};
@@ -229,6 +229,11 @@ impl Client {
 
     /// Renews the own leaf keys (commit with a path, no proposal), left pending.
     fn self_update(&mut self) -> Vec<u8> {
+        self.self_update_with(LeafNodeParameters::default())
+    }
+
+    /// Same, with explicit leaf parameters (for instance another credential).
+    fn self_update_with(&mut self, parameters: LeafNodeParameters) -> Vec<u8> {
         let Client {
             provider,
             signer,
@@ -238,9 +243,35 @@ impl Client {
         let bundle = group
             .as_mut()
             .expect("member of a group")
-            .self_update(provider, signer, LeafNodeParameters::default())
+            .self_update(provider, signer, parameters)
             .expect("self update");
         to_wire(bundle.commit())
+    }
+
+    /// Sends a standalone Update proposal with explicit leaf parameters.
+    fn propose_update_with(&mut self, parameters: LeafNodeParameters) -> Vec<u8> {
+        let Client {
+            provider,
+            signer,
+            group,
+            ..
+        } = self;
+        let (proposal, _) = group
+            .as_mut()
+            .expect("member of a group")
+            .propose_self_update(provider, signer, parameters)
+            .expect("propose an update");
+        to_wire(&proposal)
+    }
+
+    /// Leaf parameters that keep the signature key but claim another name.
+    fn renamed(&self, identity: &str) -> LeafNodeParameters {
+        LeafNodeParameters::builder()
+            .with_credential_with_key(CredentialWithKey {
+                credential: BasicCredential::new(identity.as_bytes().to_vec()).into(),
+                signature_key: self.signer.public.clone().into(),
+            })
+            .build()
     }
 
     /// Sends a standalone Remove proposal (by reference in a later commit).
@@ -405,14 +436,83 @@ impl Client {
             .expect("merge a staged commit");
     }
 
-    fn storage_entries(&self) -> usize {
+    /// Copy of every storage entry (key and value).
+    fn storage(&self) -> Storage {
         self.provider
             .storage()
             .values
             .read()
             .expect("storage lock")
-            .len()
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
     }
+}
+
+// ---------------------------------------------------------------------------
+// Storage inspection (keys of `openmls_memory_storage` start with a label).
+// ---------------------------------------------------------------------------
+
+type Storage = BTreeMap<Vec<u8>, Vec<u8>>;
+
+/// Labels used by `openmls_memory_storage` 0.6.0 as key prefixes.
+const STORAGE_LABELS: &[&str] = &[
+    "KeyPackage",
+    "Psk",
+    "EncryptionKeyPair",
+    "SignatureKeyPair",
+    "EpochKeyPairs",
+    "Tree",
+    "GroupContext",
+    "InterimTranscriptHash",
+    "ConfirmationTag",
+    "MlsGroupJoinConfig",
+    "OwnLeafNodes",
+    "OwnLeafNodeIndex",
+    "GroupState",
+    "QueuedProposal",
+    "ProposalQueueRefs",
+    "EpochSecrets",
+    "ResumptionPsk",
+    "MessageSecrets",
+];
+
+fn label_of(key: &[u8]) -> &'static str {
+    STORAGE_LABELS
+        .iter()
+        .filter(|label| key.starts_with(label.as_bytes()))
+        .max_by_key(|label| label.len())
+        .copied()
+        .unwrap_or("unknown")
+}
+
+/// Labels of the entries added, removed or rewritten between two snapshots.
+fn changed_labels(before: &Storage, after: &Storage) -> Vec<&'static str> {
+    let mut keys: Vec<&Vec<u8>> = before.keys().chain(after.keys()).collect();
+    keys.sort();
+    keys.dedup();
+    keys.into_iter()
+        .filter(|key| before.get(*key) != after.get(*key))
+        .map(|key| label_of(key))
+        .collect()
+}
+
+/// Number of entries per label.
+fn label_counts(storage: &Storage) -> BTreeMap<&'static str, usize> {
+    let mut counts = BTreeMap::new();
+    for key in storage.keys() {
+        *counts.entry(label_of(key)).or_insert(0) += 1;
+    }
+    counts
+}
+
+/// Values of the entries with a given label.
+fn values_with_label<'a>(storage: &'a Storage, label: &str) -> Vec<&'a Vec<u8>> {
+    storage
+        .iter()
+        .filter(|(key, _)| label_of(key) == label)
+        .map(|(_, value)| value)
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -459,6 +559,12 @@ enum Refusal {
     OwnerRemoved { proposer: String },
     /// A proposal type the room rule does not allow.
     Unsupported { proposer: String, kind: String },
+    /// A new leaf (update path or Update proposal) carries another identity
+    /// than the member it replaces.
+    IdentityChanged { member: String, claimed: String },
+    /// An added member claims an identity already in the group or in the
+    /// role table (or twice in the same commit).
+    DuplicateIdentity { proposer: String, claimed: String },
 }
 
 fn member_identity(group: &MlsGroup, leaf: LeafNodeIndex) -> Result<Vec<u8>, Refusal> {
@@ -468,10 +574,25 @@ fn member_identity(group: &MlsGroup, leaf: LeafNodeIndex) -> Result<Vec<u8>, Ref
         .ok_or(Refusal::NotAMember)
 }
 
+/// Roles are looked up by identity, so an identity must stay attached to one
+/// leaf: a new leaf keeps the identity of the leaf it replaces.
+fn check_same_identity(old: &[u8], new_leaf: &LeafNode) -> Result<(), Refusal> {
+    let claimed = identity_of(new_leaf.credential());
+    if claimed == old {
+        Ok(())
+    } else {
+        Err(Refusal::IdentityChanged {
+            member: name(old),
+            claimed: name(&claimed),
+        })
+    }
+}
+
 /// Rule of spec 5.2 and 6.4, applied to one proposal:
-/// - Add: only the owner or a moderator;
+/// - Add: only the owner or a moderator, and only for a new identity;
 /// - Remove of someone else: only the owner or a moderator, and never the owner;
-/// - Remove of oneself (departure), Update (own keys), SelfRemove: anyone;
+/// - Remove of the own leaf (departure), SelfRemove: anyone;
+/// - Update (own keys): anyone, keeping the same identity;
 /// - anything else: refused.
 fn check_proposal(group: &MlsGroup, roles: &Roles, queued: &QueuedProposal) -> Result<(), Refusal> {
     let Sender::Member(proposer_leaf) = queued.sender() else {
@@ -479,19 +600,31 @@ fn check_proposal(group: &MlsGroup, roles: &Roles, queued: &QueuedProposal) -> R
     };
     let proposer = member_identity(group, *proposer_leaf)?;
     match queued.proposal() {
-        Proposal::Add(_) => {
-            if roles.manages(&proposer) {
-                Ok(())
-            } else {
-                Err(Refusal::AddByPlainMember {
+        Proposal::Add(add) => {
+            if !roles.manages(&proposer) {
+                return Err(Refusal::AddByPlainMember {
                     proposer: name(&proposer),
+                });
+            }
+            let claimed = identity_of(add.key_package().leaf_node().credential());
+            let taken = roles.0.contains_key(&claimed)
+                || group
+                    .members()
+                    .any(|m| identity_of(&m.credential) == claimed);
+            if taken {
+                Err(Refusal::DuplicateIdentity {
+                    proposer: name(&proposer),
+                    claimed: name(&claimed),
                 })
+            } else {
+                Ok(())
             }
         }
         Proposal::Remove(remove) => {
             let target = member_identity(group, remove.removed())?;
-            if target == proposer {
-                Ok(()) // departure
+            // Departure: decided on the leaf index, not on the identity.
+            if remove.removed() == *proposer_leaf {
+                Ok(())
             } else if roles.role(&target) == Role::Owner {
                 Err(Refusal::OwnerRemoved {
                     proposer: name(&proposer),
@@ -506,7 +639,8 @@ fn check_proposal(group: &MlsGroup, roles: &Roles, queued: &QueuedProposal) -> R
             }
         }
         // An Update always replaces the proposer's own leaf.
-        Proposal::Update(_) | Proposal::SelfRemove => Ok(()),
+        Proposal::Update(update) => check_same_identity(&proposer, update.leaf_node()),
+        Proposal::SelfRemove => Ok(()),
         other => Err(Refusal::Unsupported {
             proposer: name(&proposer),
             kind: format!("{:?}", other.proposal_type()),
@@ -514,20 +648,41 @@ fn check_proposal(group: &MlsGroup, roles: &Roles, queued: &QueuedProposal) -> R
     }
 }
 
-/// Checks every proposal a staged (not yet merged) commit covers, inline or
-/// by reference. The commit's own update path only renews the committer's
-/// keys, which any member may do.
+/// Checks a staged (not yet merged) commit: the committer's new leaf (update
+/// path) keeps the committer's identity, every proposal it covers, inline or
+/// by reference, passes `check_proposal`, and no identity is added twice.
+/// These are the credentials `StagedCommit::credentials_to_verify()` lists
+/// (update path, Update, Add; GroupContextExtensions is refused anyway).
 fn check_commit(
     group: &MlsGroup,
     roles: &Roles,
     committer: &Sender,
     staged: &StagedCommit,
 ) -> Result<(), Refusal> {
-    if !matches!(committer, Sender::Member(_)) {
+    let Sender::Member(committer_leaf) = committer else {
         return Err(Refusal::NotAMember);
+    };
+    let committer_identity = member_identity(group, *committer_leaf)?;
+    if let Some(new_leaf) = staged.update_path_leaf_node() {
+        check_same_identity(&committer_identity, new_leaf)?;
     }
+    let mut added: Vec<Vec<u8>> = Vec::new();
     for queued in staged.queued_proposals() {
         check_proposal(group, roles, queued)?;
+        if let Proposal::Add(add) = queued.proposal() {
+            let claimed = identity_of(add.key_package().leaf_node().credential());
+            if added.contains(&claimed) {
+                let proposer = match queued.sender() {
+                    Sender::Member(leaf) => member_identity(group, *leaf)?,
+                    _ => return Err(Refusal::NotAMember),
+                };
+                return Err(Refusal::DuplicateIdentity {
+                    proposer: name(&proposer),
+                    claimed: name(&claimed),
+                });
+            }
+            added.push(claimed);
+        }
     }
     Ok(())
 }
@@ -1149,7 +1304,7 @@ mod tests {
         let kenji_leaf = c[KENJI].leaf();
         let commit = c[NOOR].remove(&[kenji_leaf]);
         for i in [KENJI, LINA, SAM] {
-            let entries = c[i].storage_entries();
+            let before = c[i].storage();
             let (committer, staged) = c[i].stage(&commit);
             // The proposals are visible before anything is applied.
             let proposals: Vec<&QueuedProposal> = staged.queued_proposals().collect();
@@ -1171,7 +1326,12 @@ mod tests {
             assert_eq!(staged.self_removed(), i == KENJI);
             drop(staged); // refused: never merged
             assert_eq!(c[i].epoch(), start);
-            assert_eq!(c[i].storage_entries(), entries);
+            // Same epoch, no new entry: decrypting the commit only advanced
+            // noor's handshake ratchet (one rewritten MessageSecrets entry).
+            assert_eq!(
+                changed_labels(&before, &c[i].storage()),
+                vec!["MessageSecrets"]
+            );
         }
         // noor gives up her commit (nobody followed it).
         c[NOOR].drop_own_pending_commit();
@@ -1236,6 +1396,149 @@ mod tests {
         assert_message(&mut c, LINA, "nothing changed");
     }
 
+    fn named(group: &MlsGroup, identity: &str) -> usize {
+        group
+            .members()
+            .filter(|m| identity_of(&m.credential) == identity.as_bytes())
+            .count()
+    }
+
+    #[test]
+    fn step3_members_refuse_a_member_renaming_herself() {
+        let mut c = room(&["kenji", "lina", "noor", "sam"]);
+        let roles = roles();
+        let start = c[KENJI].epoch();
+
+        // Standalone Update proposal in which noor claims to be kenji.
+        let renamed = c[NOOR].renamed("kenji");
+        let proposal = c[NOOR].propose_update_with(renamed);
+        for i in [KENJI, LINA, SAM] {
+            assert_eq!(
+                c[i].receive_proposal(&roles, &proposal),
+                Err(Refusal::IdentityChanged {
+                    member: "noor".into(),
+                    claimed: "kenji".into()
+                })
+            );
+        }
+        let Client {
+            provider, group, ..
+        } = &mut c[NOOR];
+        group
+            .as_mut()
+            .unwrap()
+            .clear_pending_proposals(provider.storage())
+            .unwrap();
+
+        // Same through the update path of a commit without any proposal.
+        let renamed = c[NOOR].renamed("kenji");
+        let commit = c[NOOR].self_update_with(renamed);
+        for i in [KENJI, LINA] {
+            assert_eq!(
+                c[i].receive_commit(&roles, &commit),
+                Err(Refusal::IdentityChanged {
+                    member: "noor".into(),
+                    claimed: "kenji".into()
+                })
+            );
+            assert_eq!(c[i].epoch(), start);
+        }
+
+        // OpenMLS itself accepts the renaming: the check is the
+        // application's job. sam applies the commit without the rule.
+        let (_, staged) = c[SAM].stage(&commit);
+        let new_leaf = staged.update_path_leaf_node().expect("update path");
+        assert_eq!(identity_of(new_leaf.credential()), b"kenji");
+        assert!(
+            staged
+                .credentials_to_verify()
+                .any(|credential| identity_of(credential) == b"kenji")
+        );
+        c[SAM].merge(staged);
+        c[NOOR].merge_own();
+        assert_eq!(named(c[SAM].group(), "kenji"), 2);
+
+        // On that branch, the fake kenji removes the real one. The departure
+        // is decided on the leaf index, so this is still refused...
+        let kenji_leaf = c[KENJI].leaf();
+        let commit = c[NOOR].remove(&[kenji_leaf]);
+        assert_eq!(
+            c[SAM].receive_commit(&roles, &commit),
+            Err(Refusal::OwnerRemoved {
+                proposer: "kenji".into()
+            })
+        );
+        c[NOOR].drop_own_pending_commit();
+        // ...but removing lina passes, since roles follow the identity:
+        // without the identity check, a renamed member gets the owner's rights.
+        let lina_leaf = c[LINA].leaf();
+        let commit = c[NOOR].remove(&[lina_leaf]);
+        let (committer, staged) = c[SAM].stage(&commit);
+        assert_eq!(
+            check_commit(c[SAM].group(), &roles, &committer, &staged),
+            Ok(())
+        );
+
+        // kenji and lina, who applied the rule, are untouched.
+        let mut honest = vec![c.remove(KENJI), c.remove(KENJI)];
+        assert_same_epoch(&honest);
+        assert_eq!(honest[0].epoch(), start);
+        assert_eq!(named(honest[0].group(), "kenji"), 1);
+        assert_message(&mut honest, LINA, "noor is still noor here");
+    }
+
+    #[test]
+    fn step3_members_refuse_an_invitee_named_like_a_member() {
+        let mut c = room(&["kenji", "lina", "noor", "sam"]);
+        let roles = roles();
+        let start = c[KENJI].epoch();
+
+        // lina (moderator) adds an invitee whose KeyPackage says "kenji".
+        let impostor = Client::new("kenji");
+        let (commit, _) = c[LINA].add(&[impostor.key_package()]);
+        for i in [KENJI, NOOR, SAM] {
+            assert_eq!(
+                c[i].receive_commit(&roles, &commit),
+                Err(Refusal::DuplicateIdentity {
+                    proposer: "lina".into(),
+                    claimed: "kenji".into()
+                })
+            );
+        }
+        c[LINA].drop_own_pending_commit();
+
+        // Two invitees with the same name in one commit.
+        let first = Client::new("yuki");
+        let second = Client::new("yuki");
+        let (commit, _) = c[LINA].add(&[first.key_package(), second.key_package()]);
+        for i in [KENJI, NOOR, SAM] {
+            assert_eq!(
+                c[i].receive_commit(&roles, &commit),
+                Err(Refusal::DuplicateIdentity {
+                    proposer: "lina".into(),
+                    claimed: "yuki".into()
+                })
+            );
+        }
+        c[LINA].drop_own_pending_commit();
+        assert_same_epoch(&c);
+        assert_eq!(c[KENJI].epoch(), start);
+
+        // A new name is fine.
+        let mut yuki = Client::new("yuki");
+        let (commit, welcome) = c[LINA].add(&[yuki.key_package()]);
+        c[LINA].merge_own();
+        for i in [KENJI, NOOR, SAM] {
+            c[i].receive_commit(&roles, &commit)
+                .expect("a moderator adds a new identity");
+        }
+        yuki.join(&welcome);
+        c.push(yuki);
+        assert_same_epoch(&c);
+        assert_eq!(c[KENJI].epoch(), start + 1);
+        assert_message(&mut c, 4, "yuki joined");
+    }
+
     #[test]
     fn step3_members_accept_departure_and_own_key_renewal() {
         let mut c = room(&["kenji", "lina", "noor", "sam"]);
@@ -1276,7 +1579,7 @@ mod tests {
         let mut c = room(&["kenji", "lina", "noor", "sam"]);
         let roles = roles();
         let start = c[KENJI].epoch();
-        let lina_entries_before = c[LINA].storage_entries();
+        let lina_before = c[LINA].storage();
 
         // Same epoch: kenji adds yuki, lina removes sam. Neither merges yet.
         let mut yuki = Client::new("yuki");
@@ -1284,7 +1587,17 @@ mod tests {
         let sam_leaf = c[SAM].leaf();
         let lina_commit = c[LINA].remove(&[sam_leaf]);
         assert!(c[LINA].group().pending_commit().is_some());
-        let lina_entries_pending = c[LINA].storage_entries();
+        let lina_pending = c[LINA].storage();
+        // The pending commit lives in the GroupState entry (plus lina's own
+        // sender ratchet, advanced by sending it).
+        assert_eq!(
+            changed_labels(&lina_before, &lina_pending),
+            vec!["GroupState", "MessageSecrets"]
+        );
+        assert_ne!(
+            values_with_label(&lina_pending, "GroupState"),
+            values_with_label(&c[NOOR].storage(), "GroupState")
+        );
 
         // Every member collects both commits, in a different order, and
         // applies the rule.
@@ -1306,23 +1619,31 @@ mod tests {
         assert_eq!(c[KENJI].epoch(), start + 1);
         assert_eq!(c[KENJI].group().members().count(), 5);
         assert_message(&mut c, LINA, "yuki is in");
-        // lina keeps no leftover from her discarded commit (same storage
-        // footprint as noor, who never committed).
-        assert_eq!(c[LINA].storage_entries(), c[NOOR].storage_entries());
-        eprintln!(
-            "lina storage entries: before {lina_entries_before}, pending {lina_entries_pending}, \
-             after {}, noor {}",
-            c[LINA].storage_entries(),
-            c[NOOR].storage_entries()
+        // No leftover of the discarded commit: lina's GroupState entry is
+        // now the same as noor's (who never committed), and she has the
+        // same kinds and number of entries.
+        let lina_after = c[LINA].storage();
+        let noor_after = c[NOOR].storage();
+        assert_eq!(
+            values_with_label(&lina_after, "GroupState"),
+            values_with_label(&noor_after, "GroupState")
         );
+        assert_eq!(label_counts(&lina_after), label_counts(&noor_after));
+        assert!(!label_counts(&lina_after).contains_key("unknown"));
 
         // A late copy of lina's discarded commit is rejected by OpenMLS
         // itself (old epoch) and changes nothing.
         let epoch = c[NOOR].epoch();
+        let noor_before_late = c[NOOR].storage();
         let late = c[NOOR].process(&lina_commit);
-        eprintln!("late discarded commit: {:?}", late.as_ref().err());
-        assert!(late.is_err());
+        assert!(matches!(
+            late,
+            Err(ProcessMessageError::ValidationError(
+                ValidationError::WrongEpoch
+            ))
+        ));
         assert_eq!(c[NOOR].epoch(), epoch);
+        assert!(changed_labels(&noor_before_late, &c[NOOR].storage()).is_empty());
 
         // lina proposes her change again on the new epoch.
         let sam_leaf = c[SAM].leaf();

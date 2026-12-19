@@ -41,38 +41,40 @@ Dépendances directes : `openmls`, `openmls_libcrux_crypto`, `openmls_traits`. 9
 
 - **Un membre = un `Client`** : son propre fournisseur (`openmls_libcrux_crypto::Provider`, crypto libcrux et stockage en mémoire), sa paire Ed25519, sa `BasicCredential` (le pseudo) et son `MlsGroup`. Tous les messages passent par des octets (`tls_serialize_detached` puis `MlsMessageIn::tls_deserialize_exact`), comme sur le réseau. Format par défaut d'OpenMLS : messages de gestion chiffrés (`PURE_CIPHERTEXT_WIRE_FORMAT_POLICY`), arbre transmis dans le Welcome (`use_ratchet_tree_extension`).
 - **Rôles** : donnée applicative, pas MLS. Une table `Roles` associe l'identité (ici le pseudo) à `Owner`, `Moderator { appointed_at }` ou `Member`. Aucune extension MLS n'a été nécessaire.
-- **Règle** (`check_proposal`, `check_commit`), appliquée à chaque proposition d'un commit reçu, qu'elle soit dans le commit ou référencée :
-  - ajout : seulement par le owner ou un modérateur ;
-  - retrait de soi-même (départ, `/part`) : par n'importe qui ;
+- **Règle** (`check_proposal`, `check_commit`), appliquée à chaque proposition d'un commit reçu, qu'elle soit dans le commit ou référencée, et à la nouvelle feuille de l'auteur du commit :
+  - ajout : seulement par le owner ou un modérateur, et seulement pour une identité nouvelle (ni déjà dans le groupe, ni dans la table des rôles, ni deux fois dans le même commit) ;
+  - retrait de sa propre feuille (départ, `/part`) : par n'importe qui. Le départ se reconnaît à l'**index de feuille** (la feuille retirée est celle de l'auteur de la proposition), pas à l'identité ;
   - retrait d'un autre : seulement par le owner ou un modérateur, et jamais celui du owner ;
-  - `Update` et `SelfRemove` (ses propres clés, son propre départ) : par n'importe qui ;
-  - tout autre type (PSK, ReInit, ExternalInit, GroupContextExtensions, Custom) : refusé ;
-  - le chemin de mise à jour du commit ne renouvelle que les clés de son auteur, ce que tout membre peut faire.
+  - `Update` (ses propres clés) et `SelfRemove` (son propre départ) : par n'importe qui ;
+  - **continuité de l'identité** : la nouvelle feuille d'un `Update`, et celle du chemin de mise à jour d'un commit (`StagedCommit::update_path_leaf_node()`), doit porter la même identité que la feuille qu'elle remplace. OpenMLS ne le vérifie pas : il laisse un membre changer de credential (`LeafNodeParameters::builder().with_credential_with_key`). Ce sont les credentials que liste `StagedCommit::credentials_to_verify()` (chemin de mise à jour, `Update`, `Add`) ;
+  - tout autre type (PSK, ReInit, ExternalInit, GroupContextExtensions, Custom) : refusé.
   Un bannissement est un retrait plus une inscription dans la liste des bannis (donnée applicative) : même règle que le retrait.
 - **Départage** (`rank`, `resolve_epoch`) : clé de tri (classe de rôle, époque de nomination du modérateur, SHA-256 des octets du commit), la plus petite gagne. L'empreinte est calculée par `OpenMlsCrypto::hash` de libcrux.
 - **Mesures** (`measure`, `hpke_roundtrip`) : appelées par `main` et par les tests des étapes 5 et 6.
 
 Commandes, depuis `spikes/mls-xwing` :
 
-- `cargo test --release` : 10 tests, tous verts, 3,77 s ;
-- `cargo test` (debug) : 10 tests, tous verts, 132 s (surtout l'étape 5) ;
+- `cargo test --release` : 12 tests, tous verts, 3,76 s ;
+- `cargo test` (debug) : 12 tests, tous verts, 138 s (surtout l'étape 5) ;
 - `cargo run --release` : mesures des étapes 5 et 6, 62 s (lancé 3 fois : 62,3 / 62,0 / 62,8 s), surtout pour remplir l'arbre de 100 membres ;
 - `cargo clippy --all-targets -- -D warnings` et `cargo fmt --check` passent. Aucun `unsafe` (`unsafe_code = "forbid"`).
 
 ```
-running 10 tests
+running 12 tests
 test tests::step4_rank_orders_owner_then_earliest_moderator_then_hash ... ok
 test tests::step6_hpke_xwing_roundtrip_2k ... ok
 test tests::step7_short_xwing_key_in_key_package_panics_the_adder ... ok
 test tests::step2_plain_member_commits_a_moderator_proposal ... ok
 test tests::step1_group_of_three_messages_key_renewal_and_removal ... ok
 test tests::step3_members_accept_departure_and_own_key_renewal ... ok
+test tests::step3_members_refuse_a_member_renaming_herself ... ok
 test tests::step4_plain_members_tie_break_on_smallest_hash ... ok
 test tests::step3_members_refuse_unauthorized_commits ... ok
 test tests::step4_concurrent_commits_owner_wins_and_moderator_retries ... ok
+test tests::step3_members_refuse_an_invitee_named_like_a_member ... ok
 test tests::step5_sizes_and_timings ... ok
 
-test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.77s
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.76s
 ```
 
 ## Étape 1 - Groupe de 3
@@ -110,10 +112,20 @@ Les propositions isolées passent par le même chemin : `ProcessedMessageContent
 
 Test `step3_members_refuse_unauthorized_commits`, salon kenji, lina, noor, sam :
 
-- noor valide un commit qui contient sa propre proposition (dans le commit, `ProposalOrRefType::Proposal`) de retrait de kenji. kenji, lina et sam préparent le commit, voient une proposition `Remove(kenji)` dont l'auteur est noor, et la règle répond `OwnerRemoved { proposer: "noor" }`. Le commit n'est pas appliqué : tous restent à l'ancienne époque, et le nombre d'entrées de leur stockage ne change pas. noor abandonne son commit en attente (`clear_pending_commit`) ; les messages de kenji et de noor passent toujours à l'ancienne époque.
+- noor valide un commit qui contient sa propre proposition (dans le commit, `ProposalOrRefType::Proposal`) de retrait de kenji. kenji, lina et sam préparent le commit, voient une proposition `Remove(kenji)` dont l'auteur est noor, et la règle répond `OwnerRemoved { proposer: "noor" }`. Le commit n'est pas appliqué : tous restent à l'ancienne époque, sans nouvelle entrée dans leur stockage. Le stockage n'est pas pour autant intact : déchiffrer le commit fait avancer le cliquet de noor chez chacun, et le test vérifie, en comparant toutes les entrées (clés et valeurs) avant et après, que seule l'entrée `MessageSecrets` est réécrite. noor abandonne son commit en attente (`clear_pending_commit`) ; les messages de kenji et de noor passent toujours à l'ancienne époque.
 - noor tente de retirer sam : refus `RemoveByPlainMember`. noor tente d'ajouter yuki : refus `AddByPlainMember`.
 - noor envoie une proposition isolée de retrait de sam : les autres la refusent et ne la rangent pas. Le commit de noor qui la référence ne peut alors même pas être traité (`process_message` échoue avec `InvalidCommit(MissingProposal)`). Refuser une proposition suffit donc à refuser tout commit qui la reprend.
 - Fin du test : tous à l'époque de départ, messages lisibles.
+
+Test `step3_members_refuse_a_member_renaming_herself` :
+
+- noor envoie une proposition `Update` dont la nouvelle feuille porte le credential « kenji » (même clé de signature) : kenji, lina et sam la refusent (`IdentityChanged { member: "noor", claimed: "kenji" }`) ;
+- noor fait un commit sans proposition, dont le chemin de mise à jour porte « kenji » : kenji et lina le refusent de même et restent à l'époque de départ ;
+- **OpenMLS, lui, l'accepte** : sam l'applique sans la règle, le commit préparé montre « kenji » dans `update_path_leaf_node()` et dans `credentials_to_verify()`, et l'arbre de sam compte ensuite deux « kenji » ;
+- sur cette branche, la fausse kenji propose de retirer le vrai : refus `OwnerRemoved`, parce que le départ se reconnaît à l'index de feuille (l'ancienne règle, qui comparait les identités, l'aurait pris pour un départ). Mais son retrait de lina passe la règle, puisque les rôles suivent l'identité : sans la continuité de l'identité, un membre renommé hérite des droits du owner ;
+- kenji et lina, qui ont appliqué la règle, gardent un seul « kenji » et échangent toujours.
+
+Test `step3_members_refuse_an_invitee_named_like_a_member` : lina (modératrice) ajoute un invité dont la KeyPackage dit « kenji » : refus `DuplicateIdentity { proposer: "lina", claimed: "kenji" }` ; deux invités « yuki » dans le même commit : même refus ; un seul « yuki » : accepté, il rejoint et lit le salon.
 
 Test `step3_members_accept_departure_and_own_key_renewal` : sam quitte le salon (`leave_group`, proposition de retrait de lui-même), noor valide le départ, tous l'acceptent ; puis noor renouvelle ses clés, accepté aussi. Époques départ + 1 puis + 2.
 
@@ -133,15 +145,15 @@ Test `step4_plain_members_tie_break_on_smallest_hash` : noor et sam renouvellent
 
 ### Se débarrasser de la validation écartée
 
-- **Chez les autres membres** : le `StagedCommit` écarté n'est pas appliqué, il suffit de le laisser tomber. Une copie qui arrive en retard, après l'application du gagnant, est refusée par OpenMLS lui-même (`ValidationError(WrongEpoch)`) et ne change rien.
-- **Chez son auteur** (lina) : appliquer le commit gagnant (`merge_staged_commit`) efface aussi son commit en attente ; `pending_commit()` revient à `None`. `clear_pending_commit` fait la même chose sans appliquer de commit (cas de noor à l'étape 3). Le stockage de lina compte 11 entrées avant son commit, pendant qu'il est en attente et après l'application de celui de kenji, autant que noor qui n'a rien validé : aucun reste.
+- **Chez les autres membres** : le `StagedCommit` écarté n'est pas appliqué, il suffit de le laisser tomber. Une copie qui arrive en retard, après l'application du gagnant, est refusée par OpenMLS lui-même (`ValidationError(WrongEpoch)`) et ne modifie aucune entrée du stockage.
+- **Chez son auteur** (lina) : appliquer le commit gagnant (`merge_staged_commit`) efface aussi son commit en attente ; `pending_commit()` revient à `None`. `clear_pending_commit` fait la même chose sans appliquer de commit (cas de noor à l'étape 3). La preuve qu'il ne reste rien est `pending_commit()` à `None`, et le stockage le confirme : pendant l'attente, l'entrée `GroupState` de lina (où vit le commit en attente) diffère de celle de noor ; après l'application du commit de kenji, elle lui est identique octet pour octet, et lina a les mêmes types d'entrées en même nombre que noor, qui n'a rien validé. Le nombre d'entrées seul ne voyait rien : 11 avant, pendant et après.
 - **Proposition par référence** : les propositions en attente sont vidées au changement d'époque ; l'auteur doit les renvoyer.
 
 ### Ce que le spike ne règle pas
 
 - Le départage suppose que chaque membre **attende** avant d'appliquer un commit, y compris le sien, le temps de recevoir les commits concurrents de la même époque. Un membre qui applique trop tôt un commit perdant se retrouve sur une branche : OpenMLS ne sait pas revenir en arrière une fois le commit appliqué. Pour le plan 2 : une fenêtre de collecte par époque, et une sortie de secours. OpenMLS 0.9.2 propose une fonctionnalité `fork-resolution` (retirer puis rajouter les membres partis sur la mauvaise branche, ou recréer le groupe) ; elle n'a pas été essayée.
 - Un commit refusé n'envoie aucun refus explicite : son auteur le comprend parce que personne ne le suit. Il faut un délai au bout duquel il abandonne son commit en attente.
-- L'identité de la table des rôles est ici le pseudo de la `BasicCredential`. Dans Akiba ce sera la clé publique Ed25519 du membre.
+- L'identité de la table des rôles est ici le pseudo de la `BasicCredential`. Dans Akiba ce sera la clé publique Ed25519 du membre ; il faudra alors une règle explicite pour le changement de clé de signature (`self_update_with_new_signer`), qui change aussi l'identité.
 
 ## Étape 5 - Tailles et temps
 
@@ -247,11 +259,11 @@ Critère de succès : étapes 1 à 4 réussies, commit d'ajout à 100 membres so
 |---|---|
 | Étape 1 : groupe de 3, messages, renouvellement, retrait | oui |
 | Étape 2 : validation par un simple membre | oui, tous à la même époque |
-| Étape 3 : refus d'une validation non autorisée | oui, avant application, par `StagedCommit::queued_proposals()` ; le groupe reste à l'ancienne époque |
+| Étape 3 : refus d'une validation non autorisée | oui, avant application, par `StagedCommit::queued_proposals()` et `update_path_leaf_node()`, continuité de l'identité comprise ; le groupe reste à l'ancienne époque |
 | Étape 4 : validations simultanées, règle de départage | oui, tous gardent le commit de kenji, lina repropose le sien |
 | Commit d'ajout à 100 membres sous 1 Mo | oui : 125,7 Kio (arbre creux), 20,5 Kio (arbre plein), 268,4 Kio pour 99 ajouts d'un coup |
 
-- **ADR 0003** : confirmée. Rôles en donnée applicative, règle appliquée au commit préparé, départage applicatif ; ajouts du spike : fenêtre de collecte avant d'appliquer un commit, vérification de longueur des clés reçues, bourrage des messages.
+- **ADR 0003** : confirmée. Rôles en donnée applicative, règle appliquée au commit préparé, départage applicatif ; ajouts du spike : continuité de l'identité, fenêtre de collecte avant d'appliquer un commit, vérification de longueur des clés reçues, bourrage des messages.
 - **ADR 0008** : libcrux confirmé, avec une réserve : la version stable d'OpenMLS embarque un libcrux-kem vulnérable et la panique est atteignable. Le plan 2 part sur OpenMLS 0.10 dès sa sortie stable (ou épingle la RC si elle tarde, décision du porteur), et vérifie dans tous les cas la longueur des clés HPKE reçues.
 
 ## Écarts par rapport au plan
@@ -259,16 +271,16 @@ Critère de succès : étapes 1 à 4 réussies, commit d'ajout à 100 membres so
 - **sam ajouté au salon** pour l'étape 2 (le groupe de l'étape 1 n'a que kenji, lina, noor), décision du contrôleur. Chaque test part de son propre salon.
 - **Rôles hors MLS** : table dans le code, aucune extension MLS (décision du contrôleur, OpenMLS ne l'a pas imposé).
 - **Pas d'`openmls_basic_credential`** : signature par libcrux pour rester sur une seule bibliothèque.
-- **Tests ajoutés** : départ et renouvellement acceptés (étape 3), départage entre simples membres et ordre des modérateurs (étape 4), arbre plein en plus de l'arbre creux (étape 5), panique de libcrux-kem (étape 7). Une copie temporaire avec les versions candidates 0.10 a servi de comparaison, elle n'est pas dans le dépôt.
+- **Tests ajoutés** : départ et renouvellement acceptés, membre qui se renomme, invité au nom déjà pris (étape 3), départage entre simples membres et ordre des modérateurs (étape 4), arbre plein en plus de l'arbre creux (étape 5), panique de libcrux-kem (étape 7). Une copie temporaire avec les versions candidates 0.10 a servi de comparaison, elle n'est pas dans le dépôt.
 - **Linux et macOS** : hors mesures (calcul pur), tests exécutés sous Windows seulement.
 
 ## Points à suivre (plan 2)
 
 1. Monter sur OpenMLS 0.10 et openmls_libcrux_crypto 0.5 dès leur sortie stable (libcrux-kem 0.0.12, plus d'avis RustSec). En attendant, ou en plus : refuser toute KeyPackage ou feuille dont une clé HPKE ne fait pas 1 216 octets, avant de la passer à OpenMLS.
 2. Fenêtre de collecte des commits par époque, y compris pour ses propres commits, puis règle de départage ; délai d'abandon d'un commit que personne ne suit ; essayer `fork-resolution` pour un membre qui aurait appliqué le mauvais commit.
-3. Vérifier chaque proposition isolée avant `store_pending_proposal`, et chaque commit préparé avant `merge_staged_commit`, avec la règle de ce spike ; refuser par défaut tout type de proposition non prévu.
+3. Vérifier chaque proposition isolée avant `store_pending_proposal`, et chaque commit préparé avant `merge_staged_commit`, avec la règle de ce spike, continuité de l'identité comprise (tous les credentials de `credentials_to_verify()`) ; refuser par défaut tout type de proposition non prévu.
 4. Fixer un bourrage des messages applicatifs (`padding_size`).
-5. Identité de la table des rôles : la clé publique Ed25519, pas le pseudo.
+5. Identité de la table des rôles : la clé publique Ed25519, pas le pseudo, avec une règle explicite pour la rotation de la clé de signature.
 6. Stockage : OpenMLS écrit son état par le trait `StorageProvider` ; le plan 2 doit le brancher sur redb chiffré (ADR 0009) au lieu du stockage en mémoire.
 7. Suivre RustSec **et** les avis GitHub d'OpenMLS et de libcrux ; les avis libcrux-kem n'apparaissent que sur RustSec.
 8. Suite IETF : OpenMLS 0.10 ajoute au fournisseur libcrux les suites du brouillon `draft-ietf-mls-pq-ciphersuites` (ML-KEM-768 + X25519, codes provisoires 0x004E et 0x004F). Ce sera la cible de migration quand le brouillon sera publié.
