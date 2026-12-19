@@ -28,7 +28,7 @@
 - Un numéro de version de protocole dans chaque message réseau. Vanguards en mode « lite » pour les utilisateurs.
 - Données de test : pseudos inventés (kenji, lina, noor, sam, yuki, orin), jamais le nom du porteur.
 
-## Décisions de ce plan (mes choix, à valider à la relecture)
+## Décisions de ce plan (mes choix, validés par le porteur le 19/12/2026)
 
 1. **Crates** : `akiba-tor`, `akiba-mls`, `akiba-core`, `akiba-ui-generated`, `akiba-ui` (binaire `akiba`) et `akiba-policy` (tests de règles du dépôt, sans code). Sens des dépendances : `akiba-ui` → `akiba-core` → (`akiba-tor`, `akiba-mls`, `akiba-messages`) → `akiba-store` → `akiba-proto`.
 2. **Clés et arti** : magasin de clés d'arti **éphémère** (fonctionnalité `ephemeral-keystore`), rien n'est écrit en clair par arti. Les clés durables (identité du service privé, clés d'autorisation) vivent dans la base chiffrée et sont données à arti au lancement (`launch_onion_service_with_hsid`, `insert_service_discovery_key`). arti garde son état (gardes, cache) dans `<profil>/tor/`.
