@@ -36,7 +36,7 @@ Sans ces accès, les spikes tournent sous Windows et le rapport marque Linux et 
 
 ---
 
-### Tâche 1 : Spike Tor (ADR 0002, 0011)
+### Task 1: Spike Tor (ADR 0002, 0011)
 
 **Fichiers :**
 - Créer : `spikes/tor-onion/Cargo.toml`, `spikes/tor-onion/src/main.rs`
@@ -72,7 +72,7 @@ git add spikes/tor-onion docs/spikes/tor.md docs/decisions/0002-transport-tor-ar
 git commit -m "spike: arti onion hosting, restricted discovery and bridges"
 ```
 
-### Tâche 2 : Spike MLS X-Wing (ADR 0003, 0008)
+### Task 2: Spike MLS X-Wing (ADR 0003, 0008)
 
 **Fichiers :**
 - Créer : `spikes/mls-xwing/Cargo.toml`, `spikes/mls-xwing/src/main.rs` (scénarios en tests `#[test]`)
@@ -94,7 +94,7 @@ git add spikes/mls-xwing docs/spikes/mls.md docs/decisions/0003-chiffrement-grou
 git commit -m "spike: OpenMLS X-Wing groups, member commits and tie-break"
 ```
 
-### Tâche 3 : Spike interface Slint (ADR 0007)
+### Task 3: Spike interface Slint (ADR 0007)
 
 **Fichiers :**
 - Créer : `spikes/ui-slint/Cargo.toml`, `spikes/ui-slint/build.rs`, `spikes/ui-slint/ui/main.slint`, `spikes/ui-slint/src/main.rs`

@@ -24,9 +24,9 @@ Suivi d'avancement : cocher au fur et à mesure. Chaque étape se termine par un
 
 ## Phase 1 - Socle
 
-- [ ] Workspace Cargo, CI (clippy, fmt, tests, audit, deny)
-- [ ] Profil local : mot de passe, Argon2id, base redb chiffrée, identité durable, empreinte courte
-- [ ] Messages éphémères en mémoire avec durée de vie de 12 h (test avec horloge simulée), et messages permanents chiffrés sur disque, signature interne de l'auteur
+- [x] Workspace Cargo, CI (clippy, fmt, tests, audit, deny)
+- [x] Profil local : mot de passe, Argon2id, base redb chiffrée, identité durable, empreinte courte
+- [x] Messages éphémères en mémoire avec durée de vie de 12 h (test avec horloge simulée), et messages permanents chiffrés sur disque, signature interne de l'auteur
 
 ## Phase 2 - Contacts et conversations privées
 

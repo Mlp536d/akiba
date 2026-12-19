@@ -106,6 +106,7 @@ L'interface native (Slint, ADR 0007) supprime la surface « webview » de la ver
   - les messages permanents sont rechiffrés avec la clé du profil dès leur réception ;
   - les anciennes clés d'époque sont donc supprimées, et un message éphémère enregistré sur le réseau ne peut plus être déchiffré.
 - Aucun contenu dans les journaux (logs).
+- **Suppression d'un message permanent** (« supprimer pour tout le monde ») : l'ancien enregistrement scellé reste dans des pages libérées de `profile.redb` jusqu'à leur réutilisation (copie sur écriture). Il reste chiffré avec la clé du profil ; un plan ultérieur pourra compacter le fichier.
 
 ### Médias
 
