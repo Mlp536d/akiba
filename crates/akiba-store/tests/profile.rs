@@ -76,3 +76,47 @@ fn nick_change_persists() {
         "yuki"
     );
 }
+
+/// Moves every sealed value of table `r` to the next key: each record then fails
+/// authentication (its associated data names another key).
+fn rotate_sealed_records(dir: &std::path::Path) {
+    use redb::{Database, ReadableTable, TableDefinition};
+    let records: TableDefinition<&[u8], &[u8]> = TableDefinition::new("r");
+    let db = Database::open(dir.join("profile.redb")).unwrap();
+    let tx = db.begin_write().unwrap();
+    {
+        let mut t = tx.open_table(records).unwrap();
+        let entries: Vec<(Vec<u8>, Vec<u8>)> = t
+            .iter()
+            .unwrap()
+            .map(|e| {
+                let (k, v) = e.unwrap();
+                (k.value().to_vec(), v.value().to_vec())
+            })
+            .collect();
+        assert!(entries.len() >= 2);
+        for (i, (key, _)) in entries.iter().enumerate() {
+            let value = &entries[(i + 1) % entries.len()].1;
+            t.insert(key.as_slice(), value.as_slice()).unwrap();
+        }
+    }
+    tx.commit().unwrap();
+}
+
+#[test]
+fn swapped_records_after_unlock_are_damaged() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _) = Profile::create(
+        dir.path(),
+        Nick::parse("kenji").unwrap(),
+        "correct horse",
+        FAST,
+    )
+    .unwrap();
+    drop(store);
+    rotate_sealed_records(dir.path());
+    assert!(matches!(
+        Profile::unlock(dir.path(), "correct horse"),
+        Err(ProfileError::Damaged)
+    ));
+}

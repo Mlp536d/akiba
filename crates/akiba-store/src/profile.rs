@@ -9,7 +9,7 @@ use thiserror::Error;
 use zeroize::Zeroizing;
 
 use crate::kdf::KdfParams;
-use crate::record::Table;
+use crate::record::{RecordError, Table};
 use crate::store::{EncryptedStore, StoreError, WriteOp};
 
 /// Minimum password length, counted in characters.
@@ -23,9 +23,22 @@ pub enum ProfileError {
     #[error("password is too short")]
     PasswordTooShort,
     #[error(transparent)]
-    Store(#[from] StoreError),
+    Store(StoreError),
     #[error("profile data is missing or damaged")]
     Damaged,
+}
+
+impl From<StoreError> for ProfileError {
+    /// Once the store is open the password is right: a record that fails
+    /// authentication is damage, not a store error.
+    fn from(e: StoreError) -> ProfileError {
+        match e {
+            StoreError::Record(RecordError::Decrypt | RecordError::BadPadding) => {
+                ProfileError::Damaged
+            }
+            e => ProfileError::Store(e),
+        }
+    }
 }
 
 pub struct Profile {

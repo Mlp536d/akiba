@@ -275,3 +275,42 @@ fn noncanonical_reencoding_is_a_duplicate_in_the_log() {
     }
     assert_eq!(log.read(&ROOM, 0, 10).unwrap().len(), 1);
 }
+
+#[test]
+fn permanent_log_reports_swapped_records_as_damaged() {
+    use redb::{Database, ReadableTable, TableDefinition};
+    let dir = tempfile::tempdir().unwrap();
+    let store = EncryptedStore::create(dir.path(), b"correct horse", FAST).unwrap();
+    let log = PermanentLog::new(&store);
+    log.append(&say(1, ROOM, MessageMode::Permanent, "a"))
+        .unwrap();
+    log.append(&say(2, ROOM, MessageMode::Permanent, "b"))
+        .unwrap();
+    drop(store);
+    {
+        let records: TableDefinition<&[u8], &[u8]> = TableDefinition::new("r");
+        let db = Database::open(dir.path().join("profile.redb")).unwrap();
+        let tx = db.begin_write().unwrap();
+        {
+            let mut t = tx.open_table(records).unwrap();
+            let entries: Vec<(Vec<u8>, Vec<u8>)> = t
+                .iter()
+                .unwrap()
+                .map(|e| {
+                    let (k, v) = e.unwrap();
+                    (k.value().to_vec(), v.value().to_vec())
+                })
+                .collect();
+            for (i, (key, _)) in entries.iter().enumerate() {
+                let value = &entries[(i + 1) % entries.len()].1;
+                t.insert(key.as_slice(), value.as_slice()).unwrap();
+            }
+        }
+        tx.commit().unwrap();
+    }
+    let store = EncryptedStore::open(dir.path(), b"correct horse").unwrap();
+    assert!(matches!(
+        PermanentLog::new(&store).read(&ROOM, 0, 10),
+        Err(PermanentError::Damaged)
+    ));
+}

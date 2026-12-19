@@ -19,6 +19,7 @@ dependencies = [
  "akiba-proto",
  "akiba-store",
  "postcard",
+ "redb",
  "tempfile",
  "thiserror",
  "zeroize",

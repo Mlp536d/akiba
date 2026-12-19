@@ -264,3 +264,72 @@ fn create_refuses_unusable_kdf_params_without_touching_the_disk() {
     ));
     assert!(!target.exists());
 }
+
+#[test]
+fn out_of_memory_maps_to_io() {
+    use akiba_store::kdf::KdfError;
+    assert!(matches!(
+        StoreError::from(KdfError::OutOfMemory),
+        StoreError::Io(e) if e.kind() == std::io::ErrorKind::OutOfMemory
+    ));
+    assert!(matches!(
+        StoreError::from(KdfError::InvalidParams),
+        StoreError::InvalidKdfParams
+    ));
+}
+
+#[test]
+fn missing_records_table_is_corrupted() {
+    use redb::{Database, TableDefinition};
+    let dir = tempfile::tempdir().unwrap();
+    drop(EncryptedStore::create(dir.path(), PW, FAST).unwrap());
+    {
+        let db = Database::open(dir.path().join("profile.redb")).unwrap();
+        let tx = db.begin_write().unwrap();
+        let records: TableDefinition<&[u8], &[u8]> = TableDefinition::new("r");
+        assert!(tx.delete_table(records).unwrap());
+        tx.commit().unwrap();
+    }
+    assert!(matches!(
+        EncryptedStore::open(dir.path(), PW),
+        Err(StoreError::Corrupted)
+    ));
+}
+
+#[test]
+fn create_errors_are_distinct() {
+    let dir = tempfile::tempdir().unwrap();
+    let held = EncryptedStore::create(dir.path(), PW, FAST).unwrap();
+    assert!(matches!(
+        EncryptedStore::create(dir.path(), PW, FAST),
+        Err(StoreError::AlreadyOpen)
+    ));
+    drop(held);
+    assert!(matches!(
+        EncryptedStore::create(dir.path(), PW, FAST),
+        Err(StoreError::AlreadyExists)
+    ));
+    let file = dir.path().join("not-a-dir");
+    fs::write(&file, b"x").unwrap();
+    assert!(matches!(
+        EncryptedStore::create(&file, PW, FAST),
+        Err(StoreError::Io(_))
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_dir_is_io_not_not_found() {
+    use std::os::unix::fs::PermissionsExt;
+    let parent = tempfile::tempdir().unwrap();
+    let dir = parent.path().join("profile");
+    drop(EncryptedStore::create(&dir, PW, FAST).unwrap());
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o000)).unwrap();
+    // Root ignores permission bits: then there is nothing to check.
+    let bits_enforced = fs::read_dir(&dir).is_err();
+    let result = EncryptedStore::open(&dir, PW);
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    if bits_enforced {
+        assert!(matches!(result, Err(StoreError::Io(_))), "{result:?}");
+    }
+}

@@ -1,6 +1,6 @@
 //! Encrypted redb store: every value is sealed and every key is a keyed hash.
 
-use crate::kdf::{KdfParams, StoreKeys, derive_master_key};
+use crate::kdf::{KdfError, KdfParams, StoreKeys, derive_master_key};
 use crate::lock::ProfileLock;
 use crate::record::{self, RecordError, Table};
 use redb::{
@@ -41,9 +41,9 @@ pub enum StoreError {
     /// never reads as corrupted, since a UI could offer a reset.
     #[error("profile file is corrupted")]
     Corrupted,
-    /// The key derivation costs are outside the accepted limits, or cannot be
-    /// run (for example not enough memory). Returned by `create` before any
-    /// disk access.
+    /// The key derivation costs are outside the accepted limits. Returned by
+    /// `create` before any disk access. Not enough memory to run them is `Io`
+    /// with `ErrorKind::OutOfMemory`.
     #[error("invalid key derivation parameters")]
     InvalidKdfParams,
     #[error("unsupported profile format {0}")]
@@ -59,6 +59,15 @@ pub enum StoreError {
     /// carries profile content.
     #[error("storage backend error: {0}")]
     Backend(String),
+}
+
+impl From<KdfError> for StoreError {
+    fn from(e: KdfError) -> StoreError {
+        match e {
+            KdfError::InvalidParams => StoreError::InvalidKdfParams,
+            KdfError::OutOfMemory => StoreError::Io(ErrorKind::OutOfMemory.into()),
+        }
+    }
 }
 
 fn backend<E: std::fmt::Display>(e: E) -> StoreError {
@@ -202,18 +211,17 @@ impl EncryptedStore {
         }
         let mut salt = [0u8; 16];
         getrandom::fill(&mut salt).map_err(backend)?;
-        let master = derive_master_key(password, &salt, &params)
-            .map_err(|_| StoreError::InvalidKdfParams)?;
+        let master = derive_master_key(password, &salt, &params)?;
         fs::create_dir_all(dir)?;
         let lock = ProfileLock::acquire(dir)?;
         let path = dir.join(DB_FILE);
-        if path.exists() {
+        if path.try_exists()? {
             return Err(StoreError::AlreadyExists);
         }
         let keys = StoreKeys::from_master(&master);
         drop(master);
 
-        let db = Database::create(&path).map_err(backend)?;
+        let db = Database::create(&path).map_err(open_error)?;
         // The check record lives in `meta` under a plaintext key, so its
         // absence is detectable without the password (unlike records in `r`).
         let sealed = record::seal(&keys, Table::Check, CHECK_KEY, CHECK_VALUE)?;
@@ -245,7 +253,7 @@ impl EncryptedStore {
     /// Opens an existing profile database.
     pub fn open(dir: &Path, password: &[u8]) -> Result<EncryptedStore, StoreError> {
         let path = dir.join(DB_FILE);
-        if !path.exists() {
+        if !path.try_exists()? {
             return Err(StoreError::NotFound);
         }
         let lock = ProfileLock::acquire(dir)?;
@@ -255,8 +263,11 @@ impl EncryptedStore {
         if !params.within_limits() {
             return Err(StoreError::Corrupted);
         }
-        let master =
-            derive_master_key(password, &salt, &params).map_err(|_| StoreError::Corrupted)?;
+        let master = derive_master_key(password, &salt, &params).map_err(|e| match e {
+            // The costs passed `within_limits`: Argon2 refusing them means bad data.
+            KdfError::InvalidParams => StoreError::Corrupted,
+            KdfError::OutOfMemory => StoreError::from(e),
+        })?;
         let keys = StoreKeys::from_master(&master);
         drop(master);
 
@@ -266,6 +277,11 @@ impl EncryptedStore {
             Ok(_) | Err(RecordError::BadPadding) => return Err(StoreError::Corrupted),
             Err(RecordError::Decrypt) => return Err(StoreError::WrongPassword),
             Err(e) => return Err(StoreError::Record(e)),
+        }
+        // Every read expects the records table: its absence is damage, reported now.
+        {
+            let tx = db.begin_read().map_err(transaction_error)?;
+            tx.open_table(RECORDS).map_err(table_error)?;
         }
         Ok(EncryptedStore {
             db,

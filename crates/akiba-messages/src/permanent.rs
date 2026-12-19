@@ -16,7 +16,7 @@ use akiba_proto::message::{
     MessageError, MessageId, MessageKey, MessageMode, RoomId, SignedMessage,
 };
 use akiba_proto::wire;
-use akiba_store::record::Table;
+use akiba_store::record::{RecordError, Table};
 use akiba_store::store::{EncryptedStore, StoreError, StoreTxn};
 use zeroize::Zeroizing;
 
@@ -33,9 +33,22 @@ pub enum PermanentError {
     #[error("another message was already logged with this author and id")]
     Equivocation,
     #[error("store error: {0}")]
-    Store(#[from] StoreError),
+    Store(StoreError),
     #[error("stored record is damaged")]
     Damaged,
+}
+
+impl From<StoreError> for PermanentError {
+    /// The store is open, so the key is right: a record that fails authentication
+    /// is damage, not a store error.
+    fn from(e: StoreError) -> PermanentError {
+        match e {
+            StoreError::Record(RecordError::Decrypt | RecordError::BadPadding) => {
+                PermanentError::Damaged
+            }
+            e => PermanentError::Store(e),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

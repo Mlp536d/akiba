@@ -45,6 +45,9 @@ pub const MAX_P_COST: u32 = 16;
 pub enum KdfError {
     #[error("invalid key derivation parameters")]
     InvalidParams,
+    /// The working memory could not be allocated. Nothing is damaged.
+    #[error("not enough memory for key derivation")]
+    OutOfMemory,
 }
 
 /// Key derived from the profile password. Wiped on drop.
@@ -109,7 +112,7 @@ pub fn derive_master_key(
     let mut memory: Zeroizing<Vec<Block>> = Zeroizing::new(Vec::new());
     memory
         .try_reserve_exact(block_count)
-        .map_err(|_| KdfError::InvalidParams)?;
+        .map_err(|_| KdfError::OutOfMemory)?;
     memory.resize(block_count, Block::default());
     let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, argon_params);
     let mut key = MasterKey([0; 32]);
