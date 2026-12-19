@@ -127,3 +127,29 @@ fn ephemeral_text_never_reaches_disk() {
     assert!(!contains(&raw, b"PERMANENT-MARKER"));
     assert_eq!(eph.len(), 1);
 }
+
+#[test]
+fn delete_refuses_an_index_entry_pointing_at_another_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = EncryptedStore::create(dir.path(), b"correct horse", FAST).unwrap();
+    let log = PermanentLog::new(&store);
+    let a = say(1, ROOM, MessageMode::Permanent, "message a");
+    log.append(&a).unwrap();
+    let b = say(2, ROOM, MessageMode::Permanent, "message b");
+    // Key and value encodings duplicated from permanent.rs on purpose:
+    // room (32 bytes) then message id (16 bytes); value is postcard u64 (0 is one byte).
+    let mut key = Vec::new();
+    key.extend_from_slice(&ROOM.0);
+    key.extend_from_slice(&b.message.id.0);
+    store
+        .put(akiba_store::record::Table::MessageIndex, &key, &[0u8])
+        .unwrap();
+    assert!(matches!(
+        log.delete_for_everyone(&ROOM, &b.message.id),
+        Err(PermanentError::Damaged)
+    ));
+    let entries = log.read(&ROOM, 0, 10).unwrap();
+    assert!(
+        matches!(&entries[0], StoredEntry::Message { seq: 0, message } if message.message.id == a.message.id)
+    );
+}

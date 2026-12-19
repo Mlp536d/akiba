@@ -43,6 +43,9 @@ pub enum StoredEntry {
     Deleted { seq: u64, id: MessageId },
 }
 
+/// Single-writer contract: appends and deletions on one store must not run
+/// concurrently; the caller serializes them. A store-level lock or a
+/// read-modify-write transaction will come with the plan that adds concurrent receive.
 pub struct PermanentLog<'a> {
     store: &'a EncryptedStore,
 }
@@ -94,6 +97,8 @@ impl<'a> PermanentLog<'a> {
         }
     }
 
+    /// Appends a permanent message. The caller must serialize appends and deletions
+    /// on one store (see [`PermanentLog`]).
     pub fn append(&self, msg: &SignedMessage) -> Result<AppendOutcome, PermanentError> {
         msg.verify().map_err(PermanentError::Invalid)?;
         if msg.message.mode != MessageMode::Permanent {
@@ -166,6 +171,7 @@ impl<'a> PermanentLog<'a> {
 
     /// Replaces a stored message by a tombstone. Returns `false` if the message is
     /// unknown or already deleted. Permission checks belong to a later plan.
+    /// The caller must serialize appends and deletions on one store (see [`PermanentLog`]).
     pub fn delete_for_everyone(
         &self,
         room: &RoomId,
@@ -180,6 +186,12 @@ impl<'a> PermanentLog<'a> {
             .get(Table::Messages, &key)?
             .ok_or(PermanentError::Damaged)?;
         match Self::decode_entry(room, seq, &value)? {
+            StoredEntry::Deleted { id: stored, .. } if stored != *id => {
+                Err(PermanentError::Damaged)
+            }
+            StoredEntry::Message { message, .. } if message.message.id != *id => {
+                Err(PermanentError::Damaged)
+            }
             StoredEntry::Deleted { .. } => Ok(false),
             StoredEntry::Message { .. } => {
                 let mut tombstone = Vec::with_capacity(17);
