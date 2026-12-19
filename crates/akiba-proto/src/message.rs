@@ -8,10 +8,11 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-use crate::PROTOCOL_VERSION;
 use crate::identity::{Identity, PublicIdentity};
+use crate::{PROTOCOL_VERSION, SUPPORTED_VERSIONS};
 
 const MESSAGE_DOMAIN: &[u8] = b"akiba/msg/v1";
+const DIRECT_ROOM_DOMAIN: &[u8] = b"akiba/dm/v1";
 
 /// Maximum text size of a message, in UTF-8 bytes.
 pub const MAX_TEXT_BYTES: usize = 4096;
@@ -33,6 +34,20 @@ pub struct Timestamp(pub u64);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct RoomId(pub [u8; 32]);
 
+impl RoomId {
+    /// Room of the private conversation between two contacts: the same on both sides.
+    /// SHA-256("akiba/dm/v1" || smaller key || larger key), keys compared as bytes.
+    pub fn direct(a: &PublicIdentity, b: &PublicIdentity) -> RoomId {
+        let (a, b) = (a.to_bytes(), b.to_bytes());
+        let (low, high) = if a <= b { (a, b) } else { (b, a) };
+        let mut hasher = Sha256::new();
+        hasher.update(DIRECT_ROOM_DOMAIN);
+        hasher.update(low);
+        hasher.update(high);
+        RoomId(hasher.finalize().into())
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct MessageId(pub [u8; 16]);
 
@@ -42,6 +57,14 @@ impl MessageId {
         getrandom::fill(&mut id).expect("system randomness unavailable");
         MessageId(id)
     }
+}
+
+/// Deduplication key of a message: two messages with the same key and different
+/// content are an equivocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct MessageKey {
+    pub author: PublicIdentity,
+    pub id: MessageId,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -116,8 +139,8 @@ pub struct AuthoredMessage {
 
 impl AuthoredMessage {
     /// Canonical bytes to sign: postcard of the header fields plus the
-    /// SHA-256 of the postcard-encoded body.
-    fn signing_bytes(&self) -> Vec<u8> {
+    /// SHA-256 of the postcard-encoded body. Fixed by `tests/vectors.rs`.
+    pub fn signing_bytes(&self) -> Vec<u8> {
         let body_hash = body_hash(&self.body);
         postcard::to_allocvec(&(
             self.version,
@@ -129,6 +152,11 @@ impl AuthoredMessage {
             body_hash,
         ))
         .expect("tuple encoding cannot fail")
+    }
+
+    /// SHA-256 of `signing_bytes`: identifies the signed content, never the raw envelope.
+    pub fn content_hash(&self) -> [u8; 32] {
+        Sha256::digest(self.signing_bytes()).into()
     }
 
     fn check_text_size(&self) -> Result<(), MessageError> {
@@ -168,10 +196,17 @@ impl SignedMessage {
         Ok(SignedMessage { message, signature })
     }
 
+    pub fn key(&self) -> MessageKey {
+        MessageKey {
+            author: self.message.author,
+            id: self.message.id,
+        }
+    }
+
     /// Checks, in order: version, text size, signature.
     pub fn verify(&self) -> Result<(), MessageError> {
         let m = &self.message;
-        if m.version != PROTOCOL_VERSION {
+        if !SUPPORTED_VERSIONS.contains(&m.version) {
             return Err(MessageError::UnsupportedVersion(m.version));
         }
         m.check_text_size()?;

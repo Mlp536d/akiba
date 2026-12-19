@@ -26,18 +26,28 @@ pub fn encode(message: &SignedMessage) -> Vec<u8> {
         .expect("message encoding cannot fail")
 }
 
+/// Reads the protocol version at the head of an envelope (a postcard varint)
+/// without parsing the rest.
+pub fn peek_version(bytes: &[u8]) -> Result<u16, WireError> {
+    postcard::take_from_bytes::<u16>(bytes)
+        .map(|(version, _)| version)
+        .map_err(|_| WireError::Malformed)
+}
+
 /// Parses an envelope. Does not check the signature: see `SignedMessage::verify`.
+/// The version is checked before the rest is parsed.
 pub fn decode(bytes: &[u8]) -> Result<SignedMessage, WireError> {
     if bytes.len() > MAX_ENVELOPE_BYTES {
         return Err(WireError::TooLarge);
+    }
+    let version = peek_version(bytes)?;
+    if !crate::SUPPORTED_VERSIONS.contains(&version) {
+        return Err(WireError::UnsupportedVersion(version));
     }
     let (message, rest) =
         postcard::take_from_bytes::<SignedMessage>(bytes).map_err(|_| WireError::Malformed)?;
     if !rest.is_empty() {
         return Err(WireError::TrailingBytes);
-    }
-    if message.message.version != crate::PROTOCOL_VERSION {
-        return Err(WireError::UnsupportedVersion(message.message.version));
     }
     Ok(message)
 }
