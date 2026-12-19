@@ -41,7 +41,7 @@ Le lobby et les salons publics ne sont pas des actifs confidentiels : tout ce qu
 7. **Bibliothèques crypto** (OpenMLS, libcrux) : pré-1.0, failles publiées en 2026 (ADR 0008).
 8. **Dépendances** : `cargo audit`, `cargo deny`, `cargo vet`.
 
-L'interface native (Slint, ADR 0007) supprime la surface « webview » de la version précédente : plus de faille de type XSS, plus de requête qui sortirait hors de Tor depuis l'interface.
+L'interface native (Slint, ADR 0007) supprime la surface « webview » de la version précédente : plus de faille de type XSS, et l'interface ne peut plus lancer d'elle-même une requête hors de Tor. Seule exception trouvée au spike : le composant `AboutSlint`, obligatoire avec la licence gratuite, ouvre `https://slint.dev` dans le navigateur au clic ; ce piège est neutralisé (une zone posée par-dessus absorbe le clic, ni le clavier ni l'accessibilité n'y mènent), à revérifier à chaque mise à jour de Slint (ADR 0007).
 
 ## Mesures par fonction
 
@@ -120,7 +120,7 @@ L'interface native (Slint, ADR 0007) supprime la surface « webview » de la ver
 
 - Rien n'est chargé depuis le réseau. Polices embarquées dans le binaire.
 - Texte des messages toujours affiché brut, sans interprétation.
-- Liens non cliquables, ou ouverts dans le navigateur du système après un avertissement qui rappelle que ce navigateur ne passe pas par Tor.
+- Liens non cliquables dans le MVP. Si l'ouverture d'un lien arrive plus tard, ce sera dans le navigateur du système, seulement après un avertissement explicite qui rappelle que ce navigateur ne passe pas par Tor, jamais automatiquement.
 - Images affichées seulement après ré-encodage par le cœur.
 
 ### Crypto

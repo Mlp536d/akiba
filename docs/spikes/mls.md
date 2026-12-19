@@ -197,7 +197,7 @@ Lecture :
 - Dans un arbre plein, un commit coûte environ 20 Kio à 100 membres, contre 126 Kio dans un arbre creux : renouveler régulièrement les clés garde aussi les commits petits.
 - Le Welcome d'un nouveau membre porte tout l'arbre (147 à 261 Kio à 100 membres). On pourrait l'envoyer à part, la taille totale ne change pas.
 - Un message de 1 Kio en fait 1 170 : 146 octets de surcoût, sans bourrage (réglage `padding_size` d'OpenMLS à 0 par défaut). La longueur exacte du message se voit ; le plan 2 doit fixer un bourrage.
-- Le calcul n'est jamais le facteur limitant : au plus 19 ms pour une adhésion à 100, 6,5 ms (médiane) pour traiter un commit, 0,1 ms par message.
+- Le calcul n'est jamais le facteur limitant : au plus 19 ms pour une adhésion à 100, 6,4 ms (médiane) pour traiter un commit, 0,1 ms par message.
 
 ## Étape 6 - HPKE X-Wing
 
@@ -237,7 +237,7 @@ panicked at ...\libcrux-kem-0.0.9\src\kem.rs:246:61:
 range end index 1184 out of range for slice of length 32
 ```
 
-Conséquence : n'importe quelle KeyPackage reçue peut faire planter le membre qui l'ajoute. Par le même chemin, une clé de feuille trop courte publiée par un membre dans un commit ferait probablement planter le prochain membre qui chiffre vers elle (déduit du code, non testé).
+Conséquence : n'importe quelle KeyPackage reçue peut faire planter le membre qui l'ajoute. Par le même chemin, une clé de feuille trop courte publiée par un membre dans un commit ferait probablement planter le prochain membre qui chiffre vers elle (déduit du code, non testé). La vérification de longueur doit donc porter sur toutes les clés publiques HPKE reçues : clé d'initialisation et feuille d'une KeyPackage, feuilles des `Update`, feuille du chemin d'un commit, chaque nœud de `StagedCommit::export_ratchet_tree(...)` après la préparation et avant `merge_staged_commit` (les commits sont chiffrés, `PURE_CIPHERTEXT_WIRE_FORMAT_POLICY`, donc illisibles avant leur préparation), et l'arbre d'un Welcome avant de rejoindre le groupe.
 
 Même test avec openmls 0.10.0-rc.3 et openmls_libcrux_crypto 0.5.0-rc.3 (copie temporaire du spike, hors dépôt, `cargo test --release`) : les 9 tests des étapes 1 à 6 passent **sans changer une ligne**, et `add_members` rend une erreur au lieu de paniquer : `CreateCommitError(LibraryError(... Error while encrypting group secrets ...))`. Le test de l'étape 7, qui attend une panique, y échoue donc comme prévu. La KeyPackage forgée reste acceptée par `validate` : la vérification de longueur reste à faire côté Akiba. `cargo audit` sur cette copie : plus aucune vulnérabilité, seul l'avertissement `proc-macro-error2` reste.
 
@@ -276,7 +276,7 @@ Critère de succès : étapes 1 à 4 réussies, commit d'ajout à 100 membres so
 
 ## Points à suivre (plan 2)
 
-1. Monter sur OpenMLS 0.10 et openmls_libcrux_crypto 0.5 dès leur sortie stable (libcrux-kem 0.0.12, plus d'avis RustSec). En attendant, ou en plus : refuser toute KeyPackage ou feuille dont une clé HPKE ne fait pas 1 216 octets, avant de la passer à OpenMLS.
+1. Monter sur OpenMLS 0.10 et openmls_libcrux_crypto 0.5 dès leur sortie stable (libcrux-kem 0.0.12, plus d'avis RustSec). Rester en 0.9.2 en attendant suppose d'isoler les appels à OpenMLS pour qu'une panique n'arrête pas l'application (`panic = "unwind"` gardé). Dans tous les cas : refuser toute clé publique HPKE qui ne fait pas 1 216 octets, partout où il en arrive une (KeyPackage, feuilles des `Update` et du chemin d'un commit, chaque nœud de `StagedCommit::export_ratchet_tree(...)` avant `merge_staged_commit`, arbre d'un Welcome avant de rejoindre le groupe).
 2. Fenêtre de collecte des commits par époque, y compris pour ses propres commits, puis règle de départage ; délai d'abandon d'un commit que personne ne suit ; essayer `fork-resolution` pour un membre qui aurait appliqué le mauvais commit.
 3. Vérifier chaque proposition isolée avant `store_pending_proposal`, et chaque commit préparé avant `merge_staged_commit`, avec la règle de ce spike, continuité de l'identité comprise (tous les credentials de `credentials_to_verify()`) ; refuser par défaut tout type de proposition non prévu.
 4. Fixer un bourrage des messages applicatifs (`padding_size`).

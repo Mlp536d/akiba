@@ -262,7 +262,7 @@ Il n'y a pas d'annuaire central : deux personnes peuvent avoir le même pseudo, 
   - **Snowflake et WebTunnel** font, par conception, du trafic hors de Tor pour atteindre le pont : courtier via un CDN, serveurs STUN et WebRTC pour Snowflake, résolution DNS du domaine pour WebTunnel. L'interface le dit quand on les choisit. Le test de capture réseau n'autorise ce trafic que lorsque ces ponts sont actifs.
 - **Trois sortes de services onion par utilisateur** (mon choix) :
   1. **public**, renouvelé à chaque session, sans restriction : lobby, salons publics, réception des demandes de contact. Le renouveler empêche de suivre la présence de quelqu'un d'une session à l'autre par son adresse ;
-  2. **privé**, durable, avec « restricted discovery » (autorisation client, stabilisée dans arti 1.7.0) : seuls les contacts et les co-membres des salons privés en ont la clé. Il porte les conversations privées et le trafic des salons privés ;
+  2. **privé**, durable, avec « restricted discovery » (autorisation client, encore expérimentale dans arti-client 0.49.0, derrière les fonctionnalités `restricted-discovery` et `experimental-api` ; corrigé le 19/12/2026 après le spike Tor) : seuls les contacts et les co-membres des salons privés en ont la clé. Il porte les conversations privées et le trafic des salons privés ;
   3. **temporaire**, le temps d'une phrase (une heure au plus).
 - **Nœuds d'amorçage** : le même binaire, en mode sans interface, sur une ou deux machines toujours allumées. Leurs adresses sont intégrées à l'app, et on peut aussi saisir à la main l'adresse d'un pair.
 

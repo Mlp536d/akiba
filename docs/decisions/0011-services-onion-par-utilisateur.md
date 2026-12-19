@@ -18,7 +18,7 @@ Une adresse onion unique et durable permettrait à n'importe qui de suivre sa pr
 2. **Service privé** : durable, avec « restricted discovery » (autorisation client). Seuls les contacts et les co-membres des salons privés en ont la clé. Il porte les conversations privées et le trafic des salons privés. **150 clés autorisées au plus par service privé.**
 3. **Service temporaire** : le temps d'une phrase de contact ou de salon, une heure au plus. Ses clés sont dérivées de la phrase par Argon2id.
 
-## Limite mesurée (spike du 19/12/2026, arti 0.49.0, 3 points d'introduction)
+## Limite mesurée (spike du 19/12/2026, arti-client 0.49.0, 3 points d'introduction)
 
 - Jusqu'à 365 clés : descripteur complet publié, service joignable avec la clé (essais à 50, 100, 200, 250, 300, 340, 350, 355, 360 et 365).
 - À partir de 375 clés : descripteur complet trop grand (plafond de 50 000 octets fixé par le consensus, couche intermédiaire remplie par paliers de 10 Kio), refusé par arti lui-même avant tout dépôt (375, 390, 400, 800).

@@ -29,7 +29,7 @@ Fonctionnalités d'arti-client activées : `onion-service-client`, `onion-servic
 
 - `bootstrap` : démarre arti et affiche le temps jusqu'à « bootstrapped » ;
 - `host [--restricted N] [--nickname n] [--key-out f]` : publie un service onion, vanguards en mode « lite » (fixé explicitement dans la configuration), affiche l'adresse, renvoie chaque ligne reçue précédée de l'heure de réception. Avec `--restricted N`, génère N clés client x25519, active la « restricted discovery » et écrit la première clé dans `client-key.txt` (format C Tor `<adresse>:descriptor:x25519:<secret base32>`) ;
-- `ping <adresse> [--count 100] [--size 1024] [--client-key f] [--parallel N] [--hold-secs s]` : mesure l'aller-retour (P50, P95, max). `--parallel N` ouvre N connexions simultanées, chacune sur son propre circuit (isolation par flux), puis vérifie qu'elles répondent encore après `--hold-secs` ;
+- `ping <adresse> [--count 100] [--size 1024] [--client-key f] [--parallel N] [--hold-secs s]` : mesure l'aller-retour (P50, P95, max ; centiles au rang le plus proche). `--parallel N` ouvre N connexions simultanées, chacune sur son propre circuit (isolation par flux), puis vérifie qu'elles répondent encore après `--hold-secs` ;
 - `bulk <adresse> --bytes 1048576` : envoie N octets, attend l'accusé, puis reçoit N octets ; mesure les deux sens ;
 - `restarts --runs 10` : relance un `host` en processus fils et mesure le temps jusqu'au premier aller-retour réussi ; `--fresh-identity` crée un nouveau service à chaque essai (mesure de la publication), `--fresh-client` donne au client une poignée `isolated_client()` neuve à chaque redémarrage, `--new-group` met chaque essai dans un nouveau groupe d'isolation ;
 - `rd-sweep --sizes 50,100,...` : pour chaque N, lance un `host --restricted N`, essaie un client sans clé puis un client avec la première clé ;
@@ -41,7 +41,7 @@ Construction : `cd spikes/tor-onion && cargo build --release` (2 min 32 s la pre
 
 ## Étape 2 - Mesures sous Windows
 
-Deux instances sur le même PC (dossiers d'état et de cache séparés : `run/host` pour le service, `run/client` ou `run/orch` pour le client). Toutes les commandes sont lancées depuis `spikes/tor-onion` avec `E=target/release/spike-tor.exe`.
+Deux instances sur le même PC (dossiers d'état et de cache séparés : `run/host` pour le service, `run/client` ou `run/orch` pour le client). Toutes les commandes sont lancées depuis `spikes/tor-onion` avec `E=target/release/spike-tor.exe`. Les journaux `run/*.log` cités dans ce rapport sont des fichiers locaux, ignorés par git : ils ne sont pas dans le dépôt.
 
 | Mesure | Valeur |
 |---|---|
@@ -51,7 +51,7 @@ Deux instances sur le même PC (dossiers d'état et de cache séparés : `run/ho
 | Aller-retour 1 Ko, P50 / P95 / max sur 100 messages | 513 / 549 / 757 ms (1re série) ; 266 / 304 / 612 ms (2e) ; 241 / 446 / 527 ms (3e) |
 | Débit sur 1 Mo | médiane 807 Kio/s en envoi et 994 Kio/s en réception sur 9 transferts (de 57 à 1 039 Kio/s en envoi, de 156 à 1 218 Kio/s en réception) ; 1 transfert sur 10 n'a pas pu se connecter en 60 s |
 | Connexions entrantes simultanées tenues (10, 50, 100) | 10 : 10/10 ; 50 : 50/50 ; 100 : 100 connectées, 99 encore actives après 30 s (pic côté service : 100 flux ouverts en même temps) |
-| Redémarrages réussis sur 10 (service joignable en moins de 2 min) | 10/10 avec un nouveau groupe d'isolation à chaque essai (médiane 2,7 s, max 64,2 s) ; 18/20 sur deux séries avec une poignée `isolated_client()` neuve à chaque redémarrage ; 4/10 si le client garde son état (voir ci-dessous) |
+| Redémarrages réussis sur 10 (service joignable en moins de 2 min) | 10/10 avec un nouveau groupe d'isolation à chaque essai (P50 de 2,7 s au rang le plus proche, max 64,2 s) ; 18/20 sur deux séries avec une poignée `isolated_client()` neuve à chaque redémarrage ; 4/10 si le client garde son état (voir ci-dessous) |
 
 ### Détail et commandes
 
@@ -82,8 +82,8 @@ Trois façons de réessayer côté client, chacune sur 10 redémarrages. Le clie
 | Mode | Commande | Joignables en moins de 2 min | Temps jusqu'au premier écho (lancement de l'hôte compris) |
 |---|---|---|---|
 | Même état d'un redémarrage à l'autre, même isolation pour tous les essais | `restarts --runs 10` | **4/10** | 2,4 s ; 43,2 s ; 107,8 s ; 110,3 s, et 6 échecs |
-| Poignée `TorClient::isolated_client()` neuve à chaque redémarrage, réutilisée pour les essais d'un même redémarrage | `restarts --runs 10 --fresh-client` | **10/10** (1re série), **8/10** (2e série, avec journaux) : **18/20** | 1re série : médiane 6,4 s, max 13,6 s ; 2e série : 2,2 à 3,4 s pour 7 redémarrages, 42,2 s pour 1 |
-| Nouveau groupe d'isolation à **chaque essai** (`StreamPrefs::new_isolation_group()`), même poignée | `restarts --runs 10 --new-group` | **10/10** | 1,9 à 3,3 s pour 8 redémarrages, 43,0 s et 64,2 s pour 2 (médiane 2,7 s) |
+| Poignée `TorClient::isolated_client()` neuve à chaque redémarrage, réutilisée pour les essais d'un même redémarrage | `restarts --runs 10 --fresh-client` | **10/10** (1re série), **8/10** (2e série, avec journaux) : **18/20** | 1re série : P50 (rang le plus proche) 6,4 s, max 13,6 s ; 2e série : 2,2 à 3,4 s pour 7 redémarrages, 42,2 s pour 1 |
+| Nouveau groupe d'isolation à **chaque essai** (`StreamPrefs::new_isolation_group()`), même poignée | `restarts --runs 10 --new-group` | **10/10** | 1,9 à 3,3 s pour 8 redémarrages, 43,0 s et 64,2 s pour 2 (P50 de 2,7 s au rang le plus proche) |
 
 Toutes les séries : `$E --data-dir <dossier client> restarts --runs 10 --host-dir run/host --deadline-secs 120 --pause-secs 5 [--fresh-client | --new-group] --attempt-timeout 60` ; un essai dure 60 s au plus et on réessaie 2 s après un échec. Les deux dernières séries ont tourné l'une après l'autre avec les journaux du client en trace (`RUST_LOG=warn,tor_hsclient=trace`, fichiers `run/restarts-newgroup.log` et `run/restarts-fresh2.log`) ; la série à état conservé avait les journaux en debug seulement (`restarts --runs 4`, `run/restarts-diag.log`), ce qui ne montre pas les téléchargements de descripteur réussis.
 
@@ -141,7 +141,7 @@ Les 5 allers-retours avec la clé ont un P50 de 259 à 748 ms selon les essais :
 
 - **Client sans clé** : refusé à chaque fois. Quand le descripteur est publié, l'erreur est claire et immédiate : « Onion service required authentication, but none was provided ». Quand il ne l'est pas, c'est « Onion Service not found ».
 - **Au-delà de la limite**, le descripteur n'est publié nulle part et le service est injoignable, même avec la clé. arti écrit un avertissement au lancement dès 161 clés (« You have configured over 160 restricted discovery clients. Your service's descriptor is likely to exceed the 50kB limit ») et une erreur à chaque tentative de dépôt (« descriptor upload failed ... HsDesc was too large to upload: try fewer authorized clients or introduction points »). En revanche l'**état du service** (`status_events()`) ne le dit pas : il reste `Bootstrapping` sans problème signalé pendant toute la durée des essais (de 130 s à 5 min). Pour l'application, l'échec est donc silencieux : il faut compter les clés soi-même.
-- Dans arti-client 0.49.0, la « restricted discovery » est encore derrière une fonctionnalité marquée expérimentale (`restricted-discovery`, qui active `__is_experimental`), et l'ajout d'une clé côté client (`insert_service_discovery_key`) demande `experimental-api`. Ces API peuvent changer sans préavis de version. La conception parle d'une fonction stabilisée dans arti 1.7.0 ; dans la bibliothèque arti-client 0.49.0, elle reste marquée expérimentale.
+- Dans arti-client 0.49.0, la « restricted discovery » est encore derrière une fonctionnalité marquée expérimentale (`restricted-discovery`, qui active `__is_experimental`), et l'ajout d'une clé côté client (`insert_service_discovery_key`) demande `experimental-api`. Ces API peuvent changer sans préavis de version. La conception parlait d'une fonction stabilisée dans arti 1.7.0 (corrigée le 19/12/2026) ; dans la bibliothèque arti-client 0.49.0, elle reste marquée expérimentale.
 
 ## Étape 4 - Ponts
 
