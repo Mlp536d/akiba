@@ -5,6 +5,7 @@
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
 )]
 
+pub mod checks;
 mod guard;
 mod provider;
 mod signer;
@@ -13,6 +14,7 @@ use std::fmt;
 
 use akiba_store::record::RecordError;
 use akiba_store::store::StoreError;
+use checks::Refusal;
 use openmls::prelude::Ciphersuite;
 
 pub use guard::guard;
@@ -43,6 +45,15 @@ pub enum MlsError {
     /// The group's state can no longer be trusted: it must be recreated.
     #[error("MLS group is broken")]
     Broken,
+    /// Received data that the checks refuse ([`checks`]).
+    #[error("refused: {0}")]
+    Refused(Refusal),
+}
+
+impl From<Refusal> for MlsError {
+    fn from(refusal: Refusal) -> MlsError {
+        MlsError::Refused(refusal)
+    }
 }
 
 impl MlsError {
