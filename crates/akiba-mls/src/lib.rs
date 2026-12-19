@@ -8,6 +8,7 @@
 
 pub mod checks;
 pub mod dm;
+pub mod epoch;
 mod guard;
 mod provider;
 mod signer;

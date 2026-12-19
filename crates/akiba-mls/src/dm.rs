@@ -476,6 +476,11 @@ impl DmGroup {
         self.last_commit_hash
     }
 
+    /// Hash of the own commit waiting to be merged, if any.
+    pub fn pending_commit_hash(&self) -> Option<[u8; 32]> {
+        self.own_pending
+    }
+
     pub fn peer(&self) -> PublicIdentity {
         self.pair.peer
     }
