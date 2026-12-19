@@ -15,7 +15,7 @@ Chaque membre est joignable par un service onion, ce qui suppose de **l'héberge
 - **arti** (`arti-client`, `tor-hsservice`, version 0.49.0 au spike) derrière une **abstraction mince : un trait maison** du module de transport, écrit directement sur `arti-client`.
   - La bibliothèque `tor-interface` (Blueprint for Free Speech) est **écartée** : elle fige arti-client 0.33.0 (août 2025), ne compile plus avec Rust 1.100 (dépendance `domain` bornée à 0.10.0), traîne 6 vulnérabilités connues, n'offre pas les ponts en mode arti, et fait passer chaque flux par une socket TCP locale.
 - **Vanguards** : mode « lite » pour les utilisateurs, « full » pour les nœuds d'amorçage. Le mode est fixé explicitement dans la configuration d'arti.
-- **Reconnexion** : après un échec ou un délai dépassé vers un pair, le transport réessaie avec un nouveau groupe d'isolation, pour forcer un nouveau descripteur et un nouveau circuit. Sans cela, arti réutilise le circuit de rendez-vous mort d'un pair qui a redémarré (4 redémarrages joignables sur 10 au spike, contre 10 sur 10 avec un état neuf).
+- **Reconnexion** : chaque nouvel essai vers un pair, après un échec ou un délai dépassé, part dans un nouveau groupe d'isolation (`StreamPrefs::new_isolation_group()`), sur la même instance arti. Les journaux du spike montrent qu'arti télécharge alors un nouveau descripteur et monte un nouveau rendez-vous à chaque essai. Mesures sur 10 redémarrages d'un pair : 10/10 de cette façon ; 18/20 avec une poignée `isolated_client()` neuve par redémarrage, car une tentative bloquée bloque les essais suivants de la même isolation ; 4/10 en gardant l'état, arti envoyant alors ses flux sur le circuit de rendez-vous mort. Le délai par essai (60 s au spike) est à régler au plan 2.
 - **Joignabilité** : l'état `Running` d'arti arrive souvent plusieurs minutes après que le service est joignable ; il ne sert pas d'indicateur pour l'interface.
 - **Ponts** : arti lance lyrebird (Go, livré avec l'app, à côté de l'exécutable) pour obfs4, Snowflake et WebTunnel, uniquement si l'utilisateur active les ponts.
   - Ponts intégrés à l'app ou collés par l'utilisateur. Pas de récupération automatique (Moat) dans le MVP.
@@ -25,7 +25,7 @@ Chaque membre est joignable par un service onion, ce qui suppose de **l'héberge
 
 ## Critères du spike et résultats (Windows, 19/12/2026)
 
-- Hébergement onion fiable, avec « restricted discovery » : **oui sous Windows** (service joignable, 10 redémarrages sur 10 en moins de 14 s avec reconnexion isolée, « restricted discovery » publiée jusqu'à 365 clés). Linux et macOS : non vérifiés.
+- Hébergement onion fiable, avec « restricted discovery » : **oui sous Windows** (service joignable, 10 redémarrages sur 10 en moins de 2 min avec un nouveau groupe d'isolation à chaque essai, médiane 2,7 s, « restricted discovery » publiée jusqu'à 365 clés). Linux et macOS : non vérifiés.
 - Latence et débit mesurés : aller-retour de 1 Ko en 241 à 513 ms (P50) et 304 à 549 ms (P95) ; environ 800 Kio/s en envoi et 1 000 Kio/s en réception sur 1 Mo ; démarrage à froid 1,7 à 4,9 s, à chaud 0,76 s.
 - Connexions onion simultanées : 100 flux entrants tenus en même temps par un service.
 - Ponts fonctionnels avec lyrebird : **non vérifié**, en attente de l'accord du porteur pour récupérer lyrebird. Le chemin de configuration est écrit et échoue proprement sans le binaire.

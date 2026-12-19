@@ -197,6 +197,10 @@ struct RestartArgs {
     /// introduction points) carried over from the previous run.
     #[arg(long)]
     fresh_client: bool,
+    /// Keep one client, but put every connection attempt in a new isolation
+    /// group (`StreamPrefs::new_isolation_group()`).
+    #[arg(long, conflicts_with = "fresh_client")]
+    new_group: bool,
     /// Timeout of one connection attempt, in seconds.
     #[arg(long, default_value_t = 60)]
     attempt_timeout: u64,
@@ -638,10 +642,18 @@ fn setup_client_key(client: &Client, hsid: HsId, key_file: Option<&Path>) -> Res
 
 async fn connect_once(client: &Client, conn: &ConnectArgs, isolate: bool) -> Result<DataStream> {
     let mut prefs = StreamPrefs::new();
-    prefs.connect_to_onion_services(BoolOrAuto::Explicit(true));
     if isolate {
         prefs.isolate_every_stream();
     }
+    connect_with(client, conn, prefs).await
+}
+
+async fn connect_with(
+    client: &Client,
+    conn: &ConnectArgs,
+    mut prefs: StreamPrefs,
+) -> Result<DataStream> {
+    prefs.connect_to_onion_services(BoolOrAuto::Explicit(true));
     let host = onion_host(&conn.address);
     let attempt = client.connect_with_prefs((host.as_str(), conn.port), &prefs);
     match tokio::time::timeout(Duration::from_secs(conn.connect_timeout), attempt).await {
@@ -1077,7 +1089,11 @@ async fn restarts(global: &Global, args: RestartArgs, t0: Instant) -> Result<()>
                     connect_timeout: remaining.as_secs().clamp(1, args.attempt_timeout),
                     retry_secs: 0,
                 };
-                match connect_once(&run_client, &conn, false).await {
+                let mut prefs = StreamPrefs::new();
+                if args.new_group {
+                    prefs.new_isolation_group();
+                }
+                match connect_with(&run_client, &conn, prefs).await {
                     Ok(stream) => {
                         let ok = async {
                             let mut s = EchoSession::start(stream).await?;

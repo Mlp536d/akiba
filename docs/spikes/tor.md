@@ -4,7 +4,7 @@
 - **Plan** : plan 0, tâche 1 (ADR 0002 et 0011)
 - **Code** : `spikes/tor-onion/` (programme `spike-tor`), `spikes/tor-onion/tor-interface-check/` (programme `ti-check`), scripts de capture dans `spikes/tor-onion/scripts/`
 - **Machine** : PC de développement sous Windows 11 Pro (10.0.26300), 16 cœurs, connexion directe à Internet, sans droits administrateur
-- **Conclusion** : critère de succès atteint sous Windows, à une condition côté client (reconnexion avec un état onion neuf, voir « Redémarrages »). Linux et macOS non vérifiés. On garde arti derrière un **trait maison** ; `tor-interface` est écarté.
+- **Conclusion** : critère de succès atteint sous Windows, à une condition côté client (chaque nouvel essai dans un nouveau groupe d'isolation, voir « Redémarrages »). Linux et macOS non vérifiés. On garde arti derrière un **trait maison** ; `tor-interface` est écarté.
 
 ## Versions
 
@@ -31,7 +31,7 @@ Fonctionnalités d'arti-client activées : `onion-service-client`, `onion-servic
 - `host [--restricted N] [--nickname n] [--key-out f]` : publie un service onion, vanguards en mode « lite » (fixé explicitement dans la configuration), affiche l'adresse, renvoie chaque ligne reçue précédée de l'heure de réception. Avec `--restricted N`, génère N clés client x25519, active la « restricted discovery » et écrit la première clé dans `client-key.txt` (format C Tor `<adresse>:descriptor:x25519:<secret base32>`) ;
 - `ping <adresse> [--count 100] [--size 1024] [--client-key f] [--parallel N] [--hold-secs s]` : mesure l'aller-retour (P50, P95, max). `--parallel N` ouvre N connexions simultanées, chacune sur son propre circuit (isolation par flux), puis vérifie qu'elles répondent encore après `--hold-secs` ;
 - `bulk <adresse> --bytes 1048576` : envoie N octets, attend l'accusé, puis reçoit N octets ; mesure les deux sens ;
-- `restarts --runs 10` : relance un `host` en processus fils et mesure le temps jusqu'au premier aller-retour réussi ; `--fresh-identity` crée un nouveau service à chaque essai (mesure de la publication), `--fresh-client` donne au client un état onion neuf à chaque essai ;
+- `restarts --runs 10` : relance un `host` en processus fils et mesure le temps jusqu'au premier aller-retour réussi ; `--fresh-identity` crée un nouveau service à chaque essai (mesure de la publication), `--fresh-client` donne au client une poignée `isolated_client()` neuve à chaque redémarrage, `--new-group` met chaque essai dans un nouveau groupe d'isolation ;
 - `rd-sweep --sizes 50,100,...` : pour chaque N, lance un `host --restricted N`, essaie un client sans clé puis un client avec la première clé ;
 - options globales `--bridges obfs4|snowflake`, `--pt-dir`, `--no-pt-precheck` pour les ponts (étape 4).
 
@@ -51,7 +51,7 @@ Deux instances sur le même PC (dossiers d'état et de cache séparés : `run/ho
 | Aller-retour 1 Ko, P50 / P95 / max sur 100 messages | 513 / 549 / 757 ms (1re série) ; 266 / 304 / 612 ms (2e) ; 241 / 446 / 527 ms (3e) |
 | Débit sur 1 Mo | médiane 807 Kio/s en envoi et 994 Kio/s en réception sur 9 transferts (de 57 à 1 039 Kio/s en envoi, de 156 à 1 218 Kio/s en réception) ; 1 transfert sur 10 n'a pas pu se connecter en 60 s |
 | Connexions entrantes simultanées tenues (10, 50, 100) | 10 : 10/10 ; 50 : 50/50 ; 100 : 100 connectées, 99 encore actives après 30 s (pic côté service : 100 flux ouverts en même temps) |
-| Redémarrages réussis sur 10 (service joignable en moins de 2 min) | 10/10 avec un état onion neuf côté client (médiane 6,4 s, max 13,6 s) ; 4/10 si le client garde son état d'un redémarrage à l'autre (voir ci-dessous) |
+| Redémarrages réussis sur 10 (service joignable en moins de 2 min) | 10/10 avec un nouveau groupe d'isolation à chaque essai (médiane 2,7 s, max 64,2 s) ; 18/20 sur deux séries avec une poignée `isolated_client()` neuve à chaque redémarrage ; 4/10 si le client garde son état (voir ci-dessous) |
 
 ### Détail et commandes
 
@@ -77,10 +77,23 @@ Le service tient 100 flux simultanés sans erreur de son côté. Les nombreux es
 
 **Redémarrages** : l'hôte (identité persistante `spike` dans `run/host`) est tué (arrêt brutal du processus), on attend 5 s, on le relance ; le client, déjà amorcé, essaie de le joindre pendant 120 s au plus.
 
-- Avec un état onion neuf côté client à chaque essai (`restarts --runs 10 --fresh-client`, poignée `TorClient::isolated_client()`) : **10/10**, du lancement du processus hôte au premier écho 6 818, 7 338, 2 923, 11 943, 3 614, 6 440, 3 997, 5 295, 13 613, 8 564 ms (médiane 6,4 s, max 13,6 s). Le démarrage à chaud de l'hôte prend 0,8 à 1,2 s de ce total.
-- Avec le même état client d'un essai à l'autre (`restarts --runs 10`) : **4/10** sous 2 min (43,2 s ; 107,8 s ; 110,3 s ; 2,4 s), 6 échecs. Une deuxième série avec les journaux de `tor_hsclient` (`restarts --runs 4`, `RUST_LOG=warn,tor_hsclient=debug`) montre la cause : après le redémarrage, le client ne refait ni téléchargement de descripteur ni rendez-vous, il réutilise le circuit de rendez-vous de la session précédente, devenu mort, et chaque essai finit par « Timed out while waiting for answer from exit ». arti ne retélécharge le descripteur que si un point d'introduction répond par un refus (`INTRODUCE_ACK` « not recognized »), pas dans ce cas.
+Trois façons de réessayer côté client, chacune sur 10 redémarrages. Le client garde la même instance arti (un seul `TorClient`) pendant toute la série ; seule change la façon d'isoler les connexions vers le service.
 
-Conséquence pour le plan 2 : le module de transport doit, après un échec ou un délai dépassé vers un pair, réessayer avec un nouveau groupe d'isolation (`StreamPrefs::new_isolation_group()` ou `isolated_client()`), ce qui force un nouveau descripteur et un nouveau circuit. C'est ce que mesure la série 10/10.
+| Mode | Commande | Joignables en moins de 2 min | Temps jusqu'au premier écho (lancement de l'hôte compris) |
+|---|---|---|---|
+| Même état d'un redémarrage à l'autre, même isolation pour tous les essais | `restarts --runs 10` | **4/10** | 2,4 s ; 43,2 s ; 107,8 s ; 110,3 s, et 6 échecs |
+| Poignée `TorClient::isolated_client()` neuve à chaque redémarrage, réutilisée pour les essais d'un même redémarrage | `restarts --runs 10 --fresh-client` | **10/10** (1re série), **8/10** (2e série, avec journaux) : **18/20** | 1re série : médiane 6,4 s, max 13,6 s ; 2e série : 2,2 à 3,4 s pour 7 redémarrages, 42,2 s pour 1 |
+| Nouveau groupe d'isolation à **chaque essai** (`StreamPrefs::new_isolation_group()`), même poignée | `restarts --runs 10 --new-group` | **10/10** | 1,9 à 3,3 s pour 8 redémarrages, 43,0 s et 64,2 s pour 2 (médiane 2,7 s) |
+
+Toutes les séries : `$E --data-dir <dossier client> restarts --runs 10 --host-dir run/host --deadline-secs 120 --pause-secs 5 [--fresh-client | --new-group] --attempt-timeout 60` ; un essai dure 60 s au plus et on réessaie 2 s après un échec. Les deux dernières séries ont tourné l'une après l'autre avec les journaux du client en trace (`RUST_LOG=warn,tor_hsclient=trace`, fichiers `run/restarts-newgroup.log` et `run/restarts-fresh2.log`) ; la série à état conservé avait les journaux en debug seulement (`restarts --runs 4`, `run/restarts-diag.log`), ce qui ne montre pas les téléchargements de descripteur réussis.
+
+Ce que montrent les journaux :
+
+- **Même état conservé** (debug) : pour les redémarrages qui échouent, aucune nouvelle mise en place de point de rendez-vous (« setting up rendezvous point ») n'apparaît, et chaque essai finit par « Timed out while waiting for answer from exit », l'erreur d'un flux envoyé sur un circuit déjà ouvert. Le client envoie donc ses flux sur le circuit de rendez-vous de la session précédente, mort. Les téléchargements de descripteur n'étant journalisés qu'en trace, on ne peut pas dire s'il en a refait.
+- **Nouveau groupe à chaque essai** (trace) : 11 essais en tout, 11 jetons d'isolation distincts sous le même propriétaire, **11 téléchargements de descripteur** (« HS desc fetch ») et 12 mises en place de point de rendez-vous. Chaque essai repart donc d'un état neuf : nouveau descripteur, nouveau circuit de rendez-vous. Les deux essais lents : au 2e redémarrage, le premier point d'introduction répond « NOT_RECOGNIZED » (sans doute un descripteur encore à jour de l'instance précédente), arti refait un rendez-vous, puis la construction du circuit vers le point d'introduction suivant prend 40 s ; au 4e, le premier essai envoie son introduction, qui est acceptée, mais le rendez-vous n'aboutit jamais (« awaiting rendezvous completion » sans suite pendant 60 s) ; l'essai suivant, dans un nouveau groupe, télécharge un descripteur et passe tout de suite.
+- **Poignée neuve à chaque redémarrage** (trace) : 10 poignées (10 jetons propriétaires distincts), un téléchargement de descripteur au premier essai de chaque redémarrage (10 en tout). Les 2 échecs (4e et 5e redémarrages) ont la même cause que l'essai bloqué ci-dessus : introduction acceptée, rendez-vous jamais terminé. Mais le deuxième essai, sur la même poignée, ne télécharge rien et ne refait aucun rendez-vous : il attend la même tentative bloquée et expire à son tour. Les deux redémarrages sont perdus.
+
+Conséquence pour le plan 2 : le module de transport doit mettre **chaque nouvel essai** vers un pair (après un échec ou un délai dépassé) dans un nouveau groupe d'isolation (`StreamPrefs::new_isolation_group()`), sur la même instance arti. C'est la façon qui a donné 10/10 et dont les journaux montrent un descripteur et un rendez-vous neufs à chaque essai. Une poignée neuve par redémarrage ne suffit pas : une tentative bloquée bloque tous les essais de la même isolation. Le délai par essai reste à régler (60 s ici : les deux essais bloqués ont coûté 60 s chacun) ; un délai plus court, de l'ordre de 15 à 20 s, est à valider au plan 2.
 
 **Rejets de descripteur** : certains HSDirs ont refusé nos dépôts de descripteur avec « HTTP status code 400: Invalid HS descriptor. Rejected. », qu'arti signale comme un bogue possible, chez lui ou chez le relais. Le premier hôte en a reçu 4 en 2 minutes (l'état du service a affiché un moment 4 refus de ce type sur 8 tentatives vers un même HSDir, les 4 autres en échec de circuit) ; les 14 hôtes de `restarts` dont le journal est conservé (série `--fresh-client` et série de diagnostic, chaque série écrasant les journaux de la précédente) n'en ont reçu aucun ; parmi les hôtes de l'étape 3, celui à 300 clés en a reçu 11, celui à 390 clés 6, celui à 360 clés 1. Les autres HSDirs ont accepté et les services sont restés joignables. Les gros descripteurs semblent plus souvent refusés, sans qu'on puisse l'affirmer sur si peu d'essais.
 
@@ -233,10 +246,10 @@ Critère de succès : service joignable sur chaque OS vérifié, au moins 9 red�
 | Critère | Windows | Linux | macOS |
 |---|---|---|---|
 | Service joignable | oui | non vérifié | non vérifié |
-| Au moins 9 redémarrages sur 10 en moins de 2 min | oui, 10/10 si le client reprend un état onion neuf ; 4/10 sinon | non vérifié | non vérifié |
+| Au moins 9 redémarrages sur 10 en moins de 2 min | oui, 10/10 avec un nouveau groupe d'isolation à chaque essai ; 18/20 avec une poignée neuve par redémarrage ; 4/10 avec l'état conservé | non vérifié | non vérifié |
 | Aller-retour P95 sous 5 s | oui, 304 à 549 ms | non vérifié | non vérifié |
 
-- **ADR 0002** : arti confirmé sous Windows ; abstraction = trait maison ; reconnexion avec isolation neuve obligatoire dans le transport.
+- **ADR 0002** : arti confirmé sous Windows ; abstraction = trait maison ; chaque nouvel essai vers un pair dans un nouveau groupe d'isolation, obligatoire dans le transport.
 - **ADR 0011** : limite mesurée de 365 clés avec 3 points d'introduction (375 refusé), descripteur provisoire trompeur jusqu'à 390, plafond retenu de 150 clés par service privé.
 
 ## Écarts par rapport au plan
@@ -246,7 +259,7 @@ Critère de succès : service joignable sur chaque OS vérifié, au moins 9 red�
 - **Pas de pktmon** (pas de droits administrateur) : relevé des connexions par processus et contrôle du chargement de `dnsapi.dll` à la place ; commandes pktmon fournies.
 - **Linux et macOS non vérifiés.**
 - **`ti-check` compilé avec Rust 1.85.0** : `tor-interface` ne compile pas avec 1.100.1.
-- **Sous-commandes ajoutées** (`bootstrap`, `restarts`, `rd-sweep`, option `--parallel`) pour automatiser les mesures. Le fichier de clé est écrit par défaut dans le dossier de l'instance (`<data-dir>/client-key.txt`), ignoré par git, plutôt qu'à la racine.
+- **Sous-commandes ajoutées** (`bootstrap`, `restarts`, `rd-sweep`, options `--parallel`, `--fresh-client`, `--new-group`) pour automatiser les mesures. Le fichier de clé est écrit par défaut dans le dossier de l'instance (`<data-dir>/client-key.txt`), ignoré par git, plutôt qu'à la racine.
 
 ## `cargo audit` de `spike-tor`
 
@@ -263,4 +276,4 @@ Pour le plan 2 : passer ces avis dans `deny.toml` avec leur justification au mom
 1. Récupérer lyrebird (avec l'accord du porteur) et finir l'étape 4.
 2. Exécuter les étapes 2 et 3 sous Linux et macOS (WSL2, Mac d'un proche ou GitHub Actions).
 3. Lancer la capture pktmon dans un shell administrateur.
-4. Plan 2 : reconnexion avec isolation neuve, compte des clés autorisées côté application, ne pas se fier à `State::Running` pour savoir si le service est joignable. Les erreurs de dépôt de descripteur trop grand ne sont visibles que dans les journaux d'arti : plafonner les clés en amont, et au besoin capter ces erreurs par une couche `tracing` du transport.
+4. Plan 2 : nouveau groupe d'isolation à chaque nouvel essai vers un pair, délai par essai à régler, compte des clés autorisées côté application, ne pas se fier à `State::Running` pour savoir si le service est joignable. Les erreurs de dépôt de descripteur trop grand ne sont visibles que dans les journaux d'arti : plafonner les clés en amont, et au besoin capter ces erreurs par une couche `tracing` du transport.
