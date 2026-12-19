@@ -23,6 +23,9 @@ allow = [
 ]
 unused-allowed-license = "allow"
 private = { ignore = true }
+# LLVM's libFuzzer runtime, linked into the fuzz targets only (fuzz/, outside the workspace,
+# never shipped). NCSA is a permissive BSD-style licence.
+exceptions = [{ allow = ["NCSA"], crate = "libfuzzer-sys" }]
 
 [bans]
 multiple-versions = "warn"

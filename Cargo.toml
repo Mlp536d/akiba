@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+# cargo-fuzz targets need nightly: their own project, see fuzz/Cargo.toml.
+exclude = ["fuzz"]
 
 [workspace.package]
 edition = "2024"
