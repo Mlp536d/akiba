@@ -8,7 +8,7 @@ Suivi d'avancement : cocher au fur et à mesure. Chaque étape se termine par un
 
 - [x] Cadrage (`docs/cadrage.md`, `docs/securite.md`, ADR 0001 à 0006)
 - [x] **superpowers:brainstorming** : 12 points ouverts tranchés, maquettes validées, [conception validée](superpowers/specs/2026-12-18-akiba-conception.md) le 18/12/2026, ADR 0007 à 0012
-- [ ] **superpowers:writing-plans** : un plan par phase, voir la [feuille de route](superpowers/plans/2026-12-18-akiba-feuille-de-route.md). Plans 0 (spikes) et 1 (socle) rédigés, les suivants à la fin de chaque phase
+- [ ] **superpowers:writing-plans** : un plan par phase, voir la [feuille de route](superpowers/plans/2026-12-18-akiba-feuille-de-route.md). Plans 0 (spikes), 1 (socle) et 2 (contacts) rédigés, les suivants à la fin de chaque phase
 
 ## Phase 0 - Spikes (preuves de concept jetables)
 

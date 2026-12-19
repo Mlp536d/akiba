@@ -10,7 +10,7 @@ La conception couvre plusieurs sous-systèmes indépendants (Tor, crypto de grou
 |---|---|---|---|---|
 | [0 - Spikes](2026-12-18-akiba-plan-0-spikes.md) | 0 | Tor (arti), MLS X-Wing, interface Slint | - | Exécuté le 19/12/2026 (sous Windows), en attente de fusion |
 | [1 - Socle](2026-12-18-akiba-plan-1-socle.md) | 1 | Workspace, CI, identité, format des messages, base chiffrée, profil, éphémère 12 h, journal permanent | - | Exécuté, fusionné le 19/12/2026 |
-| 2 - Contacts | 2 | Abstraction Tor, services onion, phrase de contact, conversations privées | 0 (Tor, MLS, liste de vérifications Slint du porteur), 1 | À rédiger après le plan 0 |
+| [2 - Contacts](2026-12-19-akiba-plan-2-contacts.md) | 2 | Abstraction Tor, services onion, phrase de contact, conversations privées, premiers écrans | 0 (Tor, MLS, liste de vérifications Slint du porteur), 1 | Rédigé le 19/12/2026, en relecture par le porteur |
 | 3 - Salons privés | 3 | Rôles, invitations, sanctions, réglages du owner, ordre des validations MLS | 2 | À rédiger |
 | 4 - Mesh | 4 | Gossip, vérifications avant relais, rattrapage, banc simulé | 3 | À rédiger |
 | 5 - Lobby et salons publics | 5 | Amorçage, clé du owner du lobby, annuaire, preuves de travail, demandes de contact | 4 | À rédiger |
