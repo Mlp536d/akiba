@@ -1,0 +1,806 @@
+// Throwaway spike (plan 0, task 3): main window of mock-up 4 in Slint.
+// Visual target: docs/maquettes/maquette-4-fenetre-adaptative.html
+
+import { ListView, AboutSlint } from "std-widgets.slint";
+
+// BM Biscuit (assets/fonts/bm-biscuit/BMBIA___.TTF, copied by build.rs),
+// embedded at compile time (slint-build, EmbedFiles): nothing is loaded at run time.
+import "@akiba-fonts/bm-biscuit-a9.ttf";
+
+export struct Message {
+    nick: string,
+    time: string,
+    text: string,
+    // true: "PERM" framed in the margin; false: "EPH" and the time left.
+    perm: bool,
+    eph-left: string,
+    // "*" rows (joins, actions), shown in italics.
+    system: bool,
+}
+
+global Theme {
+    out property <color> bg: #16181a;
+    out property <color> fg: #d8d6cf;
+    out property <color> side-bg: #1d2023;
+    out property <color> line: #2c3034;
+    out property <color> muted: #8f8d86;
+    out property <color> dim: #a9a7a0;
+    out property <color> sys: #b5b3ac;
+    out property <color> sel-bg: #2e3338;
+    out property <color> amber: #f0c674;
+    out property <color> field-bg: #111315;
+    out property <color> field-border: #3a3f44;
+    // System monospace font for the spike; the UI plan embeds an OFL one.
+    out property <string> mono: "Consolas";
+    out property <string> title-font: "BM biscuit";
+}
+
+// Name of the element that last gained keyboard focus, read by the tests
+// to check the Tab order.
+export global Probe {
+    in-out property <string> focused;
+}
+
+// A keyboard-reachable button: Tab focuses it, Enter or Space activates it,
+// and screen readers see a button with its label.
+component Btn inherits Rectangle {
+    in property <string> text;
+    in property <string> a11y-label: self.text;
+    in property <string> a11y-description;
+    in property <string> probe-name: self.text;
+    in property <bool> framed;
+    in property <bool> underline;
+    in property <bool> enabled: true;
+    in property <color> tint: Theme.fg;
+    in property <length> font-size: 13px;
+    in property <length> pad-x: 6px;
+    in property <length> pad-y: 2px;
+    in property <bool> expandable;
+    in property <bool> expanded;
+    callback clicked;
+
+    forward-focus: fs;
+    accessible-role: button;
+    accessible-label: root.a11y-label;
+    accessible-description: root.a11y-description;
+    accessible-enabled: root.enabled;
+    accessible-expandable: root.expandable;
+    accessible-expanded: root.expanded;
+    accessible-action-default => { root.clicked(); }
+
+    border-width: root.framed ? 1.5px : 0px;
+    border-color: root.tint;
+
+    HorizontalLayout {
+        padding-left: root.pad-x;
+        padding-right: root.pad-x;
+        padding-top: root.pad-y;
+        padding-bottom: root.pad-y;
+        label := Text {
+            text: root.text;
+            color: root.tint;
+            font-size: root.font-size;
+            vertical-alignment: center;
+            accessible-role: none;
+        }
+    }
+
+    if root.underline: Rectangle {
+        x: label.x + root.pad-x;
+        y: root.height - root.pad-y - 1px;
+        width: label.width;
+        height: 1px;
+        background: root.tint;
+    }
+
+    // Focus ring: visible without colour alone (a frame appears).
+    Rectangle {
+        border-width: fs.has-focus ? 1px : 0px;
+        border-color: Theme.amber;
+    }
+
+    TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => {
+            fs.focus();
+            root.clicked();
+        }
+    }
+
+    fs := FocusScope {
+        enabled: root.enabled;
+        focus-gained(reason) => {
+            Probe.focused = root.probe-name;
+        }
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == " " {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+}
+
+// One entry of the left column: name on the left, count or "n new" on the right.
+component SideItem inherits Rectangle {
+    in property <string> name;
+    in property <string> info;
+    in property <bool> info-strong;
+    in property <bool> selected;
+    callback clicked;
+
+    forward-focus: fs;
+    accessible-role: button;
+    accessible-label: root.info == "" ? root.name : root.name + ", " + root.info;
+    accessible-action-default => { root.clicked(); }
+    background: root.selected ? Theme.sel-bg : transparent;
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        padding-top: 2px;
+        padding-bottom: 2px;
+        Text {
+            text: root.name;
+            color: root.selected ? Theme.amber : Theme.fg;
+            horizontal-stretch: 1;
+            accessible-role: none;
+        }
+        Text {
+            text: root.info;
+            color: root.info-strong ? Theme.fg : Theme.muted;
+            font-size: 12px;
+            font-weight: root.info-strong ? 700 : 400;
+            accessible-role: none;
+        }
+    }
+
+    Rectangle {
+        border-width: fs.has-focus ? 1px : 0px;
+        border-color: Theme.amber;
+    }
+
+    TouchArea {
+        clicked => {
+            fs.focus();
+            root.clicked();
+        }
+    }
+
+    fs := FocusScope {
+        focus-gained(reason) => {
+            Probe.focused = root.name;
+        }
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == " " {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+}
+
+component GroupLabel inherits Text {
+    font-size: 11px;
+    letter-spacing: 0.66px;
+    color: Theme.muted;
+}
+
+// Message body. `mode` picks the element under test for step 6:
+// 0 = Text (not selectable), 1 = read-only TextInput, 2 = StyledText with
+// `selectable`, fed a plain string (no markup is parsed).
+component MessageText {
+    in property <string> text;
+    in property <int> mode;
+    in property <bool> italic;
+    in property <color> color;
+    in property <length> font-size;
+
+    VerticalLayout {
+        if root.mode == 0: Text {
+            text: root.text;
+            color: root.color;
+            font-size: root.font-size;
+            font-italic: root.italic;
+            wrap: word-wrap;
+            accessible-role: none;
+        }
+        if root.mode == 1: TextInput {
+            text: root.text;
+            read-only: true;
+            single-line: false;
+            wrap: word-wrap;
+            color: root.color;
+            font-size: root.font-size;
+            font-italic: root.italic;
+            selection-background-color: #4a5560;
+            selection-foreground-color: Theme.fg;
+            accessible-role: none;
+        }
+        if root.mode == 2: StyledText {
+            // Only the format string is parsed as markdown; the interpolated
+            // value is inserted as plain text (i-slint-common parse_interpolated).
+            text: root.italic ? @markdown("_\{root.text}_") : @markdown("\{root.text}");
+            selectable: true;
+            default-color: root.color;
+            default-font-size: root.font-size;
+            default-font-family: Theme.mono;
+            selection-background-color: #4a5560;
+            selection-foreground-color: Theme.fg;
+            accessible-role: none;
+        }
+    }
+}
+
+// Mark in the left margin of a message: "EPH 11h50" as text, or "PERM" framed,
+// so the difference shows without colour.
+component Margin {
+    in property <bool> perm;
+    in property <string> eph-left;
+    in property <bool> blank;
+
+    // Top-aligned, on the first line of a wrapped message.
+    VerticalLayout {
+        alignment: start;
+        padding-top: 2px;
+        if !root.blank && !root.perm: Text {
+            text: "EPH " + root.eph-left;
+            font-size: 11px;
+            color: Theme.dim;
+            accessible-role: none;
+        }
+        if !root.blank && root.perm: HorizontalLayout {
+            alignment: start;
+            Rectangle {
+                border-width: 1.5px;
+                border-color: Theme.amber;
+                HorizontalLayout {
+                    padding-left: 4px;
+                    padding-right: 4px;
+                    Text {
+                        text: "PERM";
+                        font-size: 10px;
+                        font-weight: 700;
+                        letter-spacing: 0.5px;
+                        color: Theme.amber;
+                        accessible-role: none;
+                    }
+                }
+            }
+        }
+    }
+}
+
+component MemberList inherits VerticalLayout {
+    spacing: 0px;
+    GroupLabel { text: "OWNER"; }
+    Text { text: "~orin"; accessible-label: "orin, owner"; }
+    GroupLabel { text: "MODERATORS"; }
+    Text { text: "@kenji"; accessible-label: "kenji, moderator"; }
+    Text { text: "@lina"; accessible-label: "lina, moderator"; }
+    GroupLabel { text: "MEMBERS"; }
+    Text { text: "noor"; }
+    Text { text: "sam"; }
+    Text { text: "yuki"; }
+}
+
+export component MainWindow inherits Window {
+    title: "Akiba (spike)";
+    min-width: 640px;
+    preferred-width: 1000px;
+    preferred-height: 600px;
+    background: Theme.bg;
+    default-font-family: Theme.mono;
+    default-font-size: root.base-font;
+
+    in property <[Message]> messages;
+    // Step 3: true = title size snapped to a multiple of 9 physical pixels.
+    in property <bool> snap-title: true;
+    // Step 6: element used for message bodies (see MessageText).
+    in property <int> copy-mode: 2;
+    in-out property <bool> perm-mode: false;
+    in-out property <bool> members-open: false;
+    in-out property <int> current-msg: 0;
+    in-out property <length> list-content-y <=> list.content-y;
+    out property <length> list-content-height <=> list.content-height;
+    out property <length> list-visible-height <=> list.visible-height;
+    in-out property <string> draft <=> field.text;
+    // Where the message list is, for the scripted pointer events.
+    out property <length> list-x: list.absolute-position.x;
+    out property <length> list-y: list.absolute-position.y;
+
+    callback send(string);
+    callback about-requested();
+    callback room-selected(string);
+
+    // Step 2: breakpoints on the logical width, as in the mock-up.
+    out property <bool> narrow: root.width < 900px;
+    out property <length> title-logical: root.width < 900px ? 27px : root.width < 1280px ? 36px : root.width < 1680px ? 45px : 54px;
+    out property <length> side-width: root.width < 900px ? 150px : root.width < 1280px ? 170px : root.width < 1680px ? 200px : 240px;
+    out property <length> members-width: root.width < 900px ? 0px : root.width < 1280px ? 140px : root.width < 1680px ? 160px : 180px;
+    out property <length> base-font: root.width < 1280px ? 13px : 14px;
+
+    // Step 3: BM Biscuit is drawn on a 9-pixel grid (900 units per em, 100 per
+    // font pixel), so it is crisp only when the size in physical pixels is a
+    // multiple of 9. Pick the module (physical pixels per font pixel) closest
+    // to the target, ties rounding down, and never so large that the title
+    // leaves the column: "Akiba" is 37 font pixels wide, and may run into the
+    // right padding as in the mock-up (36 px in a 170 px column).
+    out property <float> scale: 1px / 1phx;
+    property <length> title-pad-x: round(12px / 1phx) * 1phx;
+    property <length> title-pad-y: round(6px / 1phx) * 1phx;
+    property <float> target-module: root.title-logical / 1px * root.scale / 9;
+    property <int> fit-module: floor((root.side-width - root.title-pad-x) / 1phx / 37);
+    out property <int> title-module: max(1, min(ceil(root.target-module - 0.5), root.fit-module));
+    out property <length> title-size: root.snap-title ? root.title-module * 9 * 1phx : root.title-logical;
+    out property <length> title-size-phx: root.title-size / 1phx * 1px;
+
+    public function focus-input() {
+        field.focus();
+    }
+    public function scroll-to-message(index: int) {
+        list.ensure-row-visible(index, ScrollBehavior.instant);
+    }
+
+    function close-members() {
+        root.members-open = false;
+        members-btn.focus();
+    }
+
+    forward-focus: field;
+
+    // Catches keys that the focused element did not use (Escape closes the
+    // members panel wherever the focus is).
+    FocusScope {
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        key-pressed(event) => {
+            if event.text == Key.Escape && root.members-open {
+                root.close-members();
+                return accept;
+            }
+            return reject;
+        }
+
+        // x and y take this layout out of the window's own sizing: the window
+        // size drives the breakpoints, the content must not drive the window
+        // size back (binding loop). The minimum width is set explicitly.
+        VerticalLayout {
+            x: 0px;
+            y: 0px;
+            width: root.width;
+            height: root.height;
+            HorizontalLayout {
+                // Left column: title, rooms, direct messages.
+                side := Rectangle {
+                    width: root.side-width;
+                    background: Theme.side-bg;
+                    accessible-role: navigation;
+                    accessible-label: "Rooms";
+                    VerticalLayout {
+                        padding-top: 8px;
+                        title-box := Rectangle {
+                            height: root.title-pad-y + root.title-size + round(12px / 1phx) * 1phx;
+                            title := Text {
+                                x: root.title-pad-x;
+                                y: root.title-pad-y;
+                                text: "Akiba";
+                                font-family: Theme.title-font;
+                                font-size: root.title-size;
+                                color: Theme.amber;
+                                accessible-label: "Akiba";
+                            }
+                        }
+                        VerticalLayout {
+                            padding-left: 12px;
+                            padding-top: 8px;
+                            padding-bottom: 2px;
+                            GroupLabel { text: "LOBBY"; }
+                        }
+                        SideItem { name: "#lobby"; info: "214"; clicked => { root.room-selected(self.name); } }
+                        VerticalLayout {
+                            padding-left: 12px;
+                            padding-top: 8px;
+                            padding-bottom: 2px;
+                            GroupLabel { text: "PUBLIC ROOMS"; }
+                        }
+                        SideItem { name: "#rust-fr"; info: "38"; clicked => { root.room-selected(self.name); } }
+                        SideItem { name: "#tor-help"; info: "12"; clicked => { root.room-selected(self.name); } }
+                        VerticalLayout {
+                            padding-left: 12px;
+                            padding-top: 8px;
+                            padding-bottom: 2px;
+                            GroupLabel { text: "MY PRIVATE ROOMS"; }
+                        }
+                        SideItem { name: "#akiba-dev"; info: "6"; selected: true; clicked => { root.room-selected(self.name); } }
+                        SideItem { name: "#family"; info: "2 new"; info-strong: true; clicked => { root.room-selected(self.name); } }
+                        VerticalLayout {
+                            padding-left: 12px;
+                            padding-top: 8px;
+                            padding-bottom: 2px;
+                            GroupLabel { text: "DIRECT"; }
+                        }
+                        SideItem { name: "kenji"; clicked => { root.room-selected(self.name); } }
+                        SideItem { name: "lina"; info: "1 new"; info-strong: true; clicked => { root.room-selected(self.name); } }
+                        HorizontalLayout {
+                            padding-left: 6px;
+                            padding-top: 8px;
+                            alignment: start;
+                            Btn {
+                                text: "Join or create a room";
+                                underline: true;
+                                clicked => { root.room-selected("join"); }
+                            }
+                        }
+                        Rectangle { }
+                    }
+                }
+                Rectangle { width: 1px; background: Theme.line; }
+
+                VerticalLayout {
+                    // Top bar: room name and topic, members toggle, settings, About.
+                    Rectangle {
+                        vertical-stretch: 0;
+                        HorizontalLayout {
+                            padding-left: 12px;
+                            padding-right: 8px;
+                            padding-top: 4px;
+                            padding-bottom: 4px;
+                            spacing: 8px;
+                            Text {
+                                text: "#akiba-dev";
+                                font-weight: 700;
+                                vertical-alignment: center;
+                            }
+                            Text {
+                                text: "private room · 6 members · topic: spike results";
+                                overflow: elide;
+                                horizontal-stretch: 1;
+                                vertical-alignment: center;
+                            }
+                            members-btn := Btn {
+                                text: "Members (6)";
+                                framed: true;
+                                visible: root.narrow;
+                                enabled: root.narrow;
+                                width: root.narrow ? self.preferred-width : 0px;
+                                expandable: true;
+                                expanded: root.members-open;
+                                clicked => { root.members-open = !root.members-open; }
+                            }
+                            Btn {
+                                text: "Room settings";
+                                clicked => { root.room-selected("settings"); }
+                            }
+                            Btn {
+                                text: "About";
+                                a11y-label: "About Akiba";
+                                clicked => { root.about-requested(); }
+                            }
+                        }
+                    }
+                    Rectangle { height: 1px; background: Theme.line; }
+
+                    HorizontalLayout {
+                        // Message list, keyboard-navigable: Tab reaches it, arrows move
+                        // the current message, which screen readers read.
+                        list-fs := FocusScope {
+                            accessible-role: none;
+                            focus-gained(reason) => {
+                                Probe.focused = "messages";
+                            }
+                            key-pressed(event) => {
+                                if event.text == Key.UpArrow {
+                                    root.current-msg = max(0, root.current-msg - 1);
+                                } else if event.text == Key.DownArrow {
+                                    root.current-msg = min(root.messages.length - 1, root.current-msg + 1);
+                                } else if event.text == Key.PageUp {
+                                    root.current-msg = max(0, root.current-msg - 10);
+                                } else if event.text == Key.PageDown {
+                                    root.current-msg = min(root.messages.length - 1, root.current-msg + 10);
+                                } else if event.text == Key.Home {
+                                    root.current-msg = 0;
+                                } else if event.text == Key.End {
+                                    root.current-msg = root.messages.length - 1;
+                                } else {
+                                    return reject;
+                                }
+                                list.ensure-row-visible(root.current-msg, ScrollBehavior.instant);
+                                return accept;
+                            }
+                            list := ListView {
+                                accessible-label: "Messages in #akiba-dev";
+                                accessible-delegate-focus: root.current-msg;
+                                accessible-item-count: root.messages.length;
+                                for msg[i] in root.messages: Rectangle {
+                                    background: list-fs.has-focus && i == root.current-msg ? Theme.sel-bg : transparent;
+                                    accessible-role: list-item;
+                                    accessible-item-index: i;
+                                    accessible-item-count: root.messages.length;
+                                    accessible-label: msg.system
+                                        ? msg.time + ", " + msg.text
+                                        : msg.nick + ", " + msg.time + ", " + (msg.perm ? "permanent" : "ephemeral, " + msg.eph-left + " left") + ": " + msg.text;
+                                    HorizontalLayout {
+                                        padding-left: 12px;
+                                        padding-right: 12px;
+                                        padding-top: 2px;
+                                        padding-bottom: 2px;
+                                        spacing: 6px;
+                                        Margin {
+                                            width: 74px;
+                                            perm: msg.perm;
+                                            eph-left: msg.eph-left;
+                                            blank: msg.system && msg.eph-left == "";
+                                        }
+                                        Text {
+                                            width: 44px;
+                                            text: msg.time;
+                                            font-size: root.base-font - 1px;
+                                            color: Theme.muted;
+                                            accessible-role: none;
+                                        }
+                                        Text {
+                                            width: 74px;
+                                            text: msg.system ? "*" : msg.nick;
+                                            horizontal-alignment: right;
+                                            overflow: elide;
+                                            font-weight: 600;
+                                            accessible-role: none;
+                                        }
+                                        MessageText {
+                                            horizontal-stretch: 1;
+                                            text: msg.text;
+                                            mode: root.copy-mode;
+                                            italic: msg.system;
+                                            color: msg.system ? Theme.sys : Theme.fg;
+                                            font-size: root.base-font;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if !root.narrow: Rectangle { width: 1px; background: Theme.line; }
+                        if !root.narrow: Rectangle {
+                            width: root.members-width - 1px;
+                            accessible-role: complementary;
+                            accessible-label: "Members";
+                            // Placed with x and y, so that its own height does not cap the
+                            // height of the message list next to it.
+                            MemberList {
+                                x: 0px;
+                                y: 0px;
+                                width: parent.width;
+                                height: self.preferred-height;
+                                padding-left: 10px;
+                                padding-right: 10px;
+                                padding-top: 6px;
+                            }
+                        }
+                    }
+
+                    Rectangle { height: 1px; background: Theme.line; }
+                    // Input bar: mode button, then the message field.
+                    HorizontalLayout {
+                        vertical-stretch: 0;
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        padding-top: 8px;
+                        padding-bottom: 8px;
+                        spacing: 8px;
+                        mode-btn := Btn {
+                            text: root.perm-mode ? "Permanent ▾" : "Ephemeral · 12h ▾";
+                            a11y-label: root.perm-mode ? "Message mode: permanent" : "Message mode: ephemeral, 12 hours";
+                            a11y-description: "Enter or Space switches between ephemeral and permanent";
+                            probe-name: "mode";
+                            framed: true;
+                            tint: Theme.amber;
+                            pad-x: 8px;
+                            pad-y: 4px;
+                            accessible-live-region: polite;
+                            clicked => { root.perm-mode = !root.perm-mode; }
+                        }
+                        Rectangle {
+                            horizontal-stretch: 1;
+                            background: Theme.field-bg;
+                            border-width: 1px;
+                            border-color: field.has-focus ? Theme.amber : Theme.field-border;
+                            min-height: 28px;
+                            placeholder := Text {
+                                x: 8px;
+                                width: parent.width - 16px;
+                                text: "Message #akiba-dev · Enter to send · /perm to keep";
+                                color: Theme.muted;
+                                vertical-alignment: center;
+                                overflow: elide;
+                                visible: field.text == "" && field.preedit-text == "";
+                                accessible-role: none;
+                            }
+                            field := TextInput {
+                                x: 8px;
+                                width: parent.width - 16px;
+                                single-line: true;
+                                vertical-alignment: center;
+                                color: Theme.fg;
+                                selection-background-color: #4a5560;
+                                selection-foreground-color: Theme.fg;
+                                accessible-label: "Message #akiba-dev";
+                                accessible-placeholder-text: placeholder.text;
+                                changed has-focus => {
+                                    if self.has-focus {
+                                        Probe.focused = "field";
+                                    }
+                                }
+                                accepted => {
+                                    if self.text == "/perm" {
+                                        root.perm-mode = true;
+                                    } else if self.text == "/eph" {
+                                        root.perm-mode = false;
+                                    } else if self.text != "" {
+                                        root.send(self.text);
+                                    }
+                                    self.text = "";
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Status bar.
+            Rectangle { height: 1px; background: Theme.line; }
+            Rectangle {
+                vertical-stretch: 0;
+                background: Theme.side-bg;
+                accessible-role: content-info;
+                accessible-label: "Status";
+                HorizontalLayout {
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    padding-top: 4px;
+                    padding-bottom: 4px;
+                    spacing: 18px;
+                    alignment: start;
+                    Text { text: "Tor: connected"; font-size: 12px; color: Theme.dim; }
+                    Text { text: "Onion service: up"; font-size: 12px; color: Theme.dim; }
+                    Text { text: "Peers: 5"; font-size: 12px; color: Theme.dim; }
+                    Text { text: "Capacity here: about 180 members"; font-size: 12px; color: Theme.dim; overflow: elide; }
+                    Text { text: "Profile: unlocked"; font-size: 12px; color: Theme.dim; }
+                }
+            }
+        }
+
+        // Members panel under 900 px: opens from "Members (6)", closes with
+        // Escape or its Close button, and gives the focus back to the toggle.
+        if root.narrow && root.members-open: Rectangle {
+            x: root.width - self.width - 12px;
+            y: 34px;
+            width: 180px;
+            height: panel.preferred-height;
+            background: Theme.side-bg;
+            border-width: 1px;
+            border-color: Theme.field-border;
+            accessible-role: complementary;
+            accessible-label: "Members";
+            init => {
+                close-btn.focus();
+            }
+            panel := VerticalLayout {
+                padding: 10px;
+                MemberList { }
+                HorizontalLayout {
+                    alignment: start;
+                    padding-top: 8px;
+                    close-btn := Btn {
+                        text: "Close";
+                        a11y-label: "Close members";
+                        probe-name: "close-members";
+                        framed: true;
+                        clicked => { root.close-members(); }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Step 8: About window with the attribution required by the Slint
+// royalty-free licence.
+export component AboutWindow inherits Window {
+    title: "About Akiba";
+    width: 420px;
+    height: 330px;
+    background: Theme.bg;
+    default-font-family: Theme.mono;
+    default-font-size: 13px;
+    callback close-requested();
+    forward-focus: ok;
+
+    FocusScope {
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                root.close-requested();
+                return accept;
+            }
+            return reject;
+        }
+        VerticalLayout {
+            padding: 16px;
+            spacing: 10px;
+            Text {
+                text: "Akiba";
+                font-family: Theme.title-font;
+                font-size: 36px;
+                color: Theme.amber;
+            }
+            Text {
+                text: "Spike of the native interface (plan 0, task 3).\nTitle font: BM Biscuit by BitmapMania / cooz.";
+                color: Theme.fg;
+                wrap: word-wrap;
+            }
+            Rectangle {
+                AboutSlint { }
+                // AboutSlint opens https://slint.dev in the browser when clicked:
+                // a connection outside Tor. This area swallows the click.
+                TouchArea { }
+            }
+            HorizontalLayout {
+                alignment: end;
+                ok := Btn {
+                    text: "Close";
+                    a11y-label: "Close About";
+                    probe-name: "about-close";
+                    framed: true;
+                    clicked => { root.close-requested(); }
+                }
+            }
+        }
+    }
+}
+
+// Test only (step 5): draws `value` with Text, with StyledText fed by
+// interpolation as the message list does, or with StyledText parsing a
+// markdown literal, so that the tests can compare the ink widths.
+export component RawProbe inherits Window {
+    in property <string> value;
+    in property <int> kind;
+    width: 400px;
+    height: 40px;
+    background: black;
+    if root.kind == 0: Text {
+        x: 2px;
+        y: 2px;
+        text: root.value;
+        color: white;
+        font-size: 20px;
+        font-family: "Consolas";
+    }
+    if root.kind == 1: StyledText {
+        x: 2px;
+        y: 2px;
+        text: @markdown("\{root.value}");
+        default-color: white;
+        default-font-size: 20px;
+        default-font-family: "Consolas";
+    }
+    if root.kind == 2: StyledText {
+        x: 2px;
+        y: 2px;
+        text: @markdown("**x**");
+        default-color: white;
+        default-font-size: 20px;
+        default-font-family: "Consolas";
+    }
+}
+
+// Test only (step 8): AboutSlint alone, to show that a click on it opens the
+// browser when nothing intercepts it.
+export component BareAbout inherits Window {
+    width: 400px;
+    height: 200px;
+    AboutSlint { }
+}

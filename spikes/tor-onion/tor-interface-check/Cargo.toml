@@ -1,0 +1,22 @@
+[package]
+name = "ti-check"
+version = "0.1.0"
+edition = "2024"
+publish = false
+# tor-interface 0.6.8 pulls domain 0.10.0, which no longer compiles with rustc 1.100
+# (never type fallback). Built with the 1.85 toolchain: cargo +1.85.0 build --release
+rust-version = "1.85"
+description = "Throwaway spike: host and ping through tor-interface in arti mode (plan 0, task 1, step 7)"
+
+# Stand-alone project: tor-interface pins an older arti, kept apart from spike-tor.
+[workspace]
+
+[dependencies]
+anyhow = "1.0.105"
+arti-client = { version = "0.33", default-features = false, features = ["static-sqlite", "tokio", "native-tls", "compression"] }
+clap = { version = "4.6.10", features = ["derive"] }
+tokio = { version = "1.54.2", features = ["rt-multi-thread"] }
+tor-interface = { version = "0.6.8", features = ["arti-client-tor-provider"] }
+
+[lints.rust]
+unsafe_code = "forbid"

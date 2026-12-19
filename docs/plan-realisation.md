@@ -12,15 +12,23 @@ Suivi d'avancement : cocher au fur et à mesure. Chaque étape se termine par un
 
 ## Phase 0 - Spikes (preuves de concept jetables)
 
-- [ ] **Spike Tor** (ADR 0002, 0011) :
-  - deux nœuds hébergent chacun un service onion avec arti et échangent des messages, sur Windows, macOS et Linux ;
-  - « restricted discovery » : fonctionnement et nombre maximal de clés autorisées ;
-  - vanguards, ponts avec lyrebird ;
-  - mesurer la latence, le débit, la fiabilité au démarrage et le nombre de connexions onion simultanées tenables ;
-  - évaluer `tor-interface` face à un trait maison.
-- [ ] **Spike MLS** (ADR 0003, 0008) : groupe de 3 avec OpenMLS et la suite X-Wing. Création, ajout, retrait, renouvellement des clés, validations simultanées, validation par un simple membre.
-- [ ] **Spike interface Slint** (ADR 0007) : BM Biscuit nette à 27, 36, 45 et 54 px, liste de 10 000 messages fluide, paliers selon la largeur, saisie avec accents et méthodes de saisie, copie de texte, accessibilité, paquets sur les 3 OS.
-- [ ] **Spike stockage** (ADR 0009) : intégré au plan 1 (tâches 4 et 5), où la base chiffrée est construite pour de vrai avec les mêmes tests.
+Plan 0 exécuté le 19/12/2026, sous Windows seulement. Ce qui reste est repris dans la [feuille de route](superpowers/plans/2026-12-18-akiba-feuille-de-route.md) (« Contraintes reportées du plan 0 »).
+
+- [ ] **Spike Tor** (ADR 0002, 0011, [rapport](spikes/tor.md)) :
+  - [x] deux nœuds hébergent chacun un service onion avec arti et échangent des messages, sous Windows (deux instances sur le même PC) ;
+  - [ ] la même chose sous macOS et Linux ;
+  - [x] « restricted discovery » : fonctionnement et nombre maximal de clés autorisées (365 avec 3 points d'introduction, plafond retenu de 150) ;
+  - [x] vanguards (mode « lite » fixé dans la configuration) ;
+  - [ ] ponts avec lyrebird : en attente de l'accord du porteur pour récupérer lyrebird ;
+  - [x] latence, débit, fiabilité au démarrage et aux redémarrages, 100 connexions onion simultanées tenues ;
+  - [ ] capture réseau complète par pktmon, dans un shell administrateur (relevé des connexions par processus fait, sans fuite vue) ;
+  - [x] `tor-interface` évalué et écarté : trait maison.
+- [x] **Spike MLS** (ADR 0003, 0008, [rapport](spikes/mls.md)) : groupe de 3 avec OpenMLS et la suite X-Wing. Création, ajout, retrait, renouvellement des clés, validations simultanées, validation par un simple membre.
+- [ ] **Spike interface Slint** (ADR 0007, [rapport](spikes/interface.md)) :
+  - [x] sous Windows : BM Biscuit nette à 27, 36, 45 et 54 px (avec une taille calée sur le facteur d'échelle), liste de 10 000 messages, paliers selon la largeur, saisie avec accents et copie de texte par programme, accessibilité au clavier et dans UI Automation, exécutable Windows ;
+  - [ ] liste de vérifications du porteur (presse-papiers du système, Narrateur, touches mortes, IME japonais, vrai réglage d'échelle, fluidité perçue), qui conditionne le premier écran du plan 2 ;
+  - [ ] macOS et Linux, installateurs et paquets.
+- [x] **Spike stockage** (ADR 0009) : intégré au plan 1 (tâches 4 et 5), où la base chiffrée est construite pour de vrai avec les mêmes tests.
 
 ## Phase 1 - Socle
 

@@ -1,0 +1,17 @@
+[package]
+name = "spike-mls"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Throwaway spike: OpenMLS X-Wing groups, member commits and tie-break (plan 0, task 2)"
+
+# Stand-alone project, kept out of the main workspace.
+[workspace]
+
+[dependencies]
+openmls = { version = "0.9.2", features = ["draft-ietf-mls-pq-ciphersuites"] }
+openmls_libcrux_crypto = { version = "0.4.0", features = ["draft-ietf-mls-pq-ciphersuites"] }
+openmls_traits = "0.6.0"
+
+[lints.rust]
+unsafe_code = "forbid"
