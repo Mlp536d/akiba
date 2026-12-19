@@ -4,7 +4,8 @@
 //! for how it is enforced.
 
 use crate::clock::Clock;
-use akiba_proto::message::{MessageError, MessageId, MessageMode, RoomId, SignedMessage};
+use crate::seen::{SeenCache, SeenOutcome};
+use akiba_proto::message::{MessageError, MessageKey, MessageMode, RoomId, SignedMessage};
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -19,6 +20,23 @@ pub enum InsertOutcome {
     Duplicate,
 }
 
+/// Memory bounds of the store. A received message beyond them is refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EphemeralLimits {
+    pub max_total: usize,
+    pub max_per_room: usize,
+    /// Keys remembered after purge (see [`crate::seen`]).
+    pub seen_capacity: usize,
+}
+
+impl EphemeralLimits {
+    pub const DEFAULT: EphemeralLimits = EphemeralLimits {
+        max_total: 50_000,
+        max_per_room: 5_000,
+        seen_capacity: 200_000,
+    };
+}
+
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum EphemeralError {
     #[error("message is not ephemeral")]
@@ -29,6 +47,11 @@ pub enum EphemeralError {
     Expired,
     #[error("invalid message: {0}")]
     Invalid(MessageError),
+    /// Same author and id as a known message, with other content.
+    #[error("another message was already seen with this author and id")]
+    Equivocation,
+    #[error("ephemeral store is full")]
+    Full,
 }
 
 struct Entry {
@@ -49,22 +72,39 @@ struct Entry {
 ///   (CLOCK_UPTIME_RAW): a laptop that slept for 8 h would otherwise keep the
 ///   message 8 h too long. A suspend looks like a forward wall-clock jump.
 ///
+/// Messages are keyed by (author, id); keys stay in a [`SeenCache`] after purge.
+///
 /// Purging is pull-only: nothing runs on its own, so the runtime must call
-/// [`EphemeralStore::purge_expired`] periodically (a later plan).
-pub struct EphemeralStore<C: Clock> {
+/// [`EphemeralStore::purge_expired`] periodically.
+pub struct EphemeralStore<C: Clock + Clone> {
     clock: C,
-    entries: HashMap<MessageId, Entry>,
+    limits: EphemeralLimits,
+    entries: HashMap<MessageKey, Entry>,
+    per_room: HashMap<RoomId, usize>,
+    seen: SeenCache<C>,
 }
 
-impl<C: Clock> EphemeralStore<C> {
+impl<C: Clock + Clone> EphemeralStore<C> {
     pub fn new(clock: C) -> Self {
+        Self::with_limits(clock, EphemeralLimits::DEFAULT)
+    }
+
+    pub fn with_limits(clock: C, limits: EphemeralLimits) -> Self {
         Self {
+            seen: SeenCache::new(clock.clone(), limits.seen_capacity),
             clock,
+            limits,
             entries: HashMap::new(),
+            per_room: HashMap::new(),
         }
     }
 
-    /// Checks, in order: signature, mode, future skew, expiry, duplicate.
+    fn room_count(&self, room: &RoomId) -> usize {
+        self.per_room.get(room).copied().unwrap_or(0)
+    }
+
+    /// Checks, in order: signature, mode, future skew, expiry, duplicate or
+    /// equivocation, limits.
     pub fn insert(&mut self, msg: SignedMessage) -> Result<InsertOutcome, EphemeralError> {
         msg.verify().map_err(EphemeralError::Invalid)?;
         if msg.message.mode != MessageMode::Ephemeral {
@@ -81,18 +121,37 @@ impl<C: Clock> EphemeralStore<C> {
         if expiry <= wall {
             return Err(EphemeralError::Expired);
         }
-        if self.entries.contains_key(&msg.message.id) {
-            return Ok(InsertOutcome::Duplicate);
+        let key = msg.key();
+        let hash = msg.message.content_hash();
+        match self.seen.lookup(&key, &hash) {
+            SeenOutcome::Same => return Ok(InsertOutcome::Duplicate),
+            SeenOutcome::Conflict => return Err(EphemeralError::Equivocation),
+            SeenOutcome::New => {}
+        }
+        let room = msg.message.room;
+        if self.entries.len() >= self.limits.max_total
+            || self.room_count(&room) >= self.limits.max_per_room
+        {
+            self.purge_expired();
+            if self.entries.len() >= self.limits.max_total
+                || self.room_count(&room) >= self.limits.max_per_room
+            {
+                return Err(EphemeralError::Full);
+            }
+        }
+        if self.seen.check_and_insert(key, hash).is_err() {
+            return Err(EphemeralError::Full);
         }
         let deadline = self.clock.mono() + Duration::from_millis(expiry - wall);
         self.entries.insert(
-            msg.message.id,
+            key,
             Entry {
                 msg,
                 deadline,
                 expiry_wall: expiry,
             },
         );
+        *self.per_room.entry(room).or_insert(0) += 1;
         Ok(InsertOutcome::Inserted)
     }
 
@@ -105,13 +164,19 @@ impl<C: Clock> EphemeralStore<C> {
             .map(|e| &e.msg)
             .filter(|m| &m.message.room == room)
             .collect();
-        out.sort_by_key(|m| (m.message.sent_at, m.message.id.0));
+        out.sort_by_key(|m| {
+            (
+                m.message.sent_at,
+                m.message.id.0,
+                m.message.author.to_bytes(),
+            )
+        });
         out
     }
 
     /// Time left before the message is purged, if it is still stored.
-    pub fn remaining(&self, id: &MessageId) -> Option<Duration> {
-        let e = self.entries.get(id)?;
+    pub fn remaining(&self, key: &MessageKey) -> Option<Duration> {
+        let e = self.entries.get(key)?;
         let now = self.clock.mono();
         let wall = self.clock.wall().0;
         if now >= e.deadline || wall >= e.expiry_wall {
@@ -127,8 +192,18 @@ impl<C: Clock> EphemeralStore<C> {
         let now = self.clock.mono();
         let before = self.entries.len();
         let wall = self.clock.wall().0;
-        self.entries
-            .retain(|_, e| now < e.deadline && wall < e.expiry_wall);
+        let per_room = &mut self.per_room;
+        self.entries.retain(|_, e| {
+            let keep = now < e.deadline && wall < e.expiry_wall;
+            if !keep && let Some(n) = per_room.get_mut(&e.msg.message.room) {
+                *n -= 1;
+                if *n == 0 {
+                    per_room.remove(&e.msg.message.room);
+                }
+            }
+            keep
+        });
+        self.seen.purge_expired();
         before - self.entries.len()
     }
 

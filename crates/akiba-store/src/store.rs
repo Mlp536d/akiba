@@ -5,7 +5,7 @@ use crate::lock::ProfileLock;
 use crate::record::{self, RecordError, Table};
 use redb::{
     Database, DatabaseError, ReadableDatabase, ReadableTable, StorageError, TableDefinition,
-    TableError, TransactionError,
+    TableError, TransactionError, WriteTransaction,
 };
 use std::fs;
 use std::io::ErrorKind;
@@ -129,6 +129,48 @@ impl std::fmt::Debug for WriteOp<'_> {
             ),
             WriteOp::Delete(t, k) => write!(f, "Delete({t:?}, key: {} bytes)", k.len()),
         }
+    }
+}
+
+/// A read-modify-write transaction (see [`EncryptedStore::update`]). Reads see the
+/// transaction's own writes. Same encryption as the store's methods.
+pub struct StoreTxn<'a> {
+    tx: &'a WriteTransaction,
+    keys: &'a StoreKeys,
+}
+
+impl std::fmt::Debug for StoreTxn<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StoreTxn { .. }")
+    }
+}
+
+impl StoreTxn<'_> {
+    pub fn get(&self, table: Table, key: &[u8]) -> Result<Option<Zeroizing<Vec<u8>>>, StoreError> {
+        let rkey = record::record_key(self.keys, table, key);
+        let records = self.tx.open_table(RECORDS).map_err(backend)?;
+        let Some(guard) = records.get(rkey.as_slice()).map_err(backend)? else {
+            return Ok(None);
+        };
+        Ok(Some(record::open(self.keys, table, key, guard.value())?))
+    }
+
+    pub fn put(&mut self, table: Table, key: &[u8], value: &[u8]) -> Result<(), StoreError> {
+        let rkey = record::record_key(self.keys, table, key);
+        let sealed = record::seal(self.keys, table, key, value)?;
+        let mut records = self.tx.open_table(RECORDS).map_err(backend)?;
+        records
+            .insert(rkey.as_slice(), sealed.as_slice())
+            .map_err(backend)?;
+        Ok(())
+    }
+
+    /// Returns whether a record was removed.
+    pub fn delete(&mut self, table: Table, key: &[u8]) -> Result<bool, StoreError> {
+        let rkey = record::record_key(self.keys, table, key);
+        let mut records = self.tx.open_table(RECORDS).map_err(backend)?;
+        let removed = records.remove(rkey.as_slice()).map_err(backend)?;
+        Ok(removed.is_some())
     }
 }
 
@@ -257,6 +299,31 @@ impl EncryptedStore {
         };
         tx.commit().map_err(backend)?;
         Ok(existed)
+    }
+
+    /// Runs `f` in one write transaction: committed if `f` returns `Ok`, rolled back
+    /// otherwise. Write transactions are serialized, so a read-modify-write here
+    /// never loses a concurrent write.
+    pub fn update<T, E: From<StoreError>>(
+        &self,
+        f: impl FnOnce(&mut StoreTxn<'_>) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let tx = self.db.begin_write().map_err(backend)?;
+        let result = f(&mut StoreTxn {
+            tx: &tx,
+            keys: &self.keys,
+        });
+        match result {
+            Ok(value) => {
+                tx.commit().map_err(backend)?;
+                Ok(value)
+            }
+            Err(e) => {
+                // Nothing was committed; an abort failure changes nothing for the caller.
+                let _ = tx.abort();
+                Err(e)
+            }
+        }
     }
 
     /// Applies all operations in one transaction, in order.
