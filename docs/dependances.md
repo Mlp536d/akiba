@@ -7,7 +7,7 @@ La crate `akiba-policy` n'a aucune dépendance : ses tests lisent les fichiers d
 | Crate | Rôle | Justification | ADR |
 |---|---|---|---|
 | ed25519-dalek | Identité et signatures Ed25519 | Bibliothèque validée, signature stricte (`verify_strict`) et rejet des clés d'ordre faible | 0003 |
-| sha2 | Empreinte courte (SHA-256) ; dans akiba-store, base de HKDF et de HMAC | Bibliothèque RustCrypto validée, séparation de domaine pour l'empreinte ; `zeroize` activée | 0009, 0012 |
+| sha2 | Empreinte courte (SHA-256) ; dans akiba-store, base de HKDF et de HMAC ; dans akiba-mls, empreinte des commits pour le départage | Bibliothèque RustCrypto validée, séparation de domaine pour l'empreinte ; `zeroize` activée | 0009, 0012 |
 | zeroize | Effacement des secrets en mémoire (dérivation `ZeroizeOnDrop` pour le texte des messages ; clés du profil, sous-clés et tampons de dérivation dans akiba-store) | Règle 3 de CLAUDE.md : `zeroize` sur les secrets | - |
 | getrandom | Aléa du système | Seule source d'aléa du projet (graines de clés, sel du profil, nonces de chiffrement authentifié) | - |
 | thiserror | Types d'erreur | Dérivation des erreurs, sans code à l'exécution | - |

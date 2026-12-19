@@ -63,12 +63,15 @@ dependencies = [
 name = "akiba-mls"
 version = "0.1.0"
 dependencies = [
+ "akiba-mls",
  "akiba-proto",
  "akiba-store",
  "openmls",
  "openmls_libcrux_crypto",
  "openmls_traits",
  "postcard",
+ "proptest",
+ "sha2",
  "tempfile",
  "thiserror",
  "zeroize",

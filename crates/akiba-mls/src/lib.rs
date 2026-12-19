@@ -1,11 +1,13 @@
 //! Two-member MLS groups for Akiba: the X-Wing provider, the adapter that signs
-//! with the profile identity, sealed group storage and a panic guard.
+//! with the profile identity, sealed group storage, a panic guard, the checks on
+//! everything received and the conversation group ([`dm::DmGroup`]).
 #![cfg_attr(
     not(test),
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
 )]
 
 pub mod checks;
+pub mod dm;
 mod guard;
 mod provider;
 mod signer;
@@ -48,6 +50,15 @@ pub enum MlsError {
     /// Received data that the checks refuse ([`checks`]).
     #[error("refused: {0}")]
     Refused(Refusal),
+    /// Bytes that are not the MLS message expected here.
+    #[error("malformed MLS message")]
+    Malformed,
+    /// A handshake message or commit of another epoch (a late copy).
+    #[error("MLS message of another epoch")]
+    WrongEpoch,
+    /// No own commit is pending.
+    #[error("no pending commit")]
+    NoPendingCommit,
 }
 
 impl From<Refusal> for MlsError {
