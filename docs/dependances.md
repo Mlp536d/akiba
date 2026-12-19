@@ -2,6 +2,8 @@
 
 Une ligne par crate ajoutée, avec sa justification (règle : pas de nouvelle dépendance sans `cargo deny`, `cargo audit` et une justification).
 
+La crate `akiba-policy` n'a aucune dépendance : ses tests lisent les fichiers du dépôt avec la bibliothèque standard et vérifient les règles que la revue seule laisserait passer (pas d'`unsafe` écrit à la main, avis ignorés identiques dans `deny.toml` et `.cargo/audit.toml`, pas de `panic = "abort"`, liens et texte brut dans les `.slint`, pas de tiret long dans les documents).
+
 | Crate | Rôle | Justification | ADR |
 |---|---|---|---|
 | ed25519-dalek | Identité et signatures Ed25519 | Bibliothèque validée, signature stricte (`verify_strict`) et rejet des clés d'ordre faible | 0003 |

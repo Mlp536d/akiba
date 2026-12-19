@@ -4,6 +4,9 @@ all-features = true
 [advisories]
 version = 2
 yanked = "deny"
+# Each ignored advisory: { id = "RUSTSEC-YYYY-NNNN", reason = "..." }, repeated in
+# .cargo/audit.toml (checked by crates/akiba-policy/tests/repo.rs).
+ignore = []
 
 [licenses]
 version = 2

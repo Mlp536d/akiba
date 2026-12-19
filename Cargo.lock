@@ -25,6 +25,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "akiba-policy"
+version = "0.1.0"
+
+[[package]]
 name = "akiba-proto"
 version = "0.1.0"
 dependencies = [
