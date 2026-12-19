@@ -120,3 +120,46 @@ fn swapped_records_after_unlock_are_damaged() {
         Err(ProfileError::Damaged)
     ));
 }
+
+#[test]
+fn nfc_and_nfd_passwords_open_the_same_profile() {
+    let dir = tempfile::tempdir().unwrap();
+    let nfc = "caf\u{e9} au lait";
+    let nfd = "cafe\u{301} au lait";
+    drop(Profile::create(dir.path(), Nick::parse("lina").unwrap(), nfc, FAST).unwrap());
+    assert!(Profile::unlock(dir.path(), nfd).is_ok());
+}
+
+#[test]
+fn password_length_counts_nfc_characters() {
+    let dir = tempfile::tempdir().unwrap();
+    // 11 characters as typed (NFD), 7 once composed (NFC).
+    let nfd = "e\u{301}e\u{301}e\u{301}e\u{301}xyz";
+    assert!(matches!(
+        Profile::create(dir.path(), Nick::parse("noor").unwrap(), nfd, FAST),
+        Err(ProfileError::PasswordTooShort)
+    ));
+    assert!(!dir.path().join("profile.redb").exists());
+}
+
+#[test]
+fn change_password_keeps_the_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, p) = Profile::create(
+        dir.path(),
+        Nick::parse("kenji").unwrap(),
+        "correct horse",
+        FAST,
+    )
+    .unwrap();
+    assert!(matches!(
+        p.change_password(&store, "correct horse", "short"),
+        Err(ProfileError::PasswordTooShort)
+    ));
+    p.change_password(&store, "correct horse", "battery staple")
+        .unwrap();
+    let fp = p.identity.public().fingerprint();
+    drop(store);
+    let (_s, again) = Profile::unlock(dir.path(), "battery staple").unwrap();
+    assert_eq!(again.identity.public().fingerprint(), fp);
+}

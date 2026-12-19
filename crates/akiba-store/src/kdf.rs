@@ -54,6 +54,12 @@ pub enum KdfError {
 #[derive(Zeroize, ZeroizeOnDrop)]
 pub struct MasterKey([u8; 32]);
 
+impl MasterKey {
+    pub(crate) fn from_bytes(bytes: &[u8; 32]) -> MasterKey {
+        MasterKey(*bytes)
+    }
+}
+
 impl fmt::Debug for MasterKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("MasterKey { .. }")
@@ -97,12 +103,22 @@ impl fmt::Debug for StoreKeys {
     }
 }
 
-/// Derives the 32-byte master key with Argon2id (version 0x13).
+/// Derives a 32-byte master key with Argon2id (version 0x13).
 pub fn derive_master_key(
     password: &[u8],
     salt: &[u8; 16],
     params: &KdfParams,
 ) -> Result<MasterKey, KdfError> {
+    argon2id_32(password, salt, params).map(|k| MasterKey(*k))
+}
+
+/// Argon2id (version 0x13) with a 32-byte output, wiped on drop. Used for the
+/// profile password and for contact passphrases.
+pub fn argon2id_32(
+    password: &[u8],
+    salt: &[u8; 16],
+    params: &KdfParams,
+) -> Result<Zeroizing<[u8; 32]>, KdfError> {
     let argon_params = Params::new(params.m_cost_kib, params.t_cost, params.p_cost, Some(32))
         .map_err(|_| KdfError::InvalidParams)?;
     // Caller-owned working memory, so the password-derived blocks are wiped on
@@ -115,9 +131,9 @@ pub fn derive_master_key(
         .map_err(|_| KdfError::OutOfMemory)?;
     memory.resize(block_count, Block::default());
     let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, argon_params);
-    let mut key = MasterKey([0; 32]);
+    let mut key = Zeroizing::new([0u8; 32]);
     argon
-        .hash_password_into_with_memory(password, salt, &mut key.0, memory.as_mut_slice())
+        .hash_password_into_with_memory(password, salt, key.as_mut(), memory.as_mut_slice())
         .map_err(|_| KdfError::InvalidParams)?;
     Ok(key)
 }

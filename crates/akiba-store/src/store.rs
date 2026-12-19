@@ -1,8 +1,10 @@
 //! Encrypted redb store: every value is sealed and every key is a keyed hash.
 
-use crate::kdf::{KdfError, KdfParams, StoreKeys, derive_master_key};
+use crate::kdf::{KdfError, KdfParams, MasterKey, StoreKeys, argon2id_32};
 use crate::lock::ProfileLock;
 use crate::record::{self, RecordError, Table};
+use chacha20poly1305::aead::{Aead, Payload};
+use chacha20poly1305::{KeyInit, XChaCha20Poly1305, XNonce};
 use redb::{
     Database, DatabaseError, ReadableDatabase, ReadableTable, StorageError, TableDefinition,
     TableError, TransactionError, WriteTransaction,
@@ -15,13 +17,22 @@ use zeroize::Zeroizing;
 const META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
 const RECORDS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("r");
 
-const FORMAT_VERSION: u16 = 1;
+/// Format 2: records are sealed under a random data key, itself wrapped under the
+/// key derived from the password (`meta` row `wrap`).
+const FORMAT_VERSION: u16 = 2;
+const WRAP_NAME: &str = "wrap";
+/// Wrapped data key: nonce (24) + encrypted key (32) + tag (16).
+const WRAP_LEN: usize = 72;
+const WRAP_AD_PREFIX: &[u8] = b"akiba/store/v2/wrap";
 const CHECK_NAME: &str = "check";
 const CHECK_KEY: &[u8] = b"check";
 const CHECK_VALUE: &[u8] = b"akiba-check-v1";
 /// Sealed check record length: nonce (24) + 256-byte bucket + tag (16).
 const CHECK_SEALED_LEN: usize = 296;
 const DB_FILE: &str = "profile.redb";
+/// A new profile is written here, then renamed: a crash never leaves a half-made
+/// `profile.redb`. A leftover is deleted by the next `create`.
+const PARTIAL_FILE: &str = "profile.redb.partial";
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -119,6 +130,137 @@ fn table_error(e: TableError) -> StoreError {
     }
 }
 
+fn rng_error() -> StoreError {
+    StoreError::Record(RecordError::Rng)
+}
+
+fn kdf_bytes(params: &KdfParams) -> [u8; 12] {
+    let mut out = [0u8; 12];
+    out[..4].copy_from_slice(&params.m_cost_kib.to_le_bytes());
+    out[4..8].copy_from_slice(&params.t_cost.to_le_bytes());
+    out[8..].copy_from_slice(&params.p_cost.to_le_bytes());
+    out
+}
+
+/// The wrap is bound to the salt and the costs: lowering the stored costs makes
+/// the password look wrong instead of opening the profile with a weaker key.
+fn wrap_ad(salt: &[u8; 16], kdf: &[u8; 12]) -> Vec<u8> {
+    [WRAP_AD_PREFIX, salt, kdf].concat()
+}
+
+fn wrap_data_key(
+    wrap_key: &[u8; 32],
+    data_key: &[u8; 32],
+    salt: &[u8; 16],
+    kdf: &[u8; 12],
+) -> Result<[u8; WRAP_LEN], StoreError> {
+    let mut nonce = [0u8; 24];
+    getrandom::fill(&mut nonce).map_err(|_| rng_error())?;
+    let ciphertext = XChaCha20Poly1305::new(wrap_key.into())
+        .encrypt(
+            &XNonce::from(nonce),
+            Payload {
+                msg: data_key,
+                aad: &wrap_ad(salt, kdf),
+            },
+        )
+        .map_err(|_| StoreError::Backend("data key wrapping failed".into()))?;
+    let mut out = [0u8; WRAP_LEN];
+    out[..24].copy_from_slice(&nonce);
+    out[24..].copy_from_slice(&ciphertext);
+    Ok(out)
+}
+
+/// `None` when the key does not open the wrap: wrong password, or tampered
+/// salt, costs or wrap.
+fn unwrap_data_key(
+    wrap_key: &[u8; 32],
+    wrap: &[u8; WRAP_LEN],
+    salt: &[u8; 16],
+    kdf: &[u8; 12],
+) -> Option<Zeroizing<[u8; 32]>> {
+    let (nonce, ciphertext) = wrap.split_at(24);
+    let nonce: [u8; 24] = nonce.try_into().ok()?;
+    let plain = Zeroizing::new(
+        XChaCha20Poly1305::new(wrap_key.into())
+            .decrypt(
+                &XNonce::from(nonce),
+                Payload {
+                    msg: ciphertext,
+                    aad: &wrap_ad(salt, kdf),
+                },
+            )
+            .ok()?,
+    );
+    let mut key = Zeroizing::new([0u8; 32]);
+    key.copy_from_slice(plain.get(..32)?);
+    (plain.len() == 32).then_some(key)
+}
+
+/// Key from the stored costs, which passed `within_limits`: Argon2 refusing them
+/// means bad data; a lack of memory stays an I/O condition.
+fn derive_stored(
+    password: &[u8],
+    salt: &[u8; 16],
+    params: &KdfParams,
+) -> Result<Zeroizing<[u8; 32]>, StoreError> {
+    argon2id_32(password, salt, params).map_err(|e| match e {
+        KdfError::InvalidParams => StoreError::Corrupted,
+        KdfError::OutOfMemory => StoreError::from(e),
+    })
+}
+
+/// Profile directory readable by its owner only (Unix), created or reset.
+fn make_private(dir: &Path) -> Result<(), StoreError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
+/// Writes a whole new database at `path`. The file is closed on return.
+fn write_new_database(
+    path: &Path,
+    keys: &StoreKeys,
+    salt: &[u8; 16],
+    kdf: &[u8; 12],
+    wrap: &[u8; WRAP_LEN],
+    initial: &[WriteOp<'_>],
+) -> Result<(), StoreError> {
+    // The check record lives in `meta` under a plaintext key, so its absence is
+    // detectable without the password (unlike records in `r`).
+    let check = record::seal(keys, Table::Check, CHECK_KEY, CHECK_VALUE)?;
+    debug_assert_eq!(check.len(), CHECK_SEALED_LEN);
+    let db = Database::create(path).map_err(open_error)?;
+    let tx = db.begin_write().map_err(backend)?;
+    {
+        let mut meta = tx.open_table(META).map_err(backend)?;
+        meta.insert("format", FORMAT_VERSION.to_le_bytes().as_slice())
+            .map_err(backend)?;
+        meta.insert("salt", salt.as_slice()).map_err(backend)?;
+        meta.insert("kdf", kdf.as_slice()).map_err(backend)?;
+        meta.insert(WRAP_NAME, wrap.as_slice()).map_err(backend)?;
+        meta.insert(CHECK_NAME, check.as_slice()).map_err(backend)?;
+        // Create the records table so reads never hit a missing table.
+        tx.open_table(RECORDS).map_err(backend)?;
+    }
+    let mut txn = StoreTxn { tx: &tx, keys };
+    for op in initial {
+        match *op {
+            WriteOp::Put(table, key, value) => txn.put(table, key, value)?,
+            WriteOp::Delete(table, key) => {
+                txn.delete(table, key)?;
+            }
+        }
+    }
+    tx.commit().map_err(backend)?;
+    Ok(())
+}
+
 /// One write of a batch. `Debug` shows only tables and lengths: keys and
 /// values are plaintext.
 #[derive(Clone, Copy)]
@@ -204,45 +346,53 @@ impl EncryptedStore {
         password: &[u8],
         params: KdfParams,
     ) -> Result<EncryptedStore, StoreError> {
+        Self::create_with(dir, password, params, &[])
+    }
+
+    /// Creates a new profile database holding `initial` records. Everything is
+    /// written to `profile.redb.partial`, renamed to `profile.redb` only once
+    /// complete; on failure the partial file is deleted.
+    pub fn create_with(
+        dir: &Path,
+        password: &[u8],
+        params: KdfParams,
+        initial: &[WriteOp<'_>],
+    ) -> Result<EncryptedStore, StoreError> {
         // Validate and derive before touching the disk: parameters that
         // `open` would reject must never produce a profile.
         if !params.within_limits() {
             return Err(StoreError::InvalidKdfParams);
         }
         let mut salt = [0u8; 16];
-        getrandom::fill(&mut salt).map_err(backend)?;
-        let master = derive_master_key(password, &salt, &params)?;
+        getrandom::fill(&mut salt).map_err(|_| rng_error())?;
+        let kdf = kdf_bytes(&params);
+        let wrap_key = argon2id_32(password, &salt, &params)?;
+        let mut data_key = Zeroizing::new([0u8; 32]);
+        getrandom::fill(data_key.as_mut()).map_err(|_| rng_error())?;
+        let wrap = wrap_data_key(&wrap_key, &data_key, &salt, &kdf)?;
+        drop(wrap_key);
+        let keys = StoreKeys::from_master(&MasterKey::from_bytes(&data_key));
+        drop(data_key);
+
         fs::create_dir_all(dir)?;
+        make_private(dir)?;
         let lock = ProfileLock::acquire(dir)?;
         let path = dir.join(DB_FILE);
         if path.try_exists()? {
             return Err(StoreError::AlreadyExists);
         }
-        let keys = StoreKeys::from_master(&master);
-        drop(master);
-
-        let db = Database::create(&path).map_err(open_error)?;
-        // The check record lives in `meta` under a plaintext key, so its
-        // absence is detectable without the password (unlike records in `r`).
-        let sealed = record::seal(&keys, Table::Check, CHECK_KEY, CHECK_VALUE)?;
-        debug_assert_eq!(sealed.len(), CHECK_SEALED_LEN);
-        let mut kdf = Vec::with_capacity(12);
-        kdf.extend_from_slice(&params.m_cost_kib.to_le_bytes());
-        kdf.extend_from_slice(&params.t_cost.to_le_bytes());
-        kdf.extend_from_slice(&params.p_cost.to_le_bytes());
-        let tx = db.begin_write().map_err(backend)?;
-        {
-            let mut meta = tx.open_table(META).map_err(backend)?;
-            meta.insert("format", FORMAT_VERSION.to_le_bytes().as_slice())
-                .map_err(backend)?;
-            meta.insert("salt", salt.as_slice()).map_err(backend)?;
-            meta.insert("kdf", kdf.as_slice()).map_err(backend)?;
-            meta.insert(CHECK_NAME, sealed.as_slice())
-                .map_err(backend)?;
-            // Create the records table so reads never hit a missing table.
-            tx.open_table(RECORDS).map_err(backend)?;
+        let partial = dir.join(PARTIAL_FILE);
+        if partial.try_exists()? {
+            fs::remove_file(&partial)?;
         }
-        tx.commit().map_err(backend)?;
+        let written = write_new_database(&partial, &keys, &salt, &kdf, &wrap, initial)
+            .and_then(|()| fs::rename(&partial, &path).map_err(StoreError::from));
+        if let Err(e) = written {
+            // Best effort: the error that matters is the one being returned.
+            let _ = fs::remove_file(&partial);
+            return Err(e);
+        }
+        let db = Database::open(&path).map_err(open_error)?;
         Ok(EncryptedStore {
             db,
             keys,
@@ -256,26 +406,29 @@ impl EncryptedStore {
         if !path.try_exists()? {
             return Err(StoreError::NotFound);
         }
+        make_private(dir)?;
         let lock = ProfileLock::acquire(dir)?;
         let db = Database::open(&path).map_err(open_error)?;
-        let (salt, params, check) = read_meta(&db)?;
-        // The stored costs are unauthenticated: bound them before deriving.
-        if !params.within_limits() {
+        let meta = read_meta(&db)?;
+        // The stored costs are unauthenticated until the wrap opens: bound them
+        // before deriving.
+        if !meta.params.within_limits() {
             return Err(StoreError::Corrupted);
         }
-        let master = derive_master_key(password, &salt, &params).map_err(|e| match e {
-            // The costs passed `within_limits`: Argon2 refusing them means bad data.
-            KdfError::InvalidParams => StoreError::Corrupted,
-            KdfError::OutOfMemory => StoreError::from(e),
-        })?;
-        let keys = StoreKeys::from_master(&master);
-        drop(master);
+        let wrap_key = derive_stored(password, &meta.salt, &meta.params)?;
+        let data_key = unwrap_data_key(&wrap_key, &meta.wrap, &meta.salt, &meta.kdf)
+            .ok_or(StoreError::WrongPassword)?;
+        drop(wrap_key);
+        let keys = StoreKeys::from_master(&MasterKey::from_bytes(&data_key));
+        drop(data_key);
 
-        match record::open(&keys, Table::Check, CHECK_KEY, &check) {
+        // The wrap authenticated the password: a check record that does not open
+        // is damage.
+        match record::open(&keys, Table::Check, CHECK_KEY, &meta.check) {
             Ok(v) if v.as_slice() == CHECK_VALUE => {}
-            // Authenticated, so the password is right but the content is not.
-            Ok(_) | Err(RecordError::BadPadding) => return Err(StoreError::Corrupted),
-            Err(RecordError::Decrypt) => return Err(StoreError::WrongPassword),
+            Ok(_) | Err(RecordError::BadPadding | RecordError::Decrypt) => {
+                return Err(StoreError::Corrupted);
+            }
             Err(e) => return Err(StoreError::Record(e)),
         }
         // Every read expects the records table: its absence is damage, reported now.
@@ -288,6 +441,49 @@ impl EncryptedStore {
             keys,
             _lock: lock,
         })
+    }
+
+    /// Argon2id costs the profile is currently wrapped with.
+    pub fn kdf_params(&self) -> Result<KdfParams, StoreError> {
+        Ok(read_meta(&self.db)?.params)
+    }
+
+    /// Wraps the data key under a new password (and new costs, with a new salt).
+    /// Records are not resealed: only `salt`, `kdf` and `wrap` change.
+    pub fn change_password(
+        &self,
+        old: &[u8],
+        new: &[u8],
+        params: KdfParams,
+    ) -> Result<(), StoreError> {
+        if !params.within_limits() {
+            return Err(StoreError::InvalidKdfParams);
+        }
+        let meta = read_meta(&self.db)?;
+        let old_key = derive_stored(old, &meta.salt, &meta.params)?;
+        let data_key = unwrap_data_key(&old_key, &meta.wrap, &meta.salt, &meta.kdf)
+            .ok_or(StoreError::WrongPassword)?;
+        drop(old_key);
+        // The data key must be the one this store uses: the check record proves it.
+        let keys = StoreKeys::from_master(&MasterKey::from_bytes(&data_key));
+        match record::open(&keys, Table::Check, CHECK_KEY, &meta.check) {
+            Ok(v) if v.as_slice() == CHECK_VALUE => {}
+            _ => return Err(StoreError::Corrupted),
+        }
+        let mut salt = [0u8; 16];
+        getrandom::fill(&mut salt).map_err(|_| rng_error())?;
+        let kdf = kdf_bytes(&params);
+        let new_key = argon2id_32(new, &salt, &params)?;
+        let wrap = wrap_data_key(&new_key, &data_key, &salt, &kdf)?;
+        let tx = self.db.begin_write().map_err(backend)?;
+        {
+            let mut meta = tx.open_table(META).map_err(backend)?;
+            meta.insert("salt", salt.as_slice()).map_err(backend)?;
+            meta.insert("kdf", kdf.as_slice()).map_err(backend)?;
+            meta.insert(WRAP_NAME, wrap.as_slice()).map_err(backend)?;
+        }
+        tx.commit().map_err(backend)?;
+        Ok(())
     }
 
     pub fn put(&self, table: Table, key: &[u8], value: &[u8]) -> Result<(), StoreError> {
@@ -379,8 +575,16 @@ impl EncryptedStore {
     }
 }
 
+struct Meta {
+    salt: [u8; 16],
+    params: KdfParams,
+    kdf: [u8; 12],
+    wrap: [u8; WRAP_LEN],
+    check: Vec<u8>,
+}
+
 /// Reads and strictly parses `meta`. Any damage is `Corrupted`.
-fn read_meta(db: &Database) -> Result<([u8; 16], KdfParams, Vec<u8>), StoreError> {
+fn read_meta(db: &Database) -> Result<Meta, StoreError> {
     let tx = db.begin_read().map_err(transaction_error)?;
     let meta = tx.open_table(META).map_err(table_error)?;
     let fetch = |name: &str| -> Result<Vec<u8>, StoreError> {
@@ -402,18 +606,23 @@ fn read_meta(db: &Database) -> Result<([u8; 16], KdfParams, Vec<u8>), StoreError
     let kdf: [u8; 12] = fetch("kdf")?
         .try_into()
         .map_err(|_| StoreError::Corrupted)?;
+    let wrap: [u8; WRAP_LEN] = fetch(WRAP_NAME)?
+        .try_into()
+        .map_err(|_| StoreError::Corrupted)?;
     let check = fetch(CHECK_NAME)?;
     if check.len() != CHECK_SEALED_LEN {
         return Err(StoreError::Corrupted);
     }
     let word = |i: usize| u32::from_le_bytes([kdf[i], kdf[i + 1], kdf[i + 2], kdf[i + 3]]);
-    Ok((
+    Ok(Meta {
         salt,
-        KdfParams {
+        params: KdfParams {
             m_cost_kib: word(0),
             t_cost: word(4),
             p_cost: word(8),
         },
+        kdf,
+        wrap,
         check,
-    ))
+    })
 }

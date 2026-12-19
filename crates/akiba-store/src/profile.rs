@@ -6,14 +6,32 @@ use std::path::Path;
 
 use akiba_proto::identity::{Identity, Nick};
 use thiserror::Error;
+use unicode_normalization::UnicodeNormalization;
 use zeroize::Zeroizing;
 
 use crate::kdf::KdfParams;
 use crate::record::{RecordError, Table};
 use crate::store::{EncryptedStore, StoreError, WriteOp};
 
-/// Minimum password length, counted in characters.
+/// Minimum password length, counted in characters after NFC normalization.
 pub const MIN_PASSWORD_CHARS: usize = 8;
+
+/// The password in NFC: the same password typed as composed or decomposed
+/// characters (keyboard, input method, OS) gives the same key.
+fn normalize(password: &str) -> Zeroizing<String> {
+    // Reserved up front so growing the string leaves no unwiped copy behind
+    // (NFC output can be longer than its input, at most 3 times).
+    let mut out = Zeroizing::new(String::with_capacity(password.len() * 3));
+    out.extend(password.nfc());
+    out
+}
+
+fn check_length(password: &str) -> Result<(), ProfileError> {
+    if password.chars().count() < MIN_PASSWORD_CHARS {
+        return Err(ProfileError::PasswordTooShort);
+    }
+    Ok(())
+}
 
 const IDENTITY_KEY: &[u8] = b"self";
 const NICK_KEY: &[u8] = b"nick";
@@ -63,22 +81,27 @@ impl Profile {
         password: &str,
         params: KdfParams,
     ) -> Result<(EncryptedStore, Profile), ProfileError> {
-        if password.chars().count() < MIN_PASSWORD_CHARS {
-            return Err(ProfileError::PasswordTooShort);
-        }
-        let store = EncryptedStore::create(dir, password.as_bytes(), params)?;
+        let password = normalize(password);
+        check_length(&password)?;
         let identity = Identity::generate();
         let secret = identity.secret_bytes();
-        store.write_batch(&[
-            WriteOp::Put(Table::Identity, IDENTITY_KEY, secret.as_slice()),
-            WriteOp::Put(Table::Profile, NICK_KEY, nick.as_str().as_bytes()),
-        ])?;
+        // Identity and nick are written with the profile itself: no profile
+        // without an identity can exist on disk.
+        let store = EncryptedStore::create_with(
+            dir,
+            password.as_bytes(),
+            params,
+            &[
+                WriteOp::Put(Table::Identity, IDENTITY_KEY, secret.as_slice()),
+                WriteOp::Put(Table::Profile, NICK_KEY, nick.as_str().as_bytes()),
+            ],
+        )?;
         Ok((store, Profile { nick, identity }))
     }
 
     /// Opens an existing profile.
     pub fn unlock(dir: &Path, password: &str) -> Result<(EncryptedStore, Profile), ProfileError> {
-        let store = EncryptedStore::open(dir, password.as_bytes())?;
+        let store = EncryptedStore::open(dir, normalize(password).as_bytes())?;
         let raw = store
             .get(Table::Identity, IDENTITY_KEY)?
             .ok_or(ProfileError::Damaged)?;
@@ -96,6 +119,21 @@ impl Profile {
             .and_then(|s| Nick::parse(s).ok())
             .ok_or(ProfileError::Damaged)?;
         Ok((store, Profile { nick, identity }))
+    }
+
+    /// Changes the password, keeping the current Argon2id costs. Records are not
+    /// resealed (see [`EncryptedStore::change_password`]).
+    pub fn change_password(
+        &self,
+        store: &EncryptedStore,
+        old: &str,
+        new: &str,
+    ) -> Result<(), ProfileError> {
+        let new = normalize(new);
+        check_length(&new)?;
+        let params = store.kdf_params()?;
+        store.change_password(normalize(old).as_bytes(), new.as_bytes(), params)?;
+        Ok(())
     }
 
     /// Changes the nick and persists it.

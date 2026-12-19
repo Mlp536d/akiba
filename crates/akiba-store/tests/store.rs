@@ -333,3 +333,224 @@ fn unreadable_dir_is_io_not_not_found() {
         assert!(matches!(result, Err(StoreError::Io(_))), "{result:?}");
     }
 }
+
+fn meta_put(dir: &std::path::Path, name: &str, value: &[u8]) {
+    use redb::{Database, TableDefinition};
+    let db = Database::open(dir.join("profile.redb")).unwrap();
+    let tx = db.begin_write().unwrap();
+    {
+        let meta: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
+        tx.open_table(meta).unwrap().insert(name, value).unwrap();
+    }
+    tx.commit().unwrap();
+}
+
+fn meta_get(dir: &std::path::Path, name: &str) -> Vec<u8> {
+    use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
+    let db = Database::open(dir.join("profile.redb")).unwrap();
+    let tx = db.begin_read().unwrap();
+    let meta: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
+    let t = tx.open_table(meta).unwrap();
+    t.get(name).unwrap().unwrap().value().to_vec()
+}
+
+fn sealed_records(dir: &std::path::Path) -> Vec<(Vec<u8>, Vec<u8>)> {
+    use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
+    let db = Database::open(dir.join("profile.redb")).unwrap();
+    let tx = db.begin_read().unwrap();
+    let records: TableDefinition<&[u8], &[u8]> = TableDefinition::new("r");
+    let t = tx.open_table(records).unwrap();
+    t.iter()
+        .unwrap()
+        .map(|e| {
+            let (k, v) = e.unwrap();
+            (k.value().to_vec(), v.value().to_vec())
+        })
+        .collect()
+}
+
+#[test]
+fn meta_holds_format_2_and_a_72_byte_wrap() {
+    let dir = tempfile::tempdir().unwrap();
+    drop(EncryptedStore::create(dir.path(), PW, FAST).unwrap());
+    assert_eq!(meta_get(dir.path(), "format"), 2u16.to_le_bytes());
+    assert_eq!(meta_get(dir.path(), "wrap").len(), 72);
+}
+
+#[test]
+fn failed_create_leaves_no_file() {
+    use akiba_store::record::MAX_VALUE_BYTES;
+    let dir = tempfile::tempdir().unwrap();
+    let big = vec![0u8; MAX_VALUE_BYTES + 1];
+    let result = EncryptedStore::create_with(
+        dir.path(),
+        PW,
+        FAST,
+        &[
+            WriteOp::Put(Table::Settings, b"small", b"x"),
+            WriteOp::Put(Table::Settings, b"big", &big),
+        ],
+    );
+    assert!(result.is_err());
+    assert!(!dir.path().join("profile.redb").exists());
+    assert!(!dir.path().join("profile.redb.partial").exists());
+}
+
+#[test]
+fn create_with_writes_initial_records() {
+    let dir = tempfile::tempdir().unwrap();
+    drop(
+        EncryptedStore::create_with(
+            dir.path(),
+            PW,
+            FAST,
+            &[WriteOp::Put(Table::Settings, b"a", b"1")],
+        )
+        .unwrap(),
+    );
+    let s = EncryptedStore::open(dir.path(), PW).unwrap();
+    assert_eq!(
+        s.get(Table::Settings, b"a").unwrap().unwrap().as_slice(),
+        b"1"
+    );
+}
+
+#[test]
+fn leftover_partial_file_is_ignored() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("profile.redb.partial"), b"half written").unwrap();
+    assert!(matches!(
+        EncryptedStore::open(dir.path(), PW),
+        Err(StoreError::NotFound)
+    ));
+    drop(EncryptedStore::create(dir.path(), PW, FAST).unwrap());
+    assert!(!dir.path().join("profile.redb.partial").exists());
+    assert!(EncryptedStore::open(dir.path(), PW).is_ok());
+}
+
+#[test]
+fn change_password_rewraps_without_resealing() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = EncryptedStore::create(dir.path(), PW, FAST).unwrap();
+    s.put(Table::Settings, b"k", b"kept").unwrap();
+    assert!(matches!(
+        s.change_password(b"not the password", b"new horse", FAST),
+        Err(StoreError::WrongPassword)
+    ));
+    drop(s);
+    let before = sealed_records(dir.path());
+    let old_salt = meta_get(dir.path(), "salt");
+    let s = EncryptedStore::open(dir.path(), PW).unwrap();
+    s.change_password(PW, b"new horse", FAST).unwrap();
+    assert_eq!(s.kdf_params().unwrap(), FAST);
+    drop(s);
+    assert_eq!(sealed_records(dir.path()), before);
+    assert_ne!(meta_get(dir.path(), "salt"), old_salt);
+    assert!(matches!(
+        EncryptedStore::open(dir.path(), PW),
+        Err(StoreError::WrongPassword)
+    ));
+    let s = EncryptedStore::open(dir.path(), b"new horse").unwrap();
+    assert_eq!(
+        s.get(Table::Settings, b"k").unwrap().unwrap().as_slice(),
+        b"kept"
+    );
+}
+
+#[test]
+fn change_password_checks_the_new_costs() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = EncryptedStore::create(dir.path(), PW, FAST).unwrap();
+    let bad = KdfParams {
+        m_cost_kib: u32::MAX,
+        t_cost: 1,
+        p_cost: 1,
+    };
+    assert!(matches!(
+        s.change_password(PW, b"new horse", bad),
+        Err(StoreError::InvalidKdfParams)
+    ));
+    drop(s);
+    assert!(EncryptedStore::open(dir.path(), PW).is_ok());
+}
+
+#[test]
+fn tampered_kdf_costs_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let params = KdfParams {
+        m_cost_kib: 16,
+        t_cost: 2,
+        p_cost: 1,
+    };
+    drop(EncryptedStore::create(dir.path(), PW, params).unwrap());
+    let mut kdf = Vec::new();
+    for word in [8u32, 1, 1] {
+        kdf.extend_from_slice(&word.to_le_bytes());
+    }
+    meta_put(dir.path(), "kdf", &kdf);
+    assert!(matches!(
+        EncryptedStore::open(dir.path(), PW),
+        Err(StoreError::WrongPassword)
+    ));
+}
+
+#[test]
+fn format_1_profile_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    drop(EncryptedStore::create(dir.path(), PW, FAST).unwrap());
+    meta_put(dir.path(), "format", &1u16.to_le_bytes());
+    assert!(matches!(
+        EncryptedStore::open(dir.path(), PW),
+        Err(StoreError::UnsupportedFormat(1))
+    ));
+}
+
+#[test]
+fn tampered_check_with_valid_wrap_is_corrupted() {
+    let dir = tempfile::tempdir().unwrap();
+    drop(EncryptedStore::create(dir.path(), PW, FAST).unwrap());
+    let mut check = meta_get(dir.path(), "check");
+    check[30] ^= 1;
+    meta_put(dir.path(), "check", &check);
+    assert!(matches!(
+        EncryptedStore::open(dir.path(), PW),
+        Err(StoreError::Corrupted)
+    ));
+    // A wrong password is still told apart from the damage.
+    assert!(matches!(
+        EncryptedStore::open(dir.path(), b"wrong horse"),
+        Err(StoreError::WrongPassword)
+    ));
+}
+
+#[test]
+fn tampered_wrap_is_a_wrong_password() {
+    let dir = tempfile::tempdir().unwrap();
+    drop(EncryptedStore::create(dir.path(), PW, FAST).unwrap());
+    let mut wrap = meta_get(dir.path(), "wrap");
+    wrap[40] ^= 1;
+    meta_put(dir.path(), "wrap", &wrap);
+    assert!(matches!(
+        EncryptedStore::open(dir.path(), PW),
+        Err(StoreError::WrongPassword)
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn profile_dir_is_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let parent = tempfile::tempdir().unwrap();
+    let dir = parent.path().join("profile");
+    drop(EncryptedStore::create(&dir, PW, FAST).unwrap());
+    assert_eq!(
+        fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+    drop(EncryptedStore::open(&dir, PW).unwrap());
+    assert_eq!(
+        fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+}
