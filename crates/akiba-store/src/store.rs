@@ -29,14 +29,23 @@ pub enum StoreError {
     NotFound,
     #[error("already exists")]
     AlreadyExists,
+    /// Another handle or process holds the profile (profile lock, or redb's
+    /// own file lock). The profile is intact.
     #[error("profile is already open")]
     AlreadyOpen,
     #[error("wrong password")]
     WrongPassword,
     /// The file is damaged or malformed (bad structure, truncation, failed
-    /// integrity check). Not a transient system failure.
+    /// integrity check). Only for real damage: an intact profile that cannot
+    /// be opened for another reason (format upgrade, interrupted repair, I/O)
+    /// never reads as corrupted, since a UI could offer a reset.
     #[error("profile file is corrupted")]
     Corrupted,
+    /// The key derivation costs are outside the accepted limits, or cannot be
+    /// run (for example not enough memory). Returned by `create` before any
+    /// disk access.
+    #[error("invalid key derivation parameters")]
+    InvalidKdfParams,
     #[error("unsupported profile format {0}")]
     UnsupportedFormat(u16),
     #[error("record error: {0}")]
@@ -45,6 +54,9 @@ pub enum StoreError {
     /// device error). The profile may well be intact.
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
+    /// A storage engine condition that is not damage (for example a redb
+    /// format upgrade is required). The message names the case and never
+    /// carries profile content.
     #[error("storage backend error: {0}")]
     Backend(String),
 }
@@ -63,6 +75,9 @@ fn storage_error(e: StorageError) -> StoreError {
         {
             StoreError::Io(io)
         }
+        StorageError::PreviousIo => {
+            StoreError::Backend("redb refused access after an earlier I/O failure".into())
+        }
         _ => StoreError::Corrupted,
     }
 }
@@ -70,6 +85,13 @@ fn storage_error(e: StorageError) -> StoreError {
 fn open_error(e: DatabaseError) -> StoreError {
     match e {
         DatabaseError::Storage(s) => storage_error(s),
+        DatabaseError::DatabaseAlreadyOpen | DatabaseError::LockProtocolMismatch => {
+            StoreError::AlreadyOpen
+        }
+        DatabaseError::UpgradeRequired(_) => {
+            StoreError::Backend("redb file format upgrade required".into())
+        }
+        DatabaseError::RepairAborted => StoreError::Backend("redb repair aborted".into()),
         _ => StoreError::Corrupted,
     }
 }
@@ -131,16 +153,21 @@ impl EncryptedStore {
         password: &[u8],
         params: KdfParams,
     ) -> Result<EncryptedStore, StoreError> {
-        debug_assert!(params.within_limits());
+        // Validate and derive before touching the disk: parameters that
+        // `open` would reject must never produce a profile.
+        if !params.within_limits() {
+            return Err(StoreError::InvalidKdfParams);
+        }
+        let mut salt = [0u8; 16];
+        getrandom::fill(&mut salt).map_err(backend)?;
+        let master = derive_master_key(password, &salt, &params)
+            .map_err(|_| StoreError::InvalidKdfParams)?;
         fs::create_dir_all(dir)?;
         let lock = ProfileLock::acquire(dir)?;
         let path = dir.join(DB_FILE);
         if path.exists() {
             return Err(StoreError::AlreadyExists);
         }
-        let mut salt = [0u8; 16];
-        getrandom::fill(&mut salt).map_err(backend)?;
-        let master = derive_master_key(password, &salt, &params).map_err(backend)?;
         let keys = StoreKeys::from_master(&master);
         drop(master);
 

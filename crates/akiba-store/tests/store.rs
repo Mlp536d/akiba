@@ -248,3 +248,19 @@ fn sharing_violation_is_io_not_corrupted() {
         Err(StoreError::Io(_))
     ));
 }
+
+#[test]
+fn create_refuses_unusable_kdf_params_without_touching_the_disk() {
+    let parent = tempfile::tempdir().unwrap();
+    let target = parent.path().join("profile");
+    let bad = KdfParams {
+        m_cost_kib: u32::MAX,
+        t_cost: 1,
+        p_cost: 1,
+    };
+    assert!(matches!(
+        EncryptedStore::create(&target, PW, bad),
+        Err(StoreError::InvalidKdfParams)
+    ));
+    assert!(!target.exists());
+}
