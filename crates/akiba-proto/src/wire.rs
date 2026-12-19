@@ -26,6 +26,22 @@ pub fn encode(message: &SignedMessage) -> Vec<u8> {
         .expect("message encoding cannot fail")
 }
 
+/// Parses an envelope. Does not check the signature: see `SignedMessage::verify`.
+pub fn decode(bytes: &[u8]) -> Result<SignedMessage, WireError> {
+    if bytes.len() > MAX_ENVELOPE_BYTES {
+        return Err(WireError::TooLarge);
+    }
+    let (message, rest) =
+        postcard::take_from_bytes::<SignedMessage>(bytes).map_err(|_| WireError::Malformed)?;
+    if !rest.is_empty() {
+        return Err(WireError::TrailingBytes);
+    }
+    if message.message.version != crate::PROTOCOL_VERSION {
+        return Err(WireError::UnsupportedVersion(message.message.version));
+    }
+    Ok(message)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -47,20 +63,4 @@ mod tests {
         assert!(bytes.len() > 4096);
         assert_eq!(bytes.capacity(), MAX_ENVELOPE_BYTES);
     }
-}
-
-/// Parses an envelope. Does not check the signature: see `SignedMessage::verify`.
-pub fn decode(bytes: &[u8]) -> Result<SignedMessage, WireError> {
-    if bytes.len() > MAX_ENVELOPE_BYTES {
-        return Err(WireError::TooLarge);
-    }
-    let (message, rest) =
-        postcard::take_from_bytes::<SignedMessage>(bytes).map_err(|_| WireError::Malformed)?;
-    if !rest.is_empty() {
-        return Err(WireError::TrailingBytes);
-    }
-    if message.message.version != crate::PROTOCOL_VERSION {
-        return Err(WireError::UnsupportedVersion(message.message.version));
-    }
-    Ok(message)
 }
