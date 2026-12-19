@@ -5,6 +5,9 @@
 # Configuration locale
 .env
 
+# État d'arti des spikes lancés depuis la racine
+/run/
+
 # Divers
 *.log
 .DS_Store

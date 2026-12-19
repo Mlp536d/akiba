@@ -11,7 +11,7 @@ Une messagerie façon IRC moderne, **sans serveur central** : les pairs sont rel
 
 ## Statut
 
-Conception validée, code pas encore commencé. **Projet personnel et prototype : ne pas l'utiliser pour des échanges sensibles avant une revue de sécurité externe.**
+Conception validée, socle (phase 1) en place, spikes de la phase 0 faits sous Windows ; pas encore d'application utilisable. **Projet personnel et prototype : ne pas l'utiliser pour des échanges sensibles avant une revue de sécurité externe.**
 
 ## Plateformes et langue
 
@@ -27,7 +27,7 @@ Application de bureau entièrement en Rust (interface native Slint, Tor avec art
 
 ## Installation et usage
 
-À venir, une fois le workspace Cargo créé (phase 1).
+Pas encore d'application à installer. Le workspace Cargo du socle (phase 1) se construit et se teste avec `cargo build` et `cargo test` ; l'application arrive avec les plans suivants.
 
 ## Crédits
 
