@@ -17,9 +17,36 @@ pub enum WireError {
     UnsupportedVersion(u16),
 }
 
-/// The returned buffer contains the message text; callers keeping it long-term should wipe it.
+/// Serializes into a buffer pre-sized to `MAX_ENVELOPE_BYTES`, so no
+/// reallocation happens for any message accepted by `sign`/`verify`: no freed
+/// block holding an unwiped copy of the text is left behind. The returned
+/// buffer contains the message text; callers keeping it long-term should wipe it.
 pub fn encode(message: &SignedMessage) -> Vec<u8> {
-    postcard::to_allocvec(message).expect("message encoding cannot fail")
+    postcard::to_extend(message, Vec::with_capacity(MAX_ENVELOPE_BYTES))
+        .expect("message encoding cannot fail")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::identity::Identity;
+    use crate::message::{Body, MessageMode, RoomId, Timestamp};
+
+    #[test]
+    fn encode_never_reallocates() {
+        let text = "a".repeat(4096);
+        let m = SignedMessage::sign(
+            &Identity::from_secret_bytes(&[1u8; 32]),
+            RoomId([9u8; 32]),
+            Timestamp(1_800_000_000_000),
+            MessageMode::Ephemeral,
+            Body::Text(text),
+        )
+        .unwrap();
+        let bytes = encode(&m);
+        assert!(bytes.len() > 4096);
+        assert_eq!(bytes.capacity(), MAX_ENVELOPE_BYTES);
+    }
 }
 
 /// Parses an envelope. Does not check the signature: see `SignedMessage::verify`.
