@@ -151,7 +151,7 @@ Test `step4_plain_members_tie_break_on_smallest_hash` : noor et sam renouvellent
 
 ### Ce que le spike ne règle pas
 
-- Le départage suppose que chaque membre **attende** avant d'appliquer un commit, y compris le sien, le temps de recevoir les commits concurrents de la même époque. Un membre qui applique trop tôt un commit perdant se retrouve sur une branche : OpenMLS ne sait pas revenir en arrière une fois le commit appliqué. Pour le plan 2 : une fenêtre de collecte par époque, et une sortie de secours. OpenMLS 0.9.2 propose une fonctionnalité `fork-resolution` (retirer puis rajouter les membres partis sur la mauvaise branche, ou recréer le groupe) ; elle n'a pas été essayée.
+- Le départage suppose que chaque membre **attende** avant d'appliquer un commit, y compris le sien, le temps de recevoir les commits concurrents de la même époque. Un membre qui applique trop tôt un commit perdant se retrouve sur une branche : OpenMLS ne sait pas revenir en arrière une fois le commit appliqué. Pour le plan 2 (conversations à 2), et le plan 3 pour les salons : une fenêtre de collecte par époque, et une sortie de secours. OpenMLS 0.9.2 propose une fonctionnalité `fork-resolution` (retirer puis rajouter les membres partis sur la mauvaise branche, ou recréer le groupe) ; elle n'a pas été essayée.
 - Un commit refusé n'envoie aucun refus explicite : son auteur le comprend parce que personne ne le suit. Il faut un délai au bout duquel il abandonne son commit en attente.
 - L'identité de la table des rôles est ici le pseudo de la `BasicCredential`. Dans Akiba ce sera la clé publique Ed25519 du membre ; il faudra alors une règle explicite pour le changement de clé de signature (`self_update_with_new_signer`), qui change aussi l'identité.
 
@@ -277,7 +277,7 @@ Critère de succès : étapes 1 à 4 réussies, commit d'ajout à 100 membres so
 ## Points à suivre (plan 2)
 
 1. Monter sur OpenMLS 0.10 et openmls_libcrux_crypto 0.5 dès leur sortie stable (libcrux-kem 0.0.12, plus d'avis RustSec). Rester en 0.9.2 en attendant suppose d'isoler les appels à OpenMLS pour qu'une panique n'arrête pas l'application (`panic = "unwind"` gardé). Dans tous les cas : refuser toute clé publique HPKE qui ne fait pas 1 216 octets, partout où il en arrive une (KeyPackage, feuilles des `Update` et du chemin d'un commit, chaque nœud de `StagedCommit::export_ratchet_tree(...)` avant `merge_staged_commit`, arbre d'un Welcome avant de rejoindre le groupe).
-2. Fenêtre de collecte des commits par époque, y compris pour ses propres commits, puis règle de départage ; délai d'abandon d'un commit que personne ne suit ; essayer `fork-resolution` pour un membre qui aurait appliqué le mauvais commit.
+2. Fenêtre de collecte des commits par époque (conversations à 2 ; plan 3 pour les salons), y compris pour ses propres commits, puis règle de départage ; délai d'abandon d'un commit que personne ne suit ; essayer `fork-resolution` pour un membre qui aurait appliqué le mauvais commit.
 3. Vérifier chaque proposition isolée avant `store_pending_proposal`, et chaque commit préparé avant `merge_staged_commit`, avec la règle de ce spike, continuité de l'identité comprise (tous les credentials de `credentials_to_verify()`) ; refuser par défaut tout type de proposition non prévu.
 4. Fixer un bourrage des messages applicatifs (`padding_size`).
 5. Identité de la table des rôles : la clé publique Ed25519, pas le pseudo, avec une règle explicite pour la rotation de la clé de signature.

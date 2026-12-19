@@ -35,7 +35,7 @@ OpenMLS propose une suite X-Wing (X25519 + ML-KEM-768, code 0x004D). Elle est ex
   - tout type de proposition non prévu par la règle est refusé.
 - **Ordre** : si deux validations arrivent pour la même époque, tous gardent celle du owner, puis celle du modérateur nommé le plus tôt, puis, entre simples membres, celle dont l'empreinte (SHA-256 des octets du commit) est la plus petite. L'auteur de la validation écartée la propose à nouveau.
   - Chaque membre, y compris l'auteur d'un commit, attend une fenêtre de collecte avant d'appliquer un commit de l'époque, puis applique le gagnant. Le commit écarté est simplement abandonné : chez son auteur, appliquer le gagnant efface son commit en attente (`pending_commit()` revient à vide, et l'état du groupe stocké redevient celui d'un membre qui n'a rien validé) ; une copie arrivée en retard est refusée par OpenMLS (mauvaise époque) sans toucher au stockage.
-  - La durée de la fenêtre et la reprise d'un membre qui aurait appliqué le mauvais commit sont à fixer au plan 2.
+  - La durée de la fenêtre et la reprise d'un membre qui aurait appliqué le mauvais commit sont à fixer au plan 2 pour les conversations à 2, et au plan 3 pour les salons.
 - Aucune primitive crypto maison.
 
 ## Mesures du spike (Windows, AMD Ryzen 7 5800X)
