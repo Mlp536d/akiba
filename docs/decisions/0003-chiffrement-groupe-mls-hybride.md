@@ -1,7 +1,7 @@
 # 0003 - Chiffrement de groupe : MLS avec la suite hybride X-Wing
 
-- **Date** : 18/12/2026
-- **Statut** : acceptée (conception validée le 18/12/2026).
+- **Date** : 18/12/2026, mise à jour le 19/12/2026 après le spike MLS
+- **Statut** : acceptée (conception validée le 18/12/2026). Le spike de la phase 0 ([rapport](../spikes/mls.md)) confirme la suite X-Wing, la validation par un simple membre, le refus d'un commit non autorisé et la règle de départage.
 
 ## Contexte
 
@@ -15,7 +15,7 @@ OpenMLS propose une suite X-Wing (X25519 + ML-KEM-768, code 0x004D). Elle est ex
 
 ## Décision
 
-- **Salons privés et conversations privées** : OpenMLS avec la suite X-Wing. Une conversation privée est un groupe MLS de 2. Bibliothèque : [ADR 0008](0008-bibliotheque-ml-kem-libcrux.md).
+- **Salons privés et conversations privées** : OpenMLS avec la suite X-Wing (`MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519`, 0x004D, fonctionnalité `draft-ietf-mls-pq-ciphersuites`). Une conversation privée est un groupe MLS de 2. Bibliothèque : [ADR 0008](0008-bibliotheque-ml-kem-libcrux.md).
 - **Salons publics et lobby** : pas de MLS, puisque n'importe qui peut y entrer. Messages signés en Ed25519.
 - **Demandes de contact** : HPKE avec la même suite hybride.
 - **Signature interne de l'auteur** sur chaque message (identifiant du salon, du message, date, mode, empreinte du contenu), pour qu'un message retransmis (rattrapage, historique) ne puisse pas être falsifié par celui qui le relaie.
@@ -24,11 +24,27 @@ OpenMLS propose une suite X-Wing (X25519 + ML-KEM-768, code 0x004D). Elle est ex
   - **n'importe quel membre valide** une proposition autorisée, un départ (`/part`) ou le renouvellement de ses propres clés ;
   - chaque membre renouvelle ses clés assez souvent pour que les clés d'un message éphémère disparaissent dans les 12 h ;
   - dans une conversation privée, les deux contacts ont les mêmes droits.
-- **Ordre** : si deux validations arrivent pour la même époque, tous gardent celle du owner, puis celle du modérateur nommé le plus tôt, puis, entre simples membres, celle dont l'empreinte est la plus petite. L'auteur de la validation écartée la propose à nouveau.
+- **Comment la règle s'applique** (spike du 19/12/2026) :
+  - les rôles (owner, modérateurs et leur date de nomination) sont une donnée applicative, pas une extension MLS ;
+  - chaque membre vérifie une proposition isolée avant de la ranger, et un commit reçu **avant de l'appliquer** : `process_message` rend un commit préparé (`StagedCommit`), dont `queued_proposals()` donne chaque proposition avec son auteur (`sender()`), qu'elle soit dans le commit ou référencée. La règle porte sur l'auteur de la proposition, pas sur celui qui valide ;
+  - refuser = ne pas appliquer le commit préparé. Le groupe reste à son époque, sans trace dans le stockage. Un commit qui référence une proposition refusée ne peut même pas être traité ;
+  - tout type de proposition non prévu par la règle est refusé.
+- **Ordre** : si deux validations arrivent pour la même époque, tous gardent celle du owner, puis celle du modérateur nommé le plus tôt, puis, entre simples membres, celle dont l'empreinte (SHA-256 des octets du commit) est la plus petite. L'auteur de la validation écartée la propose à nouveau.
+  - Chaque membre, y compris l'auteur d'un commit, attend une fenêtre de collecte avant d'appliquer un commit de l'époque, puis applique le gagnant. Le commit écarté est simplement abandonné : chez son auteur, appliquer le gagnant efface son commit en attente ; une copie arrivée en retard est refusée par OpenMLS (mauvaise époque).
+  - La durée de la fenêtre et la reprise d'un membre qui aurait appliqué le mauvais commit sont à fixer au plan 2.
 - Aucune primitive crypto maison.
+
+## Mesures du spike (Windows, AMD Ryzen 7 5800X)
+
+- Commit d'ajout d'un membre à un salon de 100 : 126 Kio quand l'arbre est presque vide (juste après une création en bloc), 21 Kio quand chaque membre a renouvelé ses clés une fois. Création d'un salon de 100 en un seul commit : 268 Kio. Critère « sous 1 Mo » atteint.
+- Welcome d'un nouveau membre à 100 : 147 à 261 Kio, car il porte tout l'arbre. KeyPackage : 2,6 Kio.
+- Message de 1 Kio : 1 170 octets. Traitement d'un commit à 100 membres : 4,6 à 6,5 ms (médianes) ; adhésion : 12 à 19 ms.
+- HPKE X-Wing de 2 Kio : environ 0,13 ms au chiffrement comme au déchiffrement, 1 120 octets de surcoût KEM.
 
 ## Conséquences
 
 - L'authentification reste en Ed25519, donc non post-quantique. Acceptable : la casser demande un ordinateur quantique pendant l'échange.
-- Les tests couvrent les validations simultanées et la validation par un simple membre.
-- Un numéro de version de protocole dans chaque message permettra de migrer vers la suite que l'IETF finira par standardiser.
+- Les tests couvrent les validations simultanées et la validation par un simple membre (scénarios du spike à reprendre au plan 2).
+- Un numéro de version de protocole dans chaque message permettra de migrer vers la suite que l'IETF finira par standardiser. OpenMLS 0.10 ajoute au fournisseur libcrux les suites hybrides du brouillon `draft-ietf-mls-pq-ciphersuites` (ML-KEM-768 + X25519, codes provisoires 0x004E et 0x004F) : cible de migration quand le brouillon sera publié.
+- Les messages applicatifs ne sont pas bourrés par défaut (`padding_size` à 0) : leur longueur se voit. Le plan 2 fixe un bourrage.
+- Renouveler régulièrement les clés garde aussi les commits petits (arbre plein).
