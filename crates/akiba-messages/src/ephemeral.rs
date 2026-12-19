@@ -1,8 +1,7 @@
 //! In-memory store for ephemeral messages. Nothing here touches the disk.
 //!
-//! The 12 h lifetime is counted from the sending date, but enforced on the
-//! monotonic clock: the deadline is fixed at insertion, so later wall-clock
-//! changes cannot extend or shorten it.
+//! The 12 h lifetime is counted from the sending date. See [`EphemeralStore`]
+//! for how it is enforced.
 
 use crate::clock::Clock;
 use akiba_proto::message::{MessageError, MessageId, MessageMode, RoomId, SignedMessage};
@@ -34,10 +33,24 @@ pub enum EphemeralError {
 
 struct Entry {
     msg: SignedMessage,
-    /// Monotonic deadline.
+    /// Monotonic deadline, fixed at insertion.
     deadline: Duration,
+    /// Wall-clock deadline (`sent_at + EPHEMERAL_TTL`), milliseconds since the epoch.
+    expiry_wall: u64,
 }
 
+/// In-memory store of ephemeral messages.
+///
+/// An entry expires at the EARLIER of two deadlines:
+/// - a monotonic deadline fixed at insertion (`mono + (expiry_wall - wall)`),
+///   so moving the wall clock backwards cannot extend the lifetime;
+/// - the wall deadline `sent_at + EPHEMERAL_TTL`, because the monotonic clock
+///   does not count suspend on Linux (CLOCK_MONOTONIC) or macOS
+///   (CLOCK_UPTIME_RAW): a laptop that slept for 8 h would otherwise keep the
+///   message 8 h too long. A suspend looks like a forward wall-clock jump.
+///
+/// Purging is pull-only: nothing runs on its own, so the runtime must call
+/// [`EphemeralStore::purge_expired`] periodically (a later plan).
 pub struct EphemeralStore<C: Clock> {
     clock: C,
     entries: HashMap<MessageId, Entry>,
@@ -72,7 +85,14 @@ impl<C: Clock> EphemeralStore<C> {
             return Ok(InsertOutcome::Duplicate);
         }
         let deadline = self.clock.mono() + Duration::from_millis(expiry - wall);
-        self.entries.insert(msg.message.id, Entry { msg, deadline });
+        self.entries.insert(
+            msg.message.id,
+            Entry {
+                msg,
+                deadline,
+                expiry_wall: expiry,
+            },
+        );
         Ok(InsertOutcome::Inserted)
     }
 
@@ -93,14 +113,22 @@ impl<C: Clock> EphemeralStore<C> {
     pub fn remaining(&self, id: &MessageId) -> Option<Duration> {
         let e = self.entries.get(id)?;
         let now = self.clock.mono();
-        (e.deadline > now).then(|| e.deadline - now)
+        let wall = self.clock.wall().0;
+        if now >= e.deadline || wall >= e.expiry_wall {
+            return None;
+        }
+        let by_mono = e.deadline - now;
+        let by_wall = Duration::from_millis(e.expiry_wall - wall);
+        Some(by_mono.min(by_wall))
     }
 
     /// Removes expired messages and returns how many were removed.
     pub fn purge_expired(&mut self) -> usize {
         let now = self.clock.mono();
         let before = self.entries.len();
-        self.entries.retain(|_, e| now < e.deadline);
+        let wall = self.clock.wall().0;
+        self.entries
+            .retain(|_, e| now < e.deadline && wall < e.expiry_wall);
         before - self.entries.len()
     }
 

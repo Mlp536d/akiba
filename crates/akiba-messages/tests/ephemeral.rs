@@ -94,10 +94,15 @@ fn wall_clock_moved_back_does_not_extend_lifetime() {
 }
 
 #[test]
-fn wall_clock_moved_forward_does_not_purge_early() {
+fn wall_clock_moved_forward_purges_early() {
+    // A suspend on Linux/macOS looks like a forward wall jump with no
+    // monotonic progress: the message must still be gone after 12 h.
     let (clock, mut s) = setup();
-    s.insert(msg(MessageMode::Ephemeral, T)).unwrap();
-    clock.shift_wall(24 * H_MS as i64);
-    clock.advance(H);
-    assert_eq!(s.messages(&ROOM).len(), 1);
+    let m = msg(MessageMode::Ephemeral, T);
+    let id = m.message.id;
+    s.insert(m).unwrap();
+    clock.shift_wall(12 * H_MS as i64);
+    assert_eq!(s.remaining(&id), None);
+    assert_eq!(s.messages(&ROOM).len(), 0);
+    assert!(s.is_empty());
 }

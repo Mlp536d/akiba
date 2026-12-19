@@ -36,7 +36,7 @@
 - **Chiffrement des enregistrements** : XChaCha20-Poly1305 (nonce aléatoire de 24 octets), crate RustCrypto `chacha20poly1305`. Sous-clés par HKDF-SHA256, clés d'enregistrement par HMAC-SHA256.
 - **Paliers de taille** : 256, 1 024, 4 096, 16 384 et 65 536 octets, puis multiples de 65 536. 16 Mio au plus par valeur.
 - **Une seule instance par profil** : fichier verrou (`File::try_lock` de la bibliothèque standard).
-- **Durée de vie de l'éphémère** mesurée sur l'horloge monotone à partir de la réception, pour qu'un changement de l'heure système ne la prolonge pas.
+- **Durée de vie de l'éphémère** : le message expire à la première de deux échéances, l'échéance monotone fixée à l'insertion (un recul de l'heure système ne la prolonge pas) et l'échéance murale `sent_at + 12 h` (l'horloge monotone ne compte pas la mise en veille sous Linux et macOS, une veille ressemble à un saut en avant de l'heure).
 
 ## Points d'attention (Review Focus)
 
@@ -804,7 +804,7 @@ Attendu : échec de compilation, modules `clock` et `ephemeral` introuvables.
 
 - [ ] **Étape 3 : implémenter `clock.rs` et `ephemeral.rs`**. `cargo add -p akiba-messages --path crates/akiba-proto`, `cargo add -p akiba-messages thiserror`.
   - `insert`, dans l'ordre : `verify` (`Invalid`), mode (`NotEphemeral`), `sent_at > wall + 5 min` (`TooFarInFuture`), `sent_at + 12 h <= wall` (`Expired`), identifiant déjà présent (`Duplicate`).
-  - Échéance sur l'horloge monotone : `mono() + (sent_at + 12 h - wall())`. Purge quand `mono() >= échéance`. `remaining` renvoie `échéance - mono()`.
+  - Deux échéances, la première gagne : monotone `mono() + (sent_at + 12 h - wall())` et murale `sent_at + 12 h`. Purge quand `mono() >= échéance monotone` OU `wall() >= échéance murale`. `remaining` renvoie le minimum des deux durées restantes (`None` une fois expiré). Raison : sous Linux et macOS l'horloge monotone ne compte pas la veille, qui ressemble à un saut en avant de l'heure murale.
   - Aucun chemin de fichier ni accès à `akiba-store` dans ce module.
 - [ ] **Étape 4 : lancer les tests**
 
