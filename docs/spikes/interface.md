@@ -4,7 +4,7 @@
 - **Plan** : plan 0, tâche 3 (ADR 0007)
 - **Code** : `spikes/ui-slint/` (programme `spike-ui`, interface dans `ui/main.slint`, scénarios en tests `#[test]` dans `src/main.rs`, scripts PowerShell dans `scripts/`)
 - **Machine** : PC de développement sous Windows 11 Pro (10.0.26300), AMD Ryzen 7 5800X (8 cœurs, 16 fils), 64 Go de mémoire, NVIDIA GeForce RTX 4060 Ti, écran 2560x1440 à 100 % (96 ppp) et 180 Hz. Linux et macOS : non vérifiés.
-- **Conclusion** : critère de succès atteint sous Windows pour tout ce qu'un programme peut vérifier. Slint est confirmé, pas de plan B. Le titre BM Biscuit n'est net à 125 % et 150 % qu'avec une taille calculée à partir du facteur d'échelle (règle de l'étape 3). Restent à vérifier par le porteur, à l'œil, à l'oreille et au clavier : affichage réel à 125 et 150 %, touches mortes et IME japonais, presse-papiers du système, Narrateur, fluidité perçue (liste en fin de document). Point d'attention : `AboutSlint`, obligatoire avec la licence gratuite, ouvre `https://slint.dev` dans le navigateur au clic, donc hors Tor ; le spike bloque ce clic.
+- **Conclusion** : critère de succès atteint sous Windows pour tout ce qu'un programme peut vérifier. Slint est confirmé, pas de plan B. Le titre BM Biscuit n'est net à 125 % et 150 % qu'avec une taille calculée à partir du facteur d'échelle (règle de l'étape 3). Restent à vérifier par le porteur, à l'œil, à l'oreille et au clavier : affichage réel à 125 et 150 %, touches mortes et IME japonais, presse-papiers du système, Narrateur, fluidité perçue (liste en fin de document). Point d'attention : `AboutSlint`, obligatoire avec la licence gratuite, ouvre `https://slint.dev` dans le navigateur au clic, donc hors Tor ; le spike bloque ce clic, et ni le clavier ni l'action d'accessibilité ne mènent au lien.
 
 ## Versions
 
@@ -192,6 +192,7 @@ Lecteur d'écran (UI Automation, ce que lit le Narrateur, dans `scripts/probe.ps
 
 - **About** ([capture](interface/about-100.png)) : titre en BM Biscuit, crédit de la police, composant `AboutSlint`, bouton « Close », Escape ferme. Ouverte par le bouton « About » de la barre du haut.
 - **`AboutSlint` ouvre le navigateur** : son code appelle `Platform.open-url("https://slint.dev")` au clic, et le backend winit lance le navigateur par défaut, hors Tor. Test `step8_about_window_shows_aboutslint_without_opening_the_browser` : un `AboutSlint` seul ouvre `https://slint.dev` au clic ; dans la fenêtre About d'Akiba, une `TouchArea` posée par-dessus absorbe le clic et rien ne s'ouvre. Le composant reste affiché tel quel.
+- **Clavier et lecteur d'écran** : le même test appelle l'action d'accessibilité par défaut (celle qu'UI Automation déclenche par Invoke) sur chaque élément de l'`AboutSlint` seul et de la fenêtre About, bouton « Close » excepté (22 éléments, dont le logo « #MadeWithSlint »), puis envoie Tab, Entrée et Espace dans les deux fenêtres : rien ne s'ouvre, même sans la `TouchArea`. Le logo n'a ni action d'accessibilité ni focus clavier ; seule la zone tactile interne d'`AboutSlint` appelle le lien. Dans la vraie fenêtre (`scripts/probe.ps1`, fenêtre About ouverte), UI Automation ne trouve qu'un élément avec le motif Invoke, le bouton « Close About » ; le logo est une image sans motif, hors de l'ordre de Tab. Aucune connexion du processus pendant ce temps (0 TCP, 0 UDP). Le script n'invoque rien dans la vraie fenêtre : un lien actif lancerait le navigateur hors Tor.
 - **Police embarquée** : le fichier BM Biscuit (21 220 octets) se retrouve en entier dans `spike-ui.exe` ; Consolas n'y est pas (police du système).
 - **Taille de l'exécutable Windows** : 16 416 256 octets (15,7 Mio) en `--release` ; 14 338 560 octets (13,7 Mio) avec `strip`, LTO complète et une seule unité de compilation :
 
@@ -211,11 +212,11 @@ Critère de succès : étapes 2 à 8 réussies, sinon plan B Iced pour le point 
 |---|---|
 | 2. Paliers, membres repliés, 640 px minimum | oui |
 | 3. Titre net à 100, 125, 150 % | oui avec la règle de taille calée ; les tailles fixes sont floues à 125 et 150 % sauf quand elles tombent sur un multiple de 9 |
-| 4. 10 000 messages | oui : rendu sous 1,4 ms, aucune image en retard, première image en 0,24 s, 85 à 91 Mio |
+| 4. 10 000 messages | oui : rendu sous 1,4 ms (molette à 16 ms), 3,5 ms au plus sous 2 ms, temps processeur seulement ; aucun intervalle entre images au-dessus de 25 ms ; première image en 0,24 s, 85 à 91 Mio |
 | 5. Saisie | oui pour le texte brut et les caractères composés ; IME, touches mortes et collage réels à vérifier par le porteur |
 | 6. Copie depuis la liste | oui avec `StyledText` sélectionnable (test) ; presse-papiers réel à vérifier par le porteur |
 | 7. Clavier et lecteur d'écran | oui au clavier et dans l'arbre UI Automation ; écoute du Narrateur à vérifier par le porteur |
-| 8. About, exécutable | oui (`AboutSlint` affiché, clic bloqué, 15,7 Mio) ; installateurs et paquets macOS et Linux non vérifiés |
+| 8. About, exécutable | oui (`AboutSlint` affiché, clic souris bloqué, ni touche ni action d'accessibilité vers le lien, 15,7 Mio) ; installateurs et paquets macOS et Linux non vérifiés |
 
 **Slint est confirmé**, aucun point bloquant, pas de recours à Iced. ADR 0007 mise à jour.
 

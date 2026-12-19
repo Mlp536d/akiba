@@ -26,7 +26,7 @@ L'ADR 0001 prévoyait Tauri, donc une interface web dans la webview du système.
 - **Titre** : taille calée sur la grille physique, pas une taille logique fixe. Module m = min(arrondi(T × s / 9), plancher((L - 12) × s / 37)), titre de 9 × m pixels physiques (T : taille du palier, L : largeur de la colonne de gauche, s : facteur d'échelle). À 100 % et 200 %, ce sont les tailles de la maquette ; à 125 et 150 %, les tailles fixes donnent un titre flou.
 - **Texte des messages** : `StyledText` avec `selectable: true`, texte passé en argument interpolé de `@markdown` (ou `StyledText::from_plain_text`), jamais comme format. Sélection à la souris et Ctrl+C, et les messages ne deviennent pas des arrêts de Tab (contrairement à un `TextInput` en lecture seule).
 - **Liste des messages** : `ListView` enveloppée dans un `FocusScope` (flèches, pages, début, fin, `accessible-delegate-focus`), car la `ListView` seule ne prend pas le focus clavier.
-- **`AboutSlint` ouvre `https://slint.dev` dans le navigateur au clic**, donc hors Tor : une `TouchArea` posée par-dessus absorbe le clic, le composant reste affiché tel quel. `Platform.open-url` est interdit ailleurs dans l'interface.
+- **`AboutSlint` ouvre `https://slint.dev` dans le navigateur au clic**, donc hors Tor : une `TouchArea` posée par-dessus absorbe le clic, le composant reste affiché tel quel. Ni le clavier ni l'action d'accessibilité (Invoke d'UI Automation) ne mènent au lien : le logo n'a ni focus ni action (vérifié par test et dans l'arbre UI Automation, Slint 1.19.1). `Platform.open-url` est interdit ailleurs dans l'interface.
 - **`unsafe_code`** : la crate d'interface passe de `forbid` à `deny`. Le code généré par Slint contient des macros marquées `#[allow(unsafe_code)]`, que `forbid` refuse ; `deny` refuse toujours tout `unsafe` écrit à la main.
 - **Moteur de rendu** : femtovg (OpenGL), celui par défaut. Le moteur logiciel sert aux tests (backend de test de Slint, sans fenêtre).
 - **Police à chasse fixe** : le spike utilise Consolas du système ; le plan UI embarque une police libre (OFL), JetBrains Mono ou DejaVu Sans Mono, à récupérer avec l'accord du porteur. Les caractères absents des polices embarquées (japonais, emoji) viennent des polices du système.
@@ -43,7 +43,7 @@ L'ADR 0001 prévoyait Tauri, donc une interface web dans la webview du système.
 | Critère | Résultat sous Windows (19/12/2026) |
 |---|---|
 | BM Biscuit nette à 27, 36, 45 et 54 px | oui à 100 % ; à 125 et 150 % (échelle simulée), seulement avec la taille calée |
-| Liste de 10 000 messages fluide | rendu sous 1,4 ms par image, aucune image en retard, première image en 0,24 s, 85 à 91 Mio |
+| Liste de 10 000 messages fluide | rendu sous 1,4 ms (molette à 16 ms), 3,5 ms au plus sous 2 ms, temps processeur seulement ; aucun intervalle entre images au-dessus de 25 ms ; première image en 0,24 s, 85 à 91 Mio |
 | Paliers selon la largeur, membres repliés sous 900 px | oui, largeur minimale de 640 px appliquée par Windows |
 | Saisie avec accents et méthodes de saisie, copie de texte depuis la liste | oui par programme (caractères composés, texte brut, copie avec `StyledText`) ; touches mortes, IME japonais et presse-papiers réels à vérifier par le porteur |
 | Accessibilité (lecteur d'écran) sur au moins un OS | tout au clavier ; noms, rôles et états exposés à UI Automation ; écoute du Narrateur à vérifier par le porteur |
@@ -51,6 +51,6 @@ L'ADR 0001 prévoyait Tauri, donc une interface web dans la webview du système.
 
 ## Conséquences
 
-- Le risque « fuite d'IP par la webview », classé critique dans le cadrage, disparaît, ainsi que la CSP et l'IPC. Il reste un chemin vers le réseau hors Tor : `Platform.open-url`, dont `AboutSlint` se sert. Il est bloqué et doit le rester.
+- Le risque « fuite d'IP par la webview », classé critique dans le cadrage, disparaît, ainsi que la CSP et l'IPC. Il reste un chemin vers le réseau hors Tor : `Platform.open-url`, dont `AboutSlint` se sert. Le clic souris est bloqué, et ni le clavier ni l'accessibilité n'y mènent ; à revérifier à chaque mise à jour de Slint.
 - Plan B : Iced, si Slint bloque au spike. **Non retenu** : aucun point bloquant.
 - Plan UI : fonctionnalités par défaut de Slint réduites au nécessaire, licences dans `deny.toml`, état « salon courant » exposé au lecteur d'écran, et la liste de vérifications du porteur (rapport du spike) refaite sur la vraie interface. Linux et macOS restent à vérifier (rendu, AT-SPI et VoiceOver, paquets).

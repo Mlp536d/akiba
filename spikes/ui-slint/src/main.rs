@@ -1120,6 +1120,9 @@ fn probe(opts: &Opts) -> AnyResult<()> {
             a.unwrap().window().is_visible()
         )
     });
+    // Open it again, so that the UI Automation script also reads its tree.
+    let w = ui();
+    script.then(200, move || w.unwrap().invoke_about_requested());
 
     // Leave the window open for the UI Automation script.
     script.then(200, move || {
@@ -1620,5 +1623,54 @@ mod tests {
             None,
             "the About window must not open the browser"
         );
+
+        // Screen reader path (UI Automation Invoke): the default accessible
+        // action of every element, in the bare AboutSlint and in the About
+        // window, except the Close button.
+        let mut invoked = Vec::new();
+        for element in bare.root_element().query_descendants().find_all() {
+            element.invoke_accessible_default_action();
+            invoked.push(element.accessible_label().map(|l| l.to_string()));
+        }
+        for element in app.about.root_element().query_descendants().find_all() {
+            if element.accessible_label().as_deref() == Some("Close About") {
+                continue;
+            }
+            element.invoke_accessible_default_action();
+            invoked.push(element.accessible_label().map(|l| l.to_string()));
+        }
+        println!(
+            "accessible default action on {} elements: opened {:?}",
+            invoked.len(),
+            opened.borrow()
+        );
+        assert!(
+            invoked
+                .iter()
+                .any(|l| l.as_deref() == Some("#MadeWithSlint"))
+        );
+        assert_eq!(
+            *opened.borrow(),
+            None,
+            "an accessible action opened the browser"
+        );
+
+        // Keyboard path: Tab around the About window, Return and Space on
+        // each stop; only Close may react (it hides the window).
+        app.about.show().unwrap();
+        for _ in 0..4 {
+            key_press(app.about.window(), Key::Tab);
+            key_press(app.about.window(), Key::Return);
+            key_press(app.about.window(), " ");
+            app.about.show().unwrap();
+        }
+        // Bare AboutSlint: nothing in it takes the keyboard focus.
+        for _ in 0..4 {
+            key_press(bare.window(), Key::Tab);
+            key_press(bare.window(), Key::Return);
+            key_press(bare.window(), " ");
+        }
+        println!("keyboard on About windows: opened {:?}", opened.borrow());
+        assert_eq!(*opened.borrow(), None, "a key opened the browser");
     }
 }

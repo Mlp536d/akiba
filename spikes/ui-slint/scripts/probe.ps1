@@ -63,6 +63,22 @@ $mode.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invo
 Start-Sleep -Milliseconds 700
 "UIA mode after_invoke=`"$($mode.Current.Name)`""
 
+# About window (open again by the probe): every element and its UIA patterns.
+# Nothing is invoked here: a working link would start the browser outside Tor.
+$about = $windows | Where-Object { $_.Current.Name -eq "About Akiba" } | Select-Object -First 1
+if (-not $about) {
+    $windows = $A::RootElement.FindAll([System.Windows.Automation.TreeScope]::Children, $cond)
+    $about = $windows | Where-Object { $_.Current.Name -eq "About Akiba" } | Select-Object -First 1
+}
+"UIA about window found=$([bool]$about)"
+if ($about) {
+    $aboutAll = $about.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+    foreach ($el in $aboutAll) {
+        $patterns = ($el.GetSupportedPatterns() | ForEach-Object { $_.ProgrammaticName -replace "PatternIdentifiers.Pattern", "" }) -join ","
+        "UIA about element type=$($el.Current.ControlType.ProgrammaticName) name=`"$($el.Current.Name)`" focusable=$($el.Current.IsKeyboardFocusable) patterns=$patterns"
+    }
+}
+
 # Shrink the window from outside to 400 px wide; Windows applies the minimum
 # size the window declares.
 $transform = $main.GetCurrentPattern([System.Windows.Automation.TransformPattern]::Pattern)
