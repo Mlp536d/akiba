@@ -11,8 +11,10 @@
 - Cadrage : `docs/cadrage.md`, `docs/securite.md`.
 - **Conception validée** le 18/12/2026 : `docs/superpowers/specs/2026-12-18-akiba-conception.md`. Elle l'emporte sur le cadrage en cas d'écart.
 - Décisions : ADR 0001 à 0012 dans `docs/decisions/`.
-- Code pas commencé. Plans d'implémentation : `docs/superpowers/plans/` (feuille de route, plan 0 spikes, plan 1 socle). Prochaine étape : exécuter les plans 0 et 1, puis rédiger le plan 2.
-- Avancement : `docs/plan-realisation.md`.
+- **Code en cours** : phases 0 (spikes) et 1 (socle) terminées, phase 2 (contacts et conversations privées) en cours sur la branche `phase-2-contacts`.
+- Plans d'implémentation : `docs/superpowers/plans/` (feuille de route, puis un plan par phase).
+- Tâche exacte où reprendre : `git log --oneline -10` et le journal local `.superpowers/sdd/<plan>/progress.md` (non versionné : tâches finies, tâches reportées, décisions, points à reprendre). Les cases du plan ne sont pas cochées, ne pas s'y fier.
+- Avancement par phase : `docs/plan-realisation.md`.
 - Projet personnel, première version pour le porteur et ses proches (ADR 0012). Aspects légaux hors périmètre.
 
 ## Stack
@@ -21,16 +23,50 @@
 - Seule exception : lyrebird (Go), lancé par arti uniquement si l'utilisateur active les ponts.
 - Maquettes de référence : `docs/maquettes/` (invitation et annuaire, fenêtre adaptative).
 
-## Commandes (une fois le workspace Cargo créé)
+## Code
+
+- `crates/akiba-proto` : types et format binaire du protocole, sans entrée-sortie.
+- `crates/akiba-store` : dérivation de la clé du profil, enregistrements chiffrés (redb).
+- `crates/akiba-messages` : messages éphémères en mémoire, journal permanent chiffré.
+- `crates/akiba-mls` : groupes MLS à deux (X-Wing), vérification de tout ce qui est reçu.
+- `crates/akiba-tor` : seul crate réseau. Trait de transport, réseau en mémoire pour les tests.
+- `crates/akiba-core` : échange de contacts et conversations, au-dessus des précédents.
+- `crates/akiba-policy` : règles du dépôt vérifiées par des tests.
+- `fuzz/` : cibles cargo-fuzz, projet séparé (nightly).
+
+## Commandes
 
 ```
-cargo build
-cargo test
-cargo clippy --all-targets -- -D warnings
+cargo build -q
+cargo test -q --workspace --locked
+cargo clippy -q --all-targets --locked -- -D warnings
 cargo fmt --check
 cargo audit
 cargo deny check
 ```
+
+**Sorties courtes** : écrire la sortie complète dans un journal, n'afficher que le code de sortie et les erreurs. Exemple (Bash) :
+
+```
+LOG=.superpowers/test.log
+cargo test -q --workspace --locked > "$LOG" 2>&1; echo "exit=$?"
+grep -E -A4 '^error|FAILED|panicked at' "$LOG" | head -60
+```
+
+- Le code de sortie fait foi, pas l'absence de ligne affichée. Ne pas le masquer par un `| tail` ou un `| grep` direct sur `cargo`.
+- En cas d'échec peu clair, lire la partie utile du journal, pas le journal entier.
+- Même méthode pour `cargo deny` et le fuzzing, dont les sorties sont très longues.
+- Pendant une tâche, tester le crate modifié (`-p akiba-core`). Le workspace entier : une fois, avant le commit.
+- Sans `--locked` juste après un changement de dépendance, le temps de mettre `Cargo.lock` à jour.
+
+## Sessions
+
+But : garder un contexte court, car tout l'historique est relu à chaque appel.
+
+- **Une session = 2 ou 3 tâches du plan**, une seule si elle est grosse. Ne jamais s'arrêter au milieu d'une tâche.
+- En fin de session : tests verts, commit, revue de sécurité si la tâche est sensible, `progress.md` à jour (décisions et points à reprendre compris). Puis s'arrêter et proposer une nouvelle session pour la tâche suivante.
+- En début de session : lire ce fichier, la fin de `progress.md`, puis dans le plan les contraintes globales et la seule tâche à faire. Ne pas relire tout le plan ni toute la conception.
+- Une seule session à la fois modifie un même dossier de travail.
 
 ## Règles de sécurité (non négociables)
 
