@@ -77,7 +77,9 @@ L'interface native (Slint, ADR 0007) supprime la surface « webview » de la ver
   6. **les deux personnes confirment.** Celle qui a émis la phrase crée alors le groupe MLS ; l'autre ne l'ouvre qu'après sa propre confirmation. Les adresses des services privés et les clés d'accès ne circulent que dans ce groupe. Si l'une refuse, aucun contact n'est créé ;
   7. la phrase est à usage unique, expire (1 h) et peut être annulée. Un échange commencé la consomme, même s'il échoue : pas de nouvel essai avec la même phrase.
 
-  Limite connue : si la connexion tombe pendant l'envoi du tout dernier message, celui qui a rejoint peut avoir le contact alors que l'émetteur ne l'a pas. Il faut alors supprimer ce contact et recommencer avec une nouvelle phrase.
+  Le pseudo et l'empreinte de l'autre s'affichent avec le code : si la phrase a été transmise à une troisième personne, les codes concordent, et seul ce nom la trahit.
+
+  Limite connue : si la connexion tombe, ou si quelqu'un qui connaît la phrase la coupe, pendant l'envoi du tout dernier message, celui qui a rejoint peut avoir le contact alors que l'émetteur ne l'a pas. Il faut alors supprimer ce contact et recommencer avec une nouvelle phrase.
 
 ### Entrer dans un salon privé
 

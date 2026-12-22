@@ -76,7 +76,7 @@ fn one(mut outcome: Outcome) -> PhraseMsg {
 
 fn code(outcome: &Outcome) -> VerificationCode {
     match outcome.event {
-        Some(Event::ShowCode(code)) => code,
+        Some(Event::ShowCode { code, .. }) => code,
         _ => panic!("expected a code: {outcome:?}"),
     }
 }
@@ -95,6 +95,14 @@ fn aborted(outcome: &Outcome) -> AbortReason {
     }
 }
 
+fn shows(outcome: &Outcome, person: &Person) {
+    assert!(matches!(
+        &outcome.event,
+        Some(Event::ShowCode { peer, nick, .. })
+            if *peer == person.id.public() && *nick == person.nick
+    ));
+}
+
 /// Up to the point where both screens show the code.
 fn until_codes(kenji: &Person, lina: &Person) -> (IssuerHandshake, JoinerHandshake) {
     let keys = phrase_keys();
@@ -103,7 +111,9 @@ fn until_codes(kenji: &Person, lina: &Person) -> (IssuerHandshake, JoinerHandsha
     let offer = one(issuer.on_msg(hello).unwrap());
     let outcome = joiner.on_msg(&lina.id, offer).unwrap();
     let joiner_code = code(&outcome);
+    shows(&outcome, kenji);
     let outcome = issuer.on_msg(one(outcome)).unwrap();
+    shows(&outcome, lina);
     assert!(outcome.send.is_empty());
     assert_eq!(code(&outcome), joiner_code);
     (issuer, joiner)

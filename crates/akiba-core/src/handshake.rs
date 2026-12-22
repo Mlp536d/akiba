@@ -140,8 +140,14 @@ impl fmt::Debug for NewContact {
 
 #[derive(Debug)]
 pub enum Event {
-    /// To compare with the other person, before `confirm` or `reject`.
-    ShowCode(VerificationCode),
+    /// To compare with the other person, before `confirm` or `reject`. Show the
+    /// nick and the fingerprint too: the codes also match when the phrase was
+    /// passed on to someone else.
+    ShowCode {
+        code: VerificationCode,
+        peer: PublicIdentity,
+        nick: Nick,
+    },
     Done(Box<NewContact>),
     /// Over, with no contact.
     Aborted(AbortReason),
@@ -334,10 +340,10 @@ impl IssuerHandshake {
                 if commitment(&nonce, &key_package, &nick) != committed {
                     return Ok(Outcome::invalid());
                 }
-                match key_package_owner(&key_package) {
-                    Ok(owner) if owner != self.me => {}
+                let peer = match key_package_owner(&key_package) {
+                    Ok(owner) if owner != self.me => owner,
                     _ => return Ok(Outcome::invalid()),
-                }
+                };
                 let code = Transcript {
                     commitment: &committed,
                     issuer: &self.me,
@@ -348,10 +354,13 @@ impl IssuerHandshake {
                     joiner_nick: &nick,
                 }
                 .code(&self.handshake_key);
-                self.state = IssuerState::Compare { key_package, nick };
+                self.state = IssuerState::Compare {
+                    key_package,
+                    nick: nick.clone(),
+                };
                 Outcome {
                     send: Vec::new(),
-                    event: Some(Event::ShowCode(code)),
+                    event: Some(Event::ShowCode { code, peer, nick }),
                 }
             }
             (
@@ -532,7 +541,7 @@ impl JoinerHandshake {
                 .code(&self.handshake_key);
                 self.state = JoinerState::Compare {
                     issuer,
-                    issuer_nick,
+                    issuer_nick: issuer_nick.clone(),
                     held: Held::default(),
                     confirmed: false,
                 };
@@ -542,7 +551,11 @@ impl JoinerHandshake {
                         key_package,
                         nick: self.nick.clone(),
                     }],
-                    event: Some(Event::ShowCode(code)),
+                    event: Some(Event::ShowCode {
+                        code,
+                        peer: issuer,
+                        nick: issuer_nick,
+                    }),
                 }
             }
             (

@@ -129,8 +129,8 @@ impl fmt::Debug for FrameKeys {
     }
 }
 
-fn associated_data(seq: u32) -> Vec<u8> {
-    [FRAME_AD, &seq.to_be_bytes()].concat()
+fn associated_data(version: u16, seq: u32) -> Vec<u8> {
+    [FRAME_AD, &version.to_be_bytes(), &seq.to_be_bytes()].concat()
 }
 
 pub struct FrameSealer {
@@ -150,7 +150,7 @@ impl FrameSealer {
                 &XNonce::from(nonce),
                 Payload {
                     msg: &encode_msg(msg),
-                    aad: &associated_data(seq),
+                    aad: &associated_data(PROTOCOL_VERSION, seq),
                 },
             )
             .map_err(|_| FrameCryptoError::TooLarge)?;
@@ -184,7 +184,7 @@ impl FrameOpener {
                 &XNonce::from(frame.nonce),
                 Payload {
                     msg: &frame.ciphertext,
-                    aad: &associated_data(frame.seq),
+                    aad: &associated_data(frame.version, frame.seq),
                 },
             )
             .map_err(|_| FrameCryptoError::Decrypt)?;
