@@ -29,7 +29,17 @@ struct Net {
     down: HashSet<OnionAddress>,
     hanging: HashSet<OnionAddress>,
     attempts: HashMap<OnionAddress, Vec<IsolationToken>>,
+    authorized_sizes: HashMap<OnionAddress, Vec<Option<usize>>>,
     next_id: u64,
+}
+
+impl Net {
+    fn record_size(&mut self, address: &OnionAddress, keys: Option<&[ClientAuthPublic]>) {
+        self.authorized_sizes
+            .entry(*address)
+            .or_default()
+            .push(keys.map(<[_]>::len));
+    }
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -78,6 +88,16 @@ impl MemNetwork {
     pub fn attempts(&self, address: &OnionAddress) -> Vec<IsolationToken> {
         lock(&self.net)
             .attempts
+            .get(address)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Number of keys in every list given for `address` (`None`: unrestricted),
+    /// at launch then on each change.
+    pub fn authorized_sizes(&self, address: &OnionAddress) -> Vec<Option<usize>> {
+        lock(&self.net)
+            .authorized_sizes
             .get(address)
             .cloned()
             .unwrap_or_default()
@@ -160,6 +180,7 @@ impl Transport for MemTransport {
         if net.services.contains_key(&address) {
             return Err(TransportError::Launch("already running".into()));
         }
+        net.record_size(&address, authorized);
         net.next_id += 1;
         let id = net.next_id;
         let (incoming, receiver) = mpsc::unbounded_channel();
@@ -209,6 +230,7 @@ impl OnionService for MemService {
 
     fn set_authorized(&self, keys: Option<&[ClientAuthPublic]>) -> Result<(), TransportError> {
         let mut net = lock(&self.net);
+        net.record_size(&self.address, keys);
         let entry = net
             .services
             .get_mut(&self.address)

@@ -6,13 +6,17 @@
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
 )]
 
+mod authz;
 mod keys;
 pub mod mem;
+mod reach;
 mod retry;
 mod transport;
 
+pub use authz::{AuthorizedClients, AuthzError, ClientLabel, MAX_AUTHORIZED_CLIENTS};
 pub use keys::{
     AddressError, ClientAuthPublic, ClientAuthSecret, IsolationToken, OnionAddress, OnionIdentity,
 };
+pub use reach::{Reachability, ReachabilityProbe, probe_once};
 pub use retry::{RetryPolicy, connect_with_retry};
 pub use transport::{ConnectError, OnionService, Transport, TransportError};
