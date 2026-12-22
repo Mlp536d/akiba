@@ -88,7 +88,8 @@ impl Outbox {
         }
     }
 
-    /// Forgets expired ephemeral messages.
+    /// Forgets expired ephemeral messages. To call regularly: nothing else does it
+    /// for a contact that stays offline.
     pub fn purge_expired(&mut self, clock: &impl Clock) {
         let (mono, wall) = (clock.mono(), clock.wall().0);
         self.ephemeral.retain(|_, waiting| {
@@ -148,7 +149,11 @@ impl Outbox {
         if let Some(waiting) = self.ephemeral.get_mut(contact) {
             let before = waiting.len();
             waiting.retain(|w| w.message.key() != *key);
-            if waiting.len() < before {
+            let removed = waiting.len() < before;
+            if waiting.is_empty() {
+                self.ephemeral.remove(contact);
+            }
+            if removed {
                 return Ok(true);
             }
         }
@@ -170,7 +175,8 @@ impl Outbox {
         })
     }
 
-    /// Whether nothing waits for `contact`.
+    /// Whether nothing waits for `contact`, expired messages included until
+    /// `purge_expired`.
     pub fn is_empty(
         &self,
         store: &EncryptedStore,

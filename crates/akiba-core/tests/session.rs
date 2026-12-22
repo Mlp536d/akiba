@@ -116,10 +116,14 @@ impl Person {
     fn open(&mut self, peer: &PublicIdentity) -> (DmSession, Vec<SessionOut>) {
         let room = self.book.get(peer).unwrap().room;
         let group = DmGroup::load(&self.store, &room.0).unwrap().unwrap();
-        self.open_with(peer, group)
+        self.open_with(peer, group).unwrap()
     }
 
-    fn open_with(&mut self, peer: &PublicIdentity, group: DmGroup) -> (DmSession, Vec<SessionOut>) {
+    fn open_with(
+        &mut self,
+        peer: &PublicIdentity,
+        group: DmGroup,
+    ) -> Result<(DmSession, Vec<SessionOut>), SessionError> {
         let contact = self.book.get(peer).unwrap();
         let mut env = Env {
             me: &self.id,
@@ -128,7 +132,7 @@ impl Person {
             outbox: &mut self.outbox,
             clock: &self.clock,
         };
-        DmSession::new(&mut env, contact, group).unwrap()
+        DmSession::new(&mut env, contact, group)
     }
 }
 
@@ -919,6 +923,52 @@ fn an_open_session_cannot_undo_a_new_exchange() {
     ));
     assert_eq!(new(&kenji), expected);
     assert_eq!(new(&lina), expected);
+}
+
+#[test]
+fn a_session_refuses_a_group_replaced_by_a_new_exchange() {
+    let (mut kenji, mut lina, _) = pair();
+    let lina_id = lina.id.public();
+    let (old, _) = kenji.open(&lina_id);
+    introduce(&mut kenji, &mut lina);
+    assert!(matches!(
+        kenji.open_with(&lina_id, old.into_group()),
+        Err(SessionError::ContactGone)
+    ));
+    kenji.open(&lina_id);
+}
+
+#[test]
+fn a_renewal_by_the_contact_does_not_replace_the_own_one() {
+    let (mut kenji, mut lina, clock) = pair();
+    let before = epochs(&kenji, &lina).0;
+    let mut link = Link::open(&mut kenji, &mut lina);
+    link.settle(&mut [&mut kenji, &mut lina]);
+    clock.advance(s(6 * 3600));
+    // kenji's commit reaches lina before she makes hers.
+    let out = link.sessions[0].on_tick(&mut kenji.env()).unwrap();
+    link.push(0, out);
+    let people = &mut [&mut kenji, &mut lina];
+    link.settle(people);
+    link.run(people, &clock, 30);
+    assert_eq!(epochs(&kenji, &lina), (before + 2, before + 2));
+}
+
+#[test]
+fn outbox_is_empty_right_after_the_last_acknowledgement() {
+    let (mut kenji, lina, _) = pair();
+    let lina_id = lina.id.public();
+    for mode in [MessageMode::Ephemeral, MessageMode::Permanent] {
+        let key = kenji.queue(&lina_id, mode, "un");
+        assert!(!kenji.outbox.is_empty(&kenji.store, &lina_id).unwrap());
+        assert!(
+            kenji
+                .outbox
+                .delivered(&kenji.store, &lina_id, &key)
+                .unwrap()
+        );
+        assert!(kenji.outbox.is_empty(&kenji.store, &lina_id).unwrap());
+    }
 }
 
 #[test]

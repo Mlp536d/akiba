@@ -367,7 +367,8 @@ pub struct DmSession {
     opened: Duration,
     /// The group changed since it was last saved.
     dirty: bool,
-    /// Last change of epoch; `Some` in `new_renewal` until saved.
+    /// Last renewal of the own keys. The contact's renewals do not count: it could
+    /// otherwise put this one off for ever. `new_renewal`: not saved yet.
     last_renewal: Timestamp,
     new_renewal: bool,
     /// Renew the own keys as soon as possible.
@@ -394,7 +395,7 @@ impl fmt::Debug for DmSession {
 impl DmSession {
     /// Opens the conversation with an authenticated, admitted contact. `group`
     /// comes from the store or from the session being replaced: never two live
-    /// copies of the same group.
+    /// copies of the same group. Refuses one replaced since by a new exchange.
     pub fn new<C: Clock + Clone>(
         env: &mut Env<'_, C>,
         contact: &Contact,
@@ -406,6 +407,10 @@ impl DmSession {
         };
         let epochs = EpochCoordinator::new(pair);
         let mine = epochs.local_sync(&group);
+        let stored = DmGroup::load(env.store, &contact.room.0)?;
+        if stored.is_none_or(|g| g.group_id() != group.group_id()) {
+            return Err(SessionError::ContactGone);
+        }
         let last_renewal = last_renewal(env.store, &contact.room)?;
         let session = DmSession {
             pair,
@@ -602,12 +607,12 @@ impl DmSession {
         self.held = None;
         self.early.clear();
         self.renew = false;
-        self.epoch_changed(env);
+        self.renewed(env);
         self.phase = Phase::Ready;
         out.push(SessionOut::GroupRecreated);
     }
 
-    fn epoch_changed<C: Clock + Clone>(&mut self, env: &Env<'_, C>) {
+    fn renewed<C: Clock + Clone>(&mut self, env: &Env<'_, C>) {
         self.last_renewal = env.clock.wall();
         self.new_renewal = true;
         self.dirty = true;
@@ -665,13 +670,13 @@ impl DmSession {
                 EpochAction::MergeOwn => {
                     self.group.merge_own()?;
                     self.held = None;
-                    self.epoch_changed(env);
+                    self.renewed(env);
                 }
                 EpochAction::MergePeer { hash } => {
                     let commit = self.held.take().filter(|c| c.hash() == hash);
                     let commit = commit.ok_or(MlsError::NoPendingCommit)?;
                     self.group.merge_incoming(commit)?;
-                    self.epoch_changed(env);
+                    self.dirty = true;
                 }
                 EpochAction::SendAck { epoch, hash } => {
                     out.push(send(SessionBody::Ack { epoch, hash }));

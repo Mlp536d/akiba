@@ -125,7 +125,7 @@ fn renewal_key(room: &RoomId) -> [u8; 40] {
     key
 }
 
-/// When the conversation's keys last changed.
+/// When the own keys of the conversation were last renewed.
 pub(crate) fn put_renewal(
     txn: &mut StoreTxn<'_>,
     room: &RoomId,
