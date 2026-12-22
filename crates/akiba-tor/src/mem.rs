@@ -1,0 +1,237 @@
+//! An in-memory network for tests: onion services, client authorization and
+//! failure modes per address (down, hanging), without Tor.
+
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use tokio::io::DuplexStream;
+use tokio::sync::mpsc;
+
+use crate::keys::{
+    ClientAuthPublic, ClientAuthSecret, IsolationToken, OnionAddress, OnionIdentity,
+};
+use crate::transport::{ConnectError, OnionService, Transport, TransportError};
+
+/// Buffer of each in-memory stream.
+const STREAM_BUFFER: usize = 64 * 1024;
+
+struct Entry {
+    id: u64,
+    incoming: mpsc::UnboundedSender<DuplexStream>,
+    authorized: Option<Vec<ClientAuthPublic>>,
+}
+
+#[derive(Default)]
+struct Net {
+    services: HashMap<OnionAddress, Entry>,
+    down: HashSet<OnionAddress>,
+    hanging: HashSet<OnionAddress>,
+    attempts: HashMap<OnionAddress, Vec<IsolationToken>>,
+    next_id: u64,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[derive(Clone, Default)]
+pub struct MemNetwork {
+    net: Arc<Mutex<Net>>,
+}
+
+impl MemNetwork {
+    pub fn new() -> MemNetwork {
+        MemNetwork::default()
+    }
+
+    /// A new node on the network, with its own client keys; its clones share them.
+    pub fn transport(&self) -> MemTransport {
+        MemTransport {
+            net: self.net.clone(),
+            keys: Arc::default(),
+        }
+    }
+
+    /// While down, connections to `address` fail at once (`NotFound`).
+    pub fn set_down(&self, address: &OnionAddress, down: bool) {
+        let mut net = lock(&self.net);
+        if down {
+            net.down.insert(*address);
+        } else {
+            net.down.remove(address);
+        }
+    }
+
+    /// While hanging, connections to `address` never complete (cut by their timeout).
+    pub fn set_hanging(&self, address: &OnionAddress, hanging: bool) {
+        let mut net = lock(&self.net);
+        if hanging {
+            net.hanging.insert(*address);
+        } else {
+            net.hanging.remove(address);
+        }
+    }
+
+    /// The isolation tokens of every attempt made to `address`, in order.
+    pub fn attempts(&self, address: &OnionAddress) -> Vec<IsolationToken> {
+        lock(&self.net)
+            .attempts
+            .get(address)
+            .cloned()
+            .unwrap_or_default()
+    }
+}
+
+#[derive(Clone)]
+pub struct MemTransport {
+    net: Arc<Mutex<Net>>,
+    /// Public part of the key this node presents to each restricted service.
+    keys: Arc<Mutex<HashMap<OnionAddress, ClientAuthPublic>>>,
+}
+
+enum Attempt {
+    Done(Result<DuplexStream, ConnectError>),
+    Hang,
+}
+
+impl MemTransport {
+    fn attempt(&self, to: &OnionAddress, isolation: IsolationToken) -> Attempt {
+        let mut net = lock(&self.net);
+        net.attempts.entry(*to).or_default().push(isolation);
+        if net.down.contains(to) {
+            return Attempt::Done(Err(ConnectError::NotFound));
+        }
+        if net.hanging.contains(to) {
+            return Attempt::Hang;
+        }
+        let Some(entry) = net.services.get(to) else {
+            return Attempt::Done(Err(ConnectError::NotFound));
+        };
+        if let Some(authorized) = &entry.authorized {
+            let key = lock(&self.keys).get(to).copied();
+            if !key.is_some_and(|key| authorized.contains(&key)) {
+                return Attempt::Done(Err(ConnectError::AuthRequired));
+            }
+        }
+        let (client, server) = tokio::io::duplex(STREAM_BUFFER);
+        Attempt::Done(
+            entry
+                .incoming
+                .send(server)
+                .map(|()| client)
+                .map_err(|_| ConnectError::NotFound),
+        )
+    }
+}
+
+impl Transport for MemTransport {
+    type Stream = DuplexStream;
+    type Service = MemService;
+
+    fn connect_once(
+        &self,
+        to: &OnionAddress,
+        isolation: IsolationToken,
+        timeout: Duration,
+    ) -> impl Future<Output = Result<DuplexStream, ConnectError>> + Send {
+        let attempt = self.attempt(to, isolation);
+        async move {
+            let outcome = async {
+                match attempt {
+                    Attempt::Done(result) => result,
+                    Attempt::Hang => std::future::pending().await,
+                }
+            };
+            tokio::time::timeout(timeout, outcome)
+                .await
+                .unwrap_or(Err(ConnectError::Timeout))
+        }
+    }
+
+    fn launch(
+        &self,
+        id: &OnionIdentity,
+        authorized: Option<&[ClientAuthPublic]>,
+    ) -> Result<MemService, TransportError> {
+        let address = id.address();
+        let mut net = lock(&self.net);
+        if net.services.contains_key(&address) {
+            return Err(TransportError::Launch("already running".into()));
+        }
+        net.next_id += 1;
+        let id = net.next_id;
+        let (incoming, receiver) = mpsc::unbounded_channel();
+        net.services.insert(
+            address,
+            Entry {
+                id,
+                incoming,
+                authorized: authorized.map(<[_]>::to_vec),
+            },
+        );
+        Ok(MemService {
+            net: self.net.clone(),
+            address,
+            id,
+            receiver,
+        })
+    }
+
+    fn set_client_key(
+        &self,
+        to: &OnionAddress,
+        key: Option<&ClientAuthSecret>,
+    ) -> Result<(), TransportError> {
+        let mut keys = lock(&self.keys);
+        match key {
+            Some(key) => keys.insert(*to, key.public()),
+            None => keys.remove(to),
+        };
+        Ok(())
+    }
+}
+
+pub struct MemService {
+    net: Arc<Mutex<Net>>,
+    address: OnionAddress,
+    id: u64,
+    receiver: mpsc::UnboundedReceiver<DuplexStream>,
+}
+
+impl OnionService for MemService {
+    type Stream = DuplexStream;
+
+    fn address(&self) -> OnionAddress {
+        self.address
+    }
+
+    fn set_authorized(&self, keys: Option<&[ClientAuthPublic]>) -> Result<(), TransportError> {
+        let mut net = lock(&self.net);
+        let entry = net
+            .services
+            .get_mut(&self.address)
+            .filter(|entry| entry.id == self.id)
+            .ok_or_else(|| TransportError::Launch("service stopped".into()))?;
+        entry.authorized = keys.map(<[_]>::to_vec);
+        Ok(())
+    }
+
+    fn accept(&mut self) -> impl Future<Output = Option<DuplexStream>> + Send {
+        self.receiver.recv()
+    }
+}
+
+impl Drop for MemService {
+    fn drop(&mut self) {
+        let mut net = lock(&self.net);
+        if net
+            .services
+            .get(&self.address)
+            .is_some_and(|entry| entry.id == self.id)
+        {
+            net.services.remove(&self.address);
+        }
+    }
+}

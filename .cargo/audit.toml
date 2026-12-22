@@ -1,4 +1,4 @@
 # cargo audit reads ignored advisories here, not in deny.toml. Every id below must also be in
 # deny.toml, with its reason there (checked by crates/akiba-policy/tests/repo.rs).
 [advisories]
-ignore = []
+ignore = ["RUSTSEC-2023-0071", "RUSTSEC-2026-0387"]
