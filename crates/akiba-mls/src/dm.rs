@@ -81,6 +81,29 @@ fn check_group(group: &MlsGroup, pair: &DmPair) -> Result<(), MlsError> {
     Ok(())
 }
 
+/// Parses and checks a received KeyPackage: its signature, its lifetime, its
+/// keys, and that its credential is the identity that signed it.
+fn read_key_package(
+    provider: &Provider,
+    bytes: &[u8],
+) -> Result<(KeyPackage, PublicIdentity), MlsError> {
+    let key_package = KeyPackageIn::tls_deserialize_exact(bytes)
+        .map_err(|_| MlsError::Malformed)?
+        .validate(provider.crypto(), ProtocolVersion::Mls10)
+        .map_err(openmls)?;
+    let owner = checks::check_key_package(&key_package)?;
+    Ok((key_package, owner))
+}
+
+/// Who a received KeyPackage belongs to, with the same checks as
+/// [`DmGroup::create`].
+pub fn key_package_owner(bytes: &[u8]) -> Result<PublicIdentity, MlsError> {
+    guard(|| {
+        let provider = Provider::new().map_err(|_| MlsError::Internal)?;
+        read_key_package(&provider, bytes).map(|(_, owner)| owner)
+    })
+}
+
 /// A KeyPackage sent, waiting for the Welcome. Its private keys stay in memory.
 pub struct PendingJoin {
     provider: Provider,
@@ -272,11 +295,7 @@ impl DmGroup {
     ) -> Result<(DmGroup, Vec<u8>), MlsError> {
         guard(|| {
             let provider = Provider::new().map_err(|_| MlsError::Internal)?;
-            let key_package = KeyPackageIn::tls_deserialize_exact(peer_key_package)
-                .map_err(|_| MlsError::Malformed)?
-                .validate(provider.crypto(), ProtocolVersion::Mls10)
-                .map_err(openmls)?;
-            let peer = checks::check_key_package(&key_package)?;
+            let (key_package, peer) = read_key_package(&provider, peer_key_package)?;
             if expected_peer.is_some_and(|expected| expected != peer) {
                 return Err(Refusal::UnexpectedMember.into());
             }

@@ -668,7 +668,7 @@ code:     prk = HKDF-Extract(salt = "akiba/phrase/v1/code", ikm = handshake)
   - Engagement et transcription :
 
 ```text
-commitment = SHA-256("akiba/phrase/v1/commit" || joiner_nonce || key_package || joiner_nick)
+commitment = SHA-256(postcard(("akiba/phrase/v1/commit", joiner_nonce, key_package, joiner_nick)))
 transcript = SHA-256(postcard(("akiba/phrase/v1/transcript", commitment, issuer, issuer_nick,
                                issuer_nonce, joiner_nonce, key_package, joiner_nick)))
 frame keys = HKDF-SHA256(ikm = handshake_key, info = "akiba/phrase/v1/i2j" | "akiba/phrase/v1/j2i", 32)

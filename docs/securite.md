@@ -71,9 +71,13 @@ L'interface native (Slint, ADR 0007) supprime la surface « webview » de la ver
 - **Par phrase code** :
   1. une personne génère une phrase de **6 mots tirés au hasard** (environ 77 bits, jamais choisie par un humain) ;
   2. `Argon2id(phrase)` donne la clé d'un service onion temporaire, une clé d'autorisation client et une clé symétrique ;
-  3. l'autre personne dérive les mêmes valeurs et se connecte ;
-  4. les deux écrans affichent un code de vérification de 8 chiffres à comparer ;
-  5. la phrase est à usage unique, expire (1 h par défaut) et peut être annulée.
+  3. l'autre personne dérive les mêmes valeurs et se connecte. Chaque message est chiffré (XChaCha20-Poly1305) avec une clé par sens, et lié à son numéro d'ordre : rejoué, déplacé ou renvoyé à son auteur, il est refusé ;
+  4. engagement puis révélation : celui qui rejoint envoie d'abord l'empreinte de son nonce, de son KeyPackage et de son pseudo, et ne les révèle qu'après avoir reçu le nonce de l'autre. Quelqu'un qui connaît la phrase et s'intercale doit donc fixer ses valeurs avant de connaître les codes : une chance sur 100 millions par échange ;
+  5. les deux écrans affichent un code de vérification de 8 chiffres à comparer. Il couvre les identités, les pseudos, les nonces et le KeyPackage, vérifié avant l'affichage ;
+  6. **les deux personnes confirment.** Celle qui a émis la phrase crée alors le groupe MLS ; l'autre ne l'ouvre qu'après sa propre confirmation. Les adresses des services privés et les clés d'accès ne circulent que dans ce groupe. Si l'une refuse, aucun contact n'est créé ;
+  7. la phrase est à usage unique, expire (1 h) et peut être annulée. Un échange commencé la consomme, même s'il échoue : pas de nouvel essai avec la même phrase.
+
+  Limite connue : si la connexion tombe pendant l'envoi du tout dernier message, celui qui a rejoint peut avoir le contact alors que l'émetteur ne l'a pas. Il faut alors supprimer ce contact et recommencer avec une nouvelle phrase.
 
 ### Entrer dans un salon privé
 

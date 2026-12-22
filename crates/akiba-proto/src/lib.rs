@@ -2,6 +2,7 @@
 
 pub mod identity;
 pub mod message;
+pub mod phrase;
 pub mod wire;
 
 use std::ops::RangeInclusive;

@@ -19,7 +19,7 @@ const SHOWN_TAIL: usize = 3 + SUFFIX.len();
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum AddressError {
-    #[error("not a v3 onion address")]
+    #[error("not a valid onion address or client key")]
     Invalid,
 }
 
@@ -164,6 +164,17 @@ impl fmt::Debug for ClientAuthSecret {
 pub struct ClientAuthPublic([u8; 32]);
 
 impl ClientAuthPublic {
+    /// A key received from someone else. Refuses low-order points: an exchange
+    /// with one gives a result anyone can compute.
+    pub fn from_untrusted(bytes: &[u8; 32]) -> Result<ClientAuthPublic, AddressError> {
+        let shared = curve25519::StaticSecret::from([1; 32])
+            .diffie_hellman(&curve25519::PublicKey::from(*bytes));
+        if !shared.was_contributory() {
+            return Err(AddressError::Invalid);
+        }
+        Ok(ClientAuthPublic(*bytes))
+    }
+
     pub fn from_bytes(bytes: &[u8; 32]) -> ClientAuthPublic {
         ClientAuthPublic(*bytes)
     }

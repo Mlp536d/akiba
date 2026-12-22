@@ -30,3 +30,10 @@ path = "fuzz_targets/mls_open.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "phrase_frame"
+path = "fuzz_targets/phrase_frame.rs"
+test = false
+doc = false
+bench = false

@@ -5,9 +5,9 @@ use crate::message::SignedMessage;
 /// Largest accepted envelope, in bytes.
 pub const MAX_ENVELOPE_BYTES: usize = 8192;
 
-#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+#[derive(Debug, thiserror::Error, PartialEq, Eq, Clone, Copy)]
 pub enum WireError {
-    #[error("envelope is larger than 8192 bytes")]
+    #[error("message is larger than its limit")]
     TooLarge,
     #[error("malformed message")]
     Malformed,

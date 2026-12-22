@@ -12,6 +12,8 @@ use hkdf::Hkdf;
 use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, Zeroizing};
 
+use crate::{expand, random};
+
 const WORDS_PER_PHRASE: usize = 6;
 const LIST_LEN: u16 = 7_776;
 /// Largest multiple of `LIST_LEN` that fits in a `u16`: a draw below it is
@@ -91,13 +93,8 @@ impl Phrase {
 }
 
 fn random_index() -> u16 {
-    let mut bytes = [0u8; 2];
     loop {
-        // As for every key: without system randomness nothing can be done.
-        #[allow(clippy::expect_used)]
-        getrandom::fill(&mut bytes).expect("system randomness unavailable");
-        let mut draw = u16::from_be_bytes(bytes);
-        bytes.zeroize();
+        let mut draw = u16::from_be_bytes(*random());
         if draw < DRAW_LIMIT {
             let index = draw % LIST_LEN;
             draw.zeroize();
@@ -163,15 +160,6 @@ impl PhraseKeys {
     pub fn handshake_key(&self) -> &[u8; 32] {
         &self.handshake
     }
-}
-
-fn expand<const N: usize>(hkdf: &Hkdf<Sha256>, info: &[u8]) -> Zeroizing<[u8; N]> {
-    let mut out = Zeroizing::new([0u8; N]);
-    // HKDF-SHA256 gives up to 255 * 32 bytes; this module asks for 32 at most.
-    #[allow(clippy::expect_used)]
-    hkdf.expand(info, &mut *out)
-        .expect("valid HKDF output length");
-    out
 }
 
 impl fmt::Debug for PhraseKeys {

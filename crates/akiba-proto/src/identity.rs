@@ -217,3 +217,17 @@ impl<'de> serde::Deserialize<'de> for PublicIdentity {
         PublicIdentity::from_bytes(&bytes).map_err(serde::de::Error::custom)
     }
 }
+
+impl serde::Serialize for Nick {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+/// Same rules as [`Nick::parse`]: a received nick is no freer than a typed one.
+impl<'de> serde::Deserialize<'de> for Nick {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = <String as serde::Deserialize>::deserialize(deserializer)?;
+        Nick::parse(&text).map_err(serde::de::Error::custom)
+    }
+}

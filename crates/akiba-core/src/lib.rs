@@ -4,4 +4,27 @@
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
 )]
 
+pub mod framing;
+pub mod handshake;
 pub mod phrase;
+
+use hkdf::Hkdf;
+use sha2::Sha256;
+use zeroize::Zeroizing;
+
+pub(crate) fn random<const N: usize>() -> Zeroizing<[u8; N]> {
+    let mut bytes = Zeroizing::new([0u8; N]);
+    // As for every key: without system randomness nothing can be done.
+    #[allow(clippy::expect_used)]
+    getrandom::fill(&mut *bytes).expect("system randomness unavailable");
+    bytes
+}
+
+pub(crate) fn expand<const N: usize>(hkdf: &Hkdf<Sha256>, info: &[u8]) -> Zeroizing<[u8; N]> {
+    let mut out = Zeroizing::new([0u8; N]);
+    // HKDF-SHA256 gives up to 255 * 32 bytes; this crate asks for 32 at most.
+    #[allow(clippy::expect_used)]
+    hkdf.expand(info, &mut *out)
+        .expect("valid HKDF output length");
+    out
+}
