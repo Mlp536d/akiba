@@ -24,5 +24,7 @@ tokio = { version = "1.54.2", features = ["io-util"] }
 zeroize = "1.9.2"
 
 [dev-dependencies]
+akiba-mls = { path = "../akiba-mls", features = ["test-hooks"] }
 akiba-messages = { version = "0.1.0", path = "../akiba-messages" }
+tempfile = "3.27.0"
 tokio = { version = "1.54.2", features = ["io-util", "macros", "rt"] }

@@ -28,6 +28,8 @@ pub enum Table {
     MessageIndex = 6,
     Settings = 7,
     MlsState = 8,
+    Onion = 9,
+    Outbox = 10,
 }
 
 #[derive(Debug, thiserror::Error)]
