@@ -138,6 +138,8 @@ pub struct IncomingCommit {
     epoch: u64,
     hash: [u8; 32],
     group_id: [u8; GROUP_ID_LEN],
+    /// The conversation: a peer chooses the group id of the groups it creates.
+    key: [u8; 32],
 }
 
 impl IncomingCommit {
@@ -411,6 +413,7 @@ impl DmGroup {
                     epoch: epoch.as_u64(),
                     hash: sha256(bytes),
                     group_id: self.group_id,
+                    key: self.key,
                 }))
             }
             // A content kind behind an OpenMLS feature, or added later.
@@ -452,7 +455,10 @@ impl DmGroup {
     /// an own pending commit is dropped.
     pub fn merge_incoming(&mut self, commit: IncomingCommit) -> Result<(), MlsError> {
         self.run(|g| {
-            if commit.group_id != g.group_id || commit.epoch != g.group.epoch().as_u64() {
+            if commit.key != g.key
+                || commit.group_id != g.group_id
+                || commit.epoch != g.group.epoch().as_u64()
+            {
                 return Err(MlsError::WrongEpoch);
             }
             g.group

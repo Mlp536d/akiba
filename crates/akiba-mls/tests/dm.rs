@@ -434,3 +434,54 @@ fn commit_of_a_recreated_group_is_not_merged() {
     ));
     assert!(!new_lina.is_broken());
 }
+
+#[test]
+fn commit_of_another_contact_with_the_same_group_id_is_not_merged() {
+    let (kenji, lina, noor) = (
+        Identity::generate(),
+        Identity::generate(),
+        Identity::generate(),
+    );
+    let (pending, key_package) = DmGroup::start_join(&lina).unwrap();
+    let (_, welcome) = DmGroup::create(&kenji, &key_package, None).unwrap();
+    let mut with_kenji = pending.finish(&lina, &welcome, kenji.public()).unwrap();
+
+    // noor chooses the group id of the kenji-lina conversation.
+    let (pending, key_package) = DmGroup::start_join(&lina).unwrap();
+    let provider = Provider::new().unwrap();
+    let signer = IdentitySigner::new(&noor);
+    let mut noor_group = MlsGroup::builder()
+        .with_group_id(GroupId::from_slice(&with_kenji.group_id()))
+        .ciphersuite(CIPHERSUITE)
+        .with_wire_format_policy(PURE_CIPHERTEXT_WIRE_FORMAT_POLICY)
+        .use_ratchet_tree_extension(true)
+        .build(&provider, &signer, credential(&noor.public()))
+        .unwrap();
+    let key_package = KeyPackageIn::tls_deserialize_exact(key_package.as_slice())
+        .unwrap()
+        .validate(provider.crypto(), ProtocolVersion::Mls10)
+        .unwrap();
+    let (_, welcome, _) = noor_group
+        .add_members(&provider, &signer, &[key_package])
+        .unwrap();
+    noor_group.merge_pending_commit(&provider).unwrap();
+    let welcome = welcome.tls_serialize_detached().unwrap();
+    let mut with_noor = pending.finish(&lina, &welcome, noor.public()).unwrap();
+    assert_eq!(with_noor.group_id(), with_kenji.group_id());
+    assert_eq!(with_noor.epoch(), with_kenji.epoch());
+
+    let commit = noor_group
+        .self_update(&provider, &signer, LeafNodeParameters::default())
+        .unwrap()
+        .into_commit()
+        .tls_serialize_detached()
+        .unwrap();
+    let Opened::Commit(incoming) = with_noor.open(&commit).unwrap() else {
+        panic!("expected a commit");
+    };
+    assert!(matches!(
+        with_kenji.merge_incoming(incoming),
+        Err(MlsError::WrongEpoch)
+    ));
+    assert!(!with_kenji.is_broken());
+}
