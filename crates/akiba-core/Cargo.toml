@@ -9,6 +9,7 @@ description = "Akiba's contact exchange and conversations, above the transport, 
 workspace = true
 
 [dependencies]
+akiba-messages = { version = "0.1.0", path = "../akiba-messages" }
 akiba-mls = { version = "0.1.0", path = "../akiba-mls" }
 akiba-proto = { version = "0.1.0", path = "../akiba-proto" }
 akiba-store = { version = "0.1.0", path = "../akiba-store" }
@@ -25,6 +26,5 @@ zeroize = "1.9.2"
 
 [dev-dependencies]
 akiba-mls = { path = "../akiba-mls", features = ["test-hooks"] }
-akiba-messages = { version = "0.1.0", path = "../akiba-messages" }
 tempfile = "3.27.0"
 tokio = { version = "1.54.2", features = ["io-util", "macros", "rt"] }

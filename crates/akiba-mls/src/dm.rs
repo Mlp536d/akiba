@@ -391,6 +391,9 @@ impl DmGroup {
         };
         let message = ProtocolMessage::from(message);
         let epoch = self.group.epoch();
+        if message.epoch() > epoch {
+            return Err(MlsError::EarlyEpoch);
+        }
         if message.is_handshake_message() && message.epoch() != epoch {
             return Err(MlsError::WrongEpoch);
         }

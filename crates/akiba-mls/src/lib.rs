@@ -57,6 +57,10 @@ pub enum MlsError {
     /// A handshake message or commit of another epoch (a late copy) or group.
     #[error("MLS message of another epoch")]
     WrongEpoch,
+    /// The peer changed epoch first: the message can be opened again once this
+    /// side has followed. The epoch is only claimed by the message.
+    #[error("message of a later epoch")]
+    EarlyEpoch,
     /// No own commit is pending.
     #[error("no pending commit")]
     NoPendingCommit,

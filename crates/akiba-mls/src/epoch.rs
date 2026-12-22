@@ -22,7 +22,7 @@ pub const ABANDON_AFTER: Duration = Duration::from_secs(60);
 pub const RENEW_AFTER: Duration = Duration::from_secs(6 * 60 * 60);
 
 /// What a side tells the other when a session opens.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct SyncState {
     /// Group id: two sides in different groups (a recreation left half-done)
     /// can otherwise report the same state.
@@ -30,6 +30,13 @@ pub struct SyncState {
     pub epoch: u64,
     pub last_hash: Option<[u8; 32]>,
     pub pending: Option<[u8; 32]>,
+}
+
+/// The epoch only: a group id in a log would link its lines to a conversation.
+impl std::fmt::Debug for SyncState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SyncState(epoch {})", self.epoch)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

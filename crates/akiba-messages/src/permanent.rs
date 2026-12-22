@@ -195,6 +195,45 @@ fn indexed_entry(
     }
 }
 
+/// [`PermanentLog::append`] as part of a larger transaction.
+pub fn append_in(
+    txn: &mut StoreTxn<'_>,
+    msg: &SignedMessage,
+) -> Result<AppendOutcome, PermanentError> {
+    msg.verify().map_err(PermanentError::Invalid)?;
+    if msg.message.mode != MessageMode::Permanent {
+        return Err(PermanentError::NotPermanent);
+    }
+    let room = msg.message.room;
+    let key = msg.key();
+    let hash = msg.message.content_hash();
+    let found = index_lookup(&|t, k| txn.get(t, k), &room, &key)?;
+    if let Some((seq, stored)) = found {
+        return if stored == hash {
+            Ok(AppendOutcome::Duplicate(seq))
+        } else {
+            Err(PermanentError::Equivocation)
+        };
+    }
+
+    // The wire bytes hold the message text in clear: keep them zeroizing.
+    let wire_bytes = Zeroizing::new(wire::encode(msg));
+    let mut value = Zeroizing::new(Vec::with_capacity(1 + wire_bytes.len()));
+    value.push(TAG_MESSAGE);
+    value.extend_from_slice(&wire_bytes);
+
+    let seq = next_seq(txn, &room)?;
+    let next = seq.checked_add(1).ok_or(PermanentError::Damaged)?;
+    txn.put(Table::Messages, &message_key(&room, seq), &value)?;
+    txn.put(
+        Table::MessageIndex,
+        &index_key(&room, &key),
+        &index_value(seq, &hash),
+    )?;
+    txn.put(Table::RoomLogs, &room.0, &counter_bytes(next))?;
+    Ok(AppendOutcome::Appended(seq))
+}
+
 impl<'a> PermanentLog<'a> {
     pub fn new(store: &'a EncryptedStore) -> PermanentLog<'a> {
         PermanentLog { store }
@@ -202,40 +241,7 @@ impl<'a> PermanentLog<'a> {
 
     /// Appends a permanent message, in one transaction.
     pub fn append(&self, msg: &SignedMessage) -> Result<AppendOutcome, PermanentError> {
-        msg.verify().map_err(PermanentError::Invalid)?;
-        if msg.message.mode != MessageMode::Permanent {
-            return Err(PermanentError::NotPermanent);
-        }
-        let room = msg.message.room;
-        let key = msg.key();
-        let hash = msg.message.content_hash();
-
-        // The wire bytes hold the message text in clear: keep them zeroizing.
-        let wire_bytes = Zeroizing::new(wire::encode(msg));
-        let mut value = Zeroizing::new(Vec::with_capacity(1 + wire_bytes.len()));
-        value.push(TAG_MESSAGE);
-        value.extend_from_slice(&wire_bytes);
-
-        self.store.update(|txn| {
-            let found = index_lookup(&|t, k| txn.get(t, k), &room, &key)?;
-            if let Some((seq, stored)) = found {
-                return if stored == hash {
-                    Ok(AppendOutcome::Duplicate(seq))
-                } else {
-                    Err(PermanentError::Equivocation)
-                };
-            }
-            let seq = next_seq(txn, &room)?;
-            let next = seq.checked_add(1).ok_or(PermanentError::Damaged)?;
-            txn.put(Table::Messages, &message_key(&room, seq), &value)?;
-            txn.put(
-                Table::MessageIndex,
-                &index_key(&room, &key),
-                &index_value(seq, &hash),
-            )?;
-            txn.put(Table::RoomLogs, &room.0, &counter_bytes(next))?;
-            Ok(AppendOutcome::Appended(seq))
-        })
+        self.store.update(|txn| append_in(txn, msg))
     }
 
     pub fn read(

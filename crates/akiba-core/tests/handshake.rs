@@ -470,6 +470,15 @@ fn unusable_contact_cards_are_refused() {
             client_key: lina.reach.to_bytes(),
             ..good
         },
+        // The same key written another way.
+        ContactCard {
+            client_key: {
+                let mut key = good.client_key;
+                key[31] |= 0x80;
+                key
+            },
+            ..good
+        },
     ];
     let mut payloads: Vec<Vec<u8>> = cards.iter().map(|c| c.to_bytes().to_vec()).collect();
     payloads.push(vec![1; 63]);

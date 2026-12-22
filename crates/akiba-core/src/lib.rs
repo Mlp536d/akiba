@@ -7,7 +7,9 @@
 pub mod contacts;
 pub mod framing;
 pub mod handshake;
+pub mod outbox;
 pub mod phrase;
+pub mod session;
 
 use hkdf::Hkdf;
 use sha2::Sha256;

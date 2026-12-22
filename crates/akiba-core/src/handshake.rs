@@ -138,6 +138,8 @@ impl fmt::Debug for NewContact {
     }
 }
 
+// Kept unboxed: handled one at a time.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug)]
 pub enum Event {
     /// To compare with the other person, before `confirm` or `reject`. Show the

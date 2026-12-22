@@ -128,7 +128,8 @@ impl fmt::Debug for OnionAddress {
 }
 
 /// The x25519 secret a client uses to reach a restricted onion service.
-pub struct ClientAuthSecret(curve25519::StaticSecret);
+/// Boxed: moving it (in a growing list of contacts) leaves no copy behind.
+pub struct ClientAuthSecret(Box<curve25519::StaticSecret>);
 
 impl ClientAuthSecret {
     pub fn generate() -> ClientAuthSecret {
@@ -136,7 +137,7 @@ impl ClientAuthSecret {
     }
 
     pub fn from_bytes(bytes: &[u8; 32]) -> ClientAuthSecret {
-        ClientAuthSecret(curve25519::StaticSecret::from(*bytes))
+        ClientAuthSecret(Box::new(curve25519::StaticSecret::from(*bytes)))
     }
 
     pub fn to_bytes(&self) -> Zeroizing<[u8; 32]> {
@@ -144,7 +145,7 @@ impl ClientAuthSecret {
     }
 
     pub fn public(&self) -> ClientAuthPublic {
-        ClientAuthPublic(curve25519::PublicKey::from(&self.0).to_bytes())
+        ClientAuthPublic(curve25519::PublicKey::from(&*self.0).to_bytes())
     }
 
     #[allow(dead_code)]
@@ -165,8 +166,12 @@ pub struct ClientAuthPublic([u8; 32]);
 
 impl ClientAuthPublic {
     /// A key received from someone else. Refuses low-order points: an exchange
-    /// with one gives a result anyone can compute.
+    /// with one gives a result anyone can compute. Refuses a set top bit, which
+    /// X25519 ignores: it would be a second way to write the same key.
     pub fn from_untrusted(bytes: &[u8; 32]) -> Result<ClientAuthPublic, AddressError> {
+        if bytes[31] & 0x80 != 0 {
+            return Err(AddressError::Invalid);
+        }
         let shared = curve25519::StaticSecret::from([1; 32])
             .diffie_hellman(&curve25519::PublicKey::from(*bytes));
         if !shared.was_contributory() {

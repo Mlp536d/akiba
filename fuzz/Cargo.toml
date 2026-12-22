@@ -37,3 +37,17 @@ path = "fuzz_targets/phrase_frame.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "session_frame"
+path = "fuzz_targets/session_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dm_payload"
+path = "fuzz_targets/dm_payload.rs"
+test = false
+doc = false
+bench = false

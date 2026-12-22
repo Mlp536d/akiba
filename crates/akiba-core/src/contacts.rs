@@ -117,6 +117,51 @@ impl Contact {
     }
 }
 
+/// Beside the group's own record, whose key is the room alone.
+fn renewal_key(room: &RoomId) -> [u8; 40] {
+    let mut key = [0; 40];
+    key[..32].copy_from_slice(&room.0);
+    key[32..].copy_from_slice(b"/renewed");
+    key
+}
+
+/// When the conversation's keys last changed.
+pub(crate) fn put_renewal(
+    txn: &mut StoreTxn<'_>,
+    room: &RoomId,
+    at: Timestamp,
+) -> Result<(), StoreError> {
+    txn.put(Table::MlsState, &renewal_key(room), &at.0.to_be_bytes())
+}
+
+pub(crate) fn last_renewal(
+    store: &EncryptedStore,
+    room: &RoomId,
+) -> Result<Timestamp, ContactError> {
+    let record = store
+        .get(Table::MlsState, &renewal_key(room))?
+        .ok_or(ContactError::Damaged)?;
+    let at = record
+        .as_slice()
+        .try_into()
+        .map_err(|_| ContactError::Damaged)?;
+    Ok(Timestamp(u64::from_be_bytes(at)))
+}
+
+/// Whether `id` is still a contact with these keys (its own, and the one we
+/// reach it with), which change with every exchange.
+pub(crate) fn is_current(
+    txn: &StoreTxn<'_>,
+    id: &PublicIdentity,
+    (their_key, reach_key): &(ClientAuthPublic, ClientAuthPublic),
+) -> Result<bool, ContactError> {
+    let Some(record) = txn.get(Table::Contacts, &id.to_bytes())? else {
+        return Ok(false);
+    };
+    let contact = Contact::parse(*id, &record).ok_or(ContactError::Damaged)?;
+    Ok(contact.their_key == *their_key && contact.reach_key.public() == *reach_key)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Upsert {
     Added,
@@ -222,6 +267,7 @@ impl ContactBook {
                 put_index(txn, ids.chain([&contact.identity]))?;
             }
             new.group.save(txn)?;
+            put_renewal(txn, &contact.room, now)?;
             Ok::<_, ContactError>(())
         })?;
         Ok(match position {
@@ -253,6 +299,7 @@ impl ContactBook {
             let key = id.to_bytes();
             txn.delete(Table::Contacts, &key)?;
             txn.delete(Table::MlsState, &room.0)?;
+            txn.delete(Table::MlsState, &renewal_key(&room))?;
             txn.delete(Table::Outbox, &key)?;
             let ids = self.contacts.iter().map(|c| &c.identity);
             put_index(txn, ids.filter(|other| *other != id))

@@ -61,7 +61,7 @@ impl MessageId {
 
 /// Deduplication key of a message: two messages with the same key and different
 /// content are an equivocation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct MessageKey {
     pub author: PublicIdentity,
     pub id: MessageId,
@@ -217,7 +217,7 @@ impl SignedMessage {
 }
 
 /// Serde support for a fixed 64-byte array (no length prefix on the wire).
-mod sig_bytes {
+pub(crate) mod sig_bytes {
     use super::*;
 
     pub fn serialize<S: Serializer>(sig: &[u8; 64], serializer: S) -> Result<S::Ok, S::Error> {
