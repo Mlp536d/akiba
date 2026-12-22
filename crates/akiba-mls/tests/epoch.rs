@@ -42,6 +42,7 @@ fn coordinators() -> (EpochCoordinator, EpochCoordinator) {
 
 fn sync(epoch: u64, last: Option<u8>, pending: Option<u8>) -> SyncState {
     SyncState {
+        group: [0; 32],
         epoch,
         last_hash: last.map(|b| [b; 32]),
         pending: pending.map(|b| [b; 32]),
@@ -198,6 +199,7 @@ fn lost_ack_is_recovered_by_sync() {
     assert_eq!(
         mine,
         SyncState {
+            group: kenji_group.group_id(),
             epoch: own.epoch,
             last_hash: None,
             pending: Some(own.hash),
@@ -206,6 +208,7 @@ fn lost_ack_is_recovered_by_sync() {
     assert_eq!(
         theirs,
         SyncState {
+            group: kenji_group.group_id(),
             epoch: own.epoch + 1,
             last_hash: Some(own.hash),
             pending: None,
@@ -343,4 +346,41 @@ fn renewal_is_due_after_6h() {
     assert!(renewal_due(start, at(10 * six_hours)));
     // A clock set back: renew rather than wait for it to catch up.
     assert!(renewal_due(start, Timestamp(start.0 - 1)));
+}
+
+#[test]
+fn different_groups_are_recreated_even_with_equal_epochs() {
+    // A recreation left half-done: both sides hold a fresh, but different, group.
+    let mine = sync(1, None, None);
+    let theirs = SyncState {
+        group: [1; 32],
+        ..sync(1, None, None)
+    };
+    let (mut kenji, mut lina) = coordinators();
+    assert_eq!(
+        initiators(
+            &kenji.on_peer_sync(mine, theirs),
+            &lina.on_peer_sync(theirs, mine)
+        ),
+        (true, false)
+    );
+    // Not even when the hashes would allow a merge.
+    let mine = sync(1, None, Some(2));
+    let theirs = SyncState {
+        group: [1; 32],
+        ..sync(2, Some(2), None)
+    };
+    assert_eq!(
+        kenji.on_peer_sync(mine, theirs),
+        vec![Recreate { initiator: true }]
+    );
+}
+
+#[test]
+fn side_ahead_retries_its_own_pending_commit() {
+    // lina merged kenji's commit, then renewed; kenji has yet to merge his.
+    let (mut kenji, mut lina) = coordinators();
+    let (k, l) = (sync(4, Some(1), Some(2)), sync(5, Some(2), Some(3)));
+    assert_eq!(kenji.on_peer_sync(k, l), vec![MergeOwn]);
+    assert_eq!(lina.on_peer_sync(l, k), vec![ClearOwn, RetryRenewal]);
 }

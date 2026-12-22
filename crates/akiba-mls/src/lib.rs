@@ -54,7 +54,7 @@ pub enum MlsError {
     /// Bytes that are not the MLS message expected here.
     #[error("malformed MLS message")]
     Malformed,
-    /// A handshake message or commit of another epoch (a late copy).
+    /// A handshake message or commit of another epoch (a late copy) or group.
     #[error("MLS message of another epoch")]
     WrongEpoch,
     /// No own commit is pending.

@@ -24,6 +24,9 @@ pub const RENEW_AFTER: Duration = Duration::from_secs(6 * 60 * 60);
 /// What a side tells the other when a session opens.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SyncState {
+    /// Group id: two sides in different groups (a recreation left half-done)
+    /// can otherwise report the same state.
+    pub group: [u8; 32],
     pub epoch: u64,
     pub last_hash: Option<[u8; 32]>,
     pub pending: Option<[u8; 32]>,
@@ -186,6 +189,7 @@ impl EpochCoordinator {
     /// This side's state, as sent in `Sync`.
     pub fn local_sync(&self, group: &DmGroup) -> SyncState {
         SyncState {
+            group: group.group_id(),
             epoch: group.epoch(),
             last_hash: group.last_commit_hash(),
             pending: group.pending_commit_hash(),
@@ -198,7 +202,9 @@ impl EpochCoordinator {
         self.window = None;
         let smaller = self.pair.me.to_bytes() < self.pair.peer.to_bytes();
         let recreate = vec![EpochAction::Recreate { initiator: smaller }];
-        let actions = if theirs.epoch == mine.epoch {
+        let actions = if theirs.group != mine.group {
+            recreate
+        } else if theirs.epoch == mine.epoch {
             if mine.last_hash != theirs.last_hash {
                 recreate
             } else {
@@ -221,9 +227,14 @@ impl EpochCoordinator {
                 recreate
             }
         } else if theirs.epoch.checked_add(1) == Some(mine.epoch) {
-            // The mirror case: the peer will merge its own commit.
+            // The mirror case: the peer will merge its own commit. An own commit
+            // of the current epoch was lost on it: clear and retry.
             if theirs.pending.is_some() && theirs.pending == mine.last_hash {
-                Vec::new()
+                if mine.pending.is_some() {
+                    vec![EpochAction::ClearOwn, EpochAction::RetryRenewal]
+                } else {
+                    Vec::new()
+                }
             } else {
                 recreate
             }

@@ -4,7 +4,9 @@ use std::cell::RefCell;
 
 use akiba_mls::checks::{Refusal, check_key_package};
 use akiba_mls::dm::{DmGroup, MAX_PAST_EPOCHS, Opened, PADDING_SIZE};
-use akiba_mls::{CIPHERSUITE, MlsError, Provider, XWING_PUBLIC_KEY_LEN};
+use akiba_mls::{
+    CIPHERSUITE, IdentitySigner, MlsError, Provider, XWING_PUBLIC_KEY_LEN, credential,
+};
 use akiba_proto::identity::{Identity, PublicIdentity};
 use akiba_proto::message::RoomId;
 use akiba_store::kdf::KdfParams;
@@ -373,4 +375,62 @@ fn open_never_panics() {
             },
         )
         .unwrap();
+}
+
+#[test]
+fn welcome_with_another_group_id_length_is_refused() {
+    let lina = Identity::generate();
+    for len in [0usize, 31, 64] {
+        let (pending, key_package) = DmGroup::start_join(&lina).unwrap();
+        let kenji = Identity::generate();
+        let provider = Provider::new().unwrap();
+        let signer = IdentitySigner::new(&kenji);
+        let mut group = MlsGroup::builder()
+            .with_group_id(GroupId::from_slice(&vec![1; len]))
+            .ciphersuite(CIPHERSUITE)
+            .with_wire_format_policy(PURE_CIPHERTEXT_WIRE_FORMAT_POLICY)
+            .use_ratchet_tree_extension(true)
+            .build(&provider, &signer, credential(&kenji.public()))
+            .unwrap();
+        let key_package = KeyPackageIn::tls_deserialize_exact(key_package.as_slice())
+            .unwrap()
+            .validate(provider.crypto(), ProtocolVersion::Mls10)
+            .unwrap();
+        let (_, welcome, _) = group
+            .add_members(&provider, &signer, &[key_package])
+            .unwrap();
+        let welcome = welcome.tls_serialize_detached().unwrap();
+        assert!(
+            matches!(
+                pending.finish(&lina, &welcome, kenji.public()),
+                Err(MlsError::Malformed)
+            ),
+            "len = {len}"
+        );
+    }
+}
+
+#[test]
+fn commit_of_a_recreated_group_is_not_merged() {
+    let kenji = Identity::generate();
+    let lina = Identity::generate();
+    let pair = || {
+        let (pending, key_package) = DmGroup::start_join(&lina).unwrap();
+        let (k, welcome) = DmGroup::create(&kenji, &key_package, None).unwrap();
+        (k, pending.finish(&lina, &welcome, kenji.public()).unwrap())
+    };
+    let (mut old_kenji, mut old_lina) = pair();
+    let (_new_kenji, mut new_lina) = pair();
+    assert_eq!(old_lina.key(), new_lina.key());
+    assert_eq!(old_lina.epoch(), new_lina.epoch());
+    assert_ne!(old_lina.group_id(), new_lina.group_id());
+    let own = old_kenji.self_update(&kenji).unwrap();
+    let Opened::Commit(incoming) = old_lina.open(&own.bytes).unwrap() else {
+        panic!("expected a commit");
+    };
+    assert!(matches!(
+        new_lina.merge_incoming(incoming),
+        Err(MlsError::WrongEpoch)
+    ));
+    assert!(!new_lina.is_broken());
 }

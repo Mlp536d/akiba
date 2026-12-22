@@ -127,7 +127,7 @@ impl PendingJoin {
                 peer: expected_peer,
             };
             check_group(&group, &pair)?;
-            Ok(DmGroup::new(self.provider, group, pair))
+            DmGroup::new(self.provider, group, pair)
         })
     }
 }
@@ -137,7 +137,7 @@ pub struct IncomingCommit {
     staged: Box<StagedCommit>,
     epoch: u64,
     hash: [u8; 32],
-    key: [u8; 32],
+    group_id: [u8; GROUP_ID_LEN],
 }
 
 impl IncomingCommit {
@@ -195,6 +195,7 @@ impl fmt::Debug for Opened {
 pub struct DmGroup {
     provider: Provider,
     group: MlsGroup,
+    group_id: [u8; GROUP_ID_LEN],
     pair: DmPair,
     key: [u8; 32],
     last_commit_hash: Option<[u8; 32]>,
@@ -213,8 +214,15 @@ impl fmt::Debug for DmGroup {
 }
 
 impl DmGroup {
-    fn new(provider: Provider, group: MlsGroup, pair: DmPair) -> DmGroup {
-        DmGroup {
+    /// Refuses a group id that is not 32 bytes (a peer chooses it in a Welcome).
+    fn new(provider: Provider, group: MlsGroup, pair: DmPair) -> Result<DmGroup, MlsError> {
+        let group_id = group
+            .group_id()
+            .as_slice()
+            .try_into()
+            .map_err(|_| MlsError::Malformed)?;
+        Ok(DmGroup {
+            group_id,
             provider,
             group,
             key: RoomId::direct(&pair.me, &pair.peer).0,
@@ -224,7 +232,7 @@ impl DmGroup {
             broken: false,
             #[cfg(feature = "test-hooks")]
             panic_next: false,
-        }
+        })
     }
 
     /// A fresh KeyPackage of `me`, as TLS bytes for the peer.
@@ -297,7 +305,7 @@ impl DmGroup {
             };
             check_group(&group, &pair)?;
             let welcome = encode(&welcome)?;
-            Ok((DmGroup::new(provider, group, pair), welcome))
+            Ok((DmGroup::new(provider, group, pair)?, welcome))
         })
     }
 
@@ -402,7 +410,7 @@ impl DmGroup {
                     staged,
                     epoch: epoch.as_u64(),
                     hash: sha256(bytes),
-                    key: self.key,
+                    group_id: self.group_id,
                 }))
             }
             // A content kind behind an OpenMLS feature, or added later.
@@ -444,7 +452,7 @@ impl DmGroup {
     /// an own pending commit is dropped.
     pub fn merge_incoming(&mut self, commit: IncomingCommit) -> Result<(), MlsError> {
         self.run(|g| {
-            if commit.key != g.key || commit.epoch != g.group.epoch().as_u64() {
+            if commit.group_id != g.group_id || commit.epoch != g.group.epoch().as_u64() {
                 return Err(MlsError::WrongEpoch);
             }
             g.group
@@ -465,6 +473,11 @@ impl DmGroup {
             g.own_pending = None;
             Ok(())
         })
+    }
+
+    /// Random per group: a recreated group has another one.
+    pub fn group_id(&self) -> [u8; GROUP_ID_LEN] {
+        self.group_id
     }
 
     pub fn epoch(&self) -> u64 {
@@ -520,7 +533,7 @@ impl DmGroup {
             RECORD_VERSION,
             self.pair.me.to_bytes(),
             self.pair.peer.to_bytes(),
-            self.group.group_id().as_slice(),
+            &self.group_id,
             self.last_commit_hash,
             self.own_pending,
             &storage,
@@ -560,7 +573,7 @@ impl DmGroup {
             if own_pending.is_some() != group.pending_commit().is_some() {
                 return Err(MlsError::Damaged);
             }
-            let mut dm = DmGroup::new(provider, group, pair);
+            let mut dm = DmGroup::new(provider, group, pair).map_err(|_| MlsError::Damaged)?;
             dm.last_commit_hash = last_commit_hash;
             dm.own_pending = own_pending;
             Ok(Some(dm))

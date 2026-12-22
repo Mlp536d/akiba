@@ -258,7 +258,8 @@ pub fn check_dm_commit(
     let tree = staged
         .export_ratchet_tree(crypto, group.export_ratchet_tree())
         .map_err(|e| MlsError::openmls(&e))?
-        .ok_or(MlsError::Broken)?;
+        // No tree: the commit removes this member.
+        .ok_or(Refusal::Unsupported(ProposalKind::Remove))?;
     let identities = check_tree(&TreeView::from_tree(&tree)?)?;
     check_dm_members(&identities, pair)?;
     Ok(())
