@@ -15,7 +15,7 @@ La crate `akiba-policy` n'a aucune dépendance : ses tests lisent les fichiers d
 | postcard | Format binaire des messages | Format binaire strict et borné, sans auto-description (conception 6.1) ; fonctionnalités par défaut désactivées pour éviter `heapless` (avis cargo audit) | - |
 | proptest | Tests par propriétés (développement) | Vérifie que le décodage ne panique sur aucune entrée ; dépendance de développement seulement | - |
 | argon2 | Dérivation de la clé du profil (Argon2id) | Bibliothèque RustCrypto, Argon2id version 0x13 ; fonctionnalités par défaut désactivées (pas de format PHC), `zeroize` activée : la crate efface le hachage initial et le hachage final ; la mémoire de travail (blocs dérivés du mot de passe) est un tampon `Zeroizing` appartenant à `derive_master_key`, effacé à sa destruction | 0009 |
-| hkdf | Sous-clés du profil (HKDF-SHA256) | Bibliothèque RustCrypto, une sous-clé par usage (chiffrement, index) | 0009 |
+| hkdf | Sous-clés du profil et de la phrase de contact (HKDF-SHA256) | Bibliothèque RustCrypto, une sous-clé par usage (chiffrement, index ; adresse, autorisation, poignée de main, code) | 0009, 0011 |
 | hmac | Clés d'enregistrement (HMAC-SHA256) | Bibliothèque RustCrypto, identifiants illisibles dans le fichier ; `zeroize` activée | 0009 |
 | chacha20poly1305 | Chiffrement des enregistrements (XChaCha20-Poly1305) | Bibliothèque RustCrypto (audit NCC Group de 2020 sur la version de l'époque), nonce aléatoire de 24 octets ; `zeroize` activée | 0009 |
 | redb | Base locale du profil | Base clé-valeur embarquée en Rust pur, transactionnelle ; voit des clés opaques et des valeurs scellées dans la table `r`, plus la table `meta` en clair (version, sel, coûts de dérivation, enregistrement de contrôle scellé) | 0009 |
@@ -29,3 +29,9 @@ La crate `akiba-policy` n'a aucune dépendance : ses tests lisent les fichiers d
 | tor-hscrypto | Clés et adresses des services onion | Crate du projet arti : même dérivation et même format d'adresse que le client Tor utilisé, rien de réécrit | 0002, 0011 |
 | tor-llcrypto | Clés Ed25519 et X25519 au format d'arti | Crate du projet arti, enveloppe de dalek ; tire `rsa` (RUSTSEC-2023-0071, avis ignoré : arti ne fait que vérifier des signatures RSA de relais, l'attaque vise les opérations sur la clé privée), inscrit `crypto-bigint` 0.5.5 dans `Cargo.lock` sans jamais la compiler (RUSTSEC-2026-0387, avis ignoré avec l'accord du porteur du 22/12/2026, à revérifier à chaque montée de version d'arti), et tire `humantime`, `paste`, non maintenues (RUSTSEC-2026-0542, RUSTSEC-2024-0436), simples avertissements | 0002, 0011 |
 | safelog | Affichage explicite d'une adresse onion complète | Crate du projet arti, déjà tirée par tor-hscrypto : seul moyen d'accéder au format complet, arti masquant les adresses par défaut | 0002 |
+
+## Données embarquées
+
+| Donnée | Rôle | Justification | Licence |
+|---|---|---|---|
+| Liste de mots de l'EFF (7 776 mots) | Phrases de contact de six mots | Liste publique conçue pour être lue et dictée sans erreur, 77 bits pour six mots ; SHA-256 figé par un test, détails dans `crates/akiba-core/data/README.md` | CC BY 4.0, attribution dans la fenêtre « À propos » |

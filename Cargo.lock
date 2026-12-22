@@ -48,6 +48,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "akiba-core"
+version = "0.1.0"
+dependencies = [
+ "akiba-store",
+ "akiba-tor",
+ "getrandom 0.4.4",
+ "hkdf",
+ "sha2 0.11.3",
+ "thiserror",
+ "zeroize",
+]
+
+[[package]]
 name = "akiba-messages"
 version = "0.1.0"
 dependencies = [

@@ -64,7 +64,7 @@
 | Action du porteur | Bloque | Si elle manque |
 |---|---|---|
 | Choisir la version d'OpenMLS si la 0.10 n'est pas sortie en stable (épingler la RC, ou rester en 0.9.2 avec les avis justifiés et la garde contre les paniques) | Tâche 7 | S'arrêter et demander, ne rien supposer |
-| Accord pour télécharger la grande liste de l'EFF (eff.org, licence CC BY 3.0 US, empreinte SHA-256 notée) | Tâche 14 | S'arrêter et demander |
+| Accord pour télécharger la grande liste de l'EFF (eff.org, licence CC BY 4.0, empreinte SHA-256 notée) | Tâche 14 | S'arrêter et demander |
 | Capture pktmon dans un shell administrateur (spike Tor, étape 5) | Tâche 12 | Faire les tâches 13 à 18 sur le transport en mémoire, la 12 attend |
 | Accord pour pousser et lancer le workflow manuel des tests réels sur Linux et macOS | Fin de la tâche 12, tâche 21 | Noter que seuls les résultats Windows existent |
 | Récupérer lyrebird (obfs4, Snowflake) et les lignes de ponts officielles du Tor Project | Tâche 19 (étape 4 et tests ignorés) | Le reste de la tâche 19 se fait ; sans les lignes officielles, `builtin` reste vide et seuls les ponts collés marchent |
@@ -606,7 +606,7 @@ proptest! { #[test] fn open_never_panics(bytes in vec(any::<u8>(), 0..4096)) }
 **Revue sécurité.** **Prérequis porteur : accord pour la liste de l'EFF.**
 
 **Fichiers :**
-- Créer : `crates/akiba-core/{Cargo.toml, src/lib.rs, src/phrase.rs, data/eff_large_wordlist.txt, data/README.md}` (source, date, licence CC BY 3.0 US, SHA-256)
+- Créer : `crates/akiba-core/{Cargo.toml, src/lib.rs, src/phrase.rs, data/eff_large_wordlist.txt, data/README.md}` (source, date, licence CC BY 4.0, SHA-256)
 - Test : `crates/akiba-core/tests/phrase.rs`
 
 **Interfaces :**
