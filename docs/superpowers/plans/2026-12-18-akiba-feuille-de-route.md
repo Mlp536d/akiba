@@ -8,9 +8,9 @@ La conception couvre plusieurs sous-systèmes indépendants (Tor, crypto de grou
 
 | Plan | Phase | Contenu | Dépend de | État |
 |---|---|---|---|---|
-| [0 - Spikes](2026-12-18-akiba-plan-0-spikes.md) | 0 | Tor (arti), MLS X-Wing, interface Slint | - | Exécuté le 19/12/2026 (sous Windows), en attente de fusion |
+| [0 - Spikes](2026-12-18-akiba-plan-0-spikes.md) | 0 | Tor (arti), MLS X-Wing, interface Slint | - | Exécuté le 19/12/2026 (sous Windows), fusionné |
 | [1 - Socle](2026-12-18-akiba-plan-1-socle.md) | 1 | Workspace, CI, identité, format des messages, base chiffrée, profil, éphémère 12 h, journal permanent | - | Exécuté, fusionné le 19/12/2026 |
-| [2 - Contacts](2026-12-19-akiba-plan-2-contacts.md) | 2 | Abstraction Tor, services onion, phrase de contact, conversations privées, premiers écrans | 0 (Tor, MLS, liste de vérifications Slint du porteur), 1 | Rédigé et validé le 19/12/2026, à exécuter |
+| [2 - Contacts](2026-12-19-akiba-plan-2-contacts.md) | 2 | Abstraction Tor, services onion, phrase de contact, conversations privées, premiers écrans | 0 (Tor, MLS, liste de vérifications Slint du porteur), 1 | Exécuté le 23/12/2026 sous Windows, sauf une partie de la tâche 19 (ponts), en attente de fusion |
 | 3 - Salons privés | 3 | Rôles, invitations, sanctions, réglages du owner, ordre des validations MLS | 2 | À rédiger |
 | 4 - Mesh | 4 | Gossip, vérifications avant relais, rattrapage, banc simulé | 3 | À rédiger |
 | 5 - Lobby et salons publics | 5 | Amorçage, clé du owner du lobby, annuaire, preuves de travail, demandes de contact | 4 | À rédiger |
@@ -27,6 +27,8 @@ La conception couvre plusieurs sous-systèmes indépendants (Tor, crypto de grou
 - Si un spike échoue sur une brique, seule cette brique passe au plan B (conception, section 4), et l'ADR concerné est mis à jour avant la rédaction du plan suivant.
 
 ## Contraintes reportées du plan 0
+
+Les lignes « Plan 2 » de cette section et de la suivante sont faites, sauf mention contraire : le tableau en fin de [plan 2](2026-12-19-akiba-plan-2-contacts.md) donne la tâche et le test de chacune. Ce qui manque est repris dans « Contraintes reportées du plan 2 ».
 
 Sources : rapports de spike [Tor](../../spikes/tor.md), [MLS](../../spikes/mls.md) et [interface](../../spikes/interface.md), ADR 0002, 0003, 0007, 0008 et 0011.
 
@@ -67,3 +69,42 @@ Sources : rapports de spike [Tor](../../spikes/tor.md), [MLS](../../spikes/mls.m
 - **Plan 2 : cargo-fuzz sur chaque parseur réseau** ; vecteurs de test fixes pour les octets signés ; tests de falsification (identifiant, échange Text/Action, bit de signature).
 - **Avant le premier plan d'interface : nettoyage du contrat d'erreurs** (échec d'authentification d'un enregistrement après déverrouillage : Damaged dans Profile et PermanentLog ; échec du générateur aléatoire distinct d'un échec de déchiffrement ; manque de mémoire d'Argon2 en Io ; `open` vérifie que la table `r` existe ; `try_exists` au lieu de `exists` ; erreurs de `create` distinguables).
 - **Avant le premier vrai profil : normalisation Unicode du mot de passe (NFC) avant Argon2id ; droits 0700 sur le dossier du profil sous Unix ; suppression d'un `profile.redb` à moitié créé si `create` échoue ; décider d'envelopper ou non une clé de données aléatoire sous la clé du mot de passe.**
+
+## Contraintes reportées du plan 2
+
+### À finir pour clore la phase 2
+
+- **Ponts (tâche 19)** : récupérer lyrebird et les lignes officielles du Tor Project (action du porteur), remplir `bridges::builtin`, lancer `bootstrap_through_obfs4` et `bootstrap_through_snowflake`, mesurer les destinations réseau, noter le tout dans `docs/spikes/tor.md` et l'ADR 0002. Vérifier que lyrebird n'ouvre pas de console sous Windows.
+- **Linux et macOS** : lancer `tor.yml` (accord du porteur), puis voir l'interface dans une vraie fenêtre, avec un lecteur d'écran.
+- **Capture réseau** à refaire sur l'application (celle du 23/12/2026 porte sur le spike, avec un autre moteur TLS).
+
+### Décisions du porteur
+
+- **Tor est essayé directement avant toute proposition de pont.** Pour une personne dont le réseau ne doit pas voir Tor, c'est trop tard. À trancher avant de donner l'application à quelqu'un dans ce cas : demander avant la première connexion, ou garder le comportement actuel.
+- **Messages permanents d'un contact supprimé** : ils restent sur le disque, chiffrés, et la question posée à la suppression le dit. Les effacer ou non.
+- **Place prise par un contact** : rien ne limite le volume des messages permanents reçus, seulement leur débit (environ 4 Go par jour au pire, avec un logiciel modifié), et rien n'efface une conversation. Ajouter « effacer la conversation », une limite par contact, ou les deux. À faire avant les salons.
+- **Changement de mot de passe** : la clé de données reste la même (limite connue de l'ADR 0009). Prévoir ou non une nouvelle clé, avec rechiffrement de toute la base.
+- **Départage à 2** : attendre l'accusé de réception du perdant avant d'appliquer le commit gagnant éviterait une recréation du groupe dans un cas rare de coupure. Cela change une règle de l'ADR 0003.
+
+### Plan 3
+
+- **Phrase de salon : les deux personnes confirment**, comme pour la phrase de contact (décision 9 du plan 2). La conception (5.3) et la maquette 2 ne font confirmer que celui qui a émis la phrase : à corriger en rédigeant le plan 3.
+- **Répartition des clés sur plusieurs services privés**, par l'application (149 contacts et co-membres au plus par service aujourd'hui, refus au-delà).
+- **Contrôle d'unicité à l'ajout** : ses deux moitiés (identité dans la table des rôles, identité dans le groupe) à tester séparément.
+- **Supprimer pour tout le monde un message permanent**, conversations privées comprises : `PermanentLog::delete_for_everyone` existe, mais aucun message du protocole ni bouton ne s'en sert.
+- **Premiers messages après un échange** : ils arrivent au bout d'environ 2 min (publication du service, puis attente de 2 min après un appel refusé). Rappeler plus tôt un contact tout neuf.
+- **Session morte sans message en attente** : elle n'est remarquée que par le transport ou à la connexion suivante (pas de ping), « online » peut rester affiché trop longtemps.
+- **Historique** : seuls les 200 derniers messages permanents de chaque contact sont envoyés à l'ouverture (une ligne en haut de la conversation dit qu'il en reste) ; ajouter une commande pour lire plus loin.
+- **Remarques mineures de la revue finale du plan 2** : phrase expirée encore affichée si l'heure du PC recule pendant l'heure de validité ; échange refusé avec un contact déjà connu quand la liste est pleine (149), alors qu'il ne prend pas de place ; dire, quand un échange avec un contact déjà lié est coupé, qu'il faut une nouvelle phrase ; `Outbox::delivered` ouvre une écriture même si rien n'attend ; un contact au logiciel modifié peut remplacer à l'écran le texte de son propre message ; un test du dépôt qui interdirait tout appel réseau hors d'`akiba-tor`.
+- **Noms trompeurs** : `Nick::parse` accepte des lettres invisibles ou qui se ressemblent d'un alphabet à l'autre (U+3164, cyrillique). L'empreinte est toujours affichée dans l'en-tête et à l'étape du code, mais la colonne de gauche peut tromper. À régler avant les salons.
+- **Limites acceptées à revoir avec les salons** : un contact qui envoie sans cesse des commits en avance retarde nos propres renouvellements ; une personne qui a la phrase peut occuper les 4 places d'appel sans la consommer ; les éphémères d'un contact supprimé restent en mémoire jusqu'à leur expiration (12 h).
+
+### Plan 8 (finitions de l'interface) et plan 9 (livraison)
+
+- **Plan 8** : les lignes d'une longue conversation sont reconstruites chaque seconde, à mesurer sur des milliers de messages ; une conversation ouverte compte comme lue même si la fenêtre est réduite ; à voir dans la vraie fenêtre, car seulement testé : codes différents, interruption, `/msg`, `/nick`, « Copy », avertissement Snowflake.
+- **Plan 9** : les installateurs livrent `OFL.txt` (JetBrains Mono) et lyrebird à côté de l'exécutable.
+
+### À chaque mise à jour de dépendance
+
+- **OpenMLS** : passer de la version candidate 0.10.0-rc.3 à la 0.10 stable dès sa sortie (ADR 0008).
+- **arti** : repasser les tests du transport, et revoir les avis ignorés RUSTSEC-2023-0071 (`rsa`) et RUSTSEC-2026-0387 (`crypto-bigint`, jamais compilé). Les clés des services temporaires finis restent dans la mémoire d'arti jusqu'à la fermeture.

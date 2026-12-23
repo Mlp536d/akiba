@@ -19,14 +19,14 @@ Plan 0 exécuté le 19/12/2026, sous Windows seulement. Ce qui reste est repris 
   - [ ] la même chose sous macOS et Linux ;
   - [x] « restricted discovery » : fonctionnement et nombre maximal de clés autorisées (365 avec 3 points d'introduction, plafond retenu de 150) ;
   - [x] vanguards (mode « lite » fixé dans la configuration) ;
-  - [ ] ponts avec lyrebird : en attente de l'accord du porteur pour récupérer lyrebird ;
+  - [ ] ponts avec lyrebird : en attente de lyrebird et des lignes de ponts officielles, à récupérer par le porteur (le code du plan 2 est prêt, voir la phase 2) ;
   - [x] latence, débit, fiabilité au démarrage et aux redémarrages, 100 connexions onion simultanées tenues ;
   - [x] capture réseau complète par pktmon (23/12/2026) : aucune requête DNS, uniquement des relais Tor ; à refaire sur l'application ;
   - [x] `tor-interface` évalué et écarté : trait maison.
 - [x] **Spike MLS** (ADR 0003, 0008, [rapport](spikes/mls.md)) : groupe de 3 avec OpenMLS et la suite X-Wing. Création, ajout, retrait, renouvellement des clés, validations simultanées, validation par un simple membre.
 - [ ] **Spike interface Slint** (ADR 0007, [rapport](spikes/interface.md)) :
   - [x] sous Windows : BM Biscuit nette à 27, 36, 45 et 54 px (avec une taille calée sur le facteur d'échelle), liste de 10 000 messages, paliers selon la largeur, saisie avec accents et copie de texte par programme, accessibilité au clavier et dans UI Automation, exécutable Windows ;
-  - [ ] liste de vérifications du porteur (presse-papiers du système, Narrateur, touches mortes, IME japonais, vrai réglage d'échelle, fluidité perçue), qui conditionne le premier écran du plan 2 ;
+  - [x] liste de vérifications du porteur (presse-papiers du système, Narrateur, touches mortes, IME japonais, vrai réglage d'échelle, fluidité perçue) : les 9 points validés le 23/12/2026 ;
   - [ ] macOS et Linux, installateurs et paquets.
 - [x] **Spike stockage** (ADR 0009) : intégré au plan 1 (tâches 4 et 5), où la base chiffrée est construite pour de vrai avec les mêmes tests.
 
@@ -38,9 +38,16 @@ Plan 0 exécuté le 19/12/2026, sous Windows seulement. Ce qui reste est repris 
 
 ## Phase 2 - Contacts et conversations privées
 
-- [ ] Contact par phrase code : 6 mots, Argon2id, service onion temporaire, code de vérification, usage unique, expiration, annulation
-- [ ] Service onion privé avec « restricted discovery », autorisations des contacts
-- [ ] Conversations privées entre deux contacts (MLS à 2), éphémères ou permanentes
+[Plan 2](superpowers/plans/2026-12-19-akiba-plan-2-contacts.md), exécuté du 19 au 23/12/2026, **sauf une partie des ponts** (tâche 19). Essayé dans la vraie application sous Windows seulement : deux profils sur le même PC, par le vrai réseau Tor.
+
+- [x] Contact par phrase code : 6 mots, Argon2id, service onion temporaire, code de vérification, usage unique, expiration, annulation
+- [x] Service onion privé avec « restricted discovery », autorisations des contacts
+- [x] Conversations privées entre deux contacts (MLS à 2), éphémères ou permanentes
+- [x] Premiers écrans : profil, déverrouillage, Tor, contacts, conversations
+- [ ] **Ponts** : les ponts collés par l'utilisateur sont codés et testés avec un faux lyrebird. Il manque lyrebird, les lignes de ponts officielles (aucun pont intégré), les mesures réelles et les deux tests ignorés de `crates/akiba-tor/tests/bridges.rs`
+- [ ] **Linux et macOS** : le code est compilé et testé par la CI, mais les tests sur le vrai réseau (`tor.yml`) n'ont jamais été lancés et l'interface n'y a jamais été vue
+
+Le reste est noté dans la [feuille de route](superpowers/plans/2026-12-18-akiba-feuille-de-route.md) (« Contraintes reportées du plan 2 »).
 
 ## Phase 3 - Salons privés
 

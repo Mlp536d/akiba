@@ -1,7 +1,7 @@
 # 0002 - Transport Tor : arti, derrière une abstraction
 
 - **Date** : 18/12/2026, mise à jour le 19/12/2026 après le spike Tor et le 23/12/2026 (plan 2, tâche 12 : transport arti)
-- **Statut** : acceptée (décision du porteur : approche « tout en Rust »). Le spike de la phase 0 ([rapport](../spikes/tor.md)) confirme l'hébergement onion avec arti **sous Windows** ; Linux et macOS restent à vérifier, comme l'amorçage par les ponts (lyrebird pas encore récupéré). Le Tor en C n'est qu'un plan B si ces vérifications échouent.
+- **Statut** : acceptée (décision du porteur : approche « tout en Rust »). Le spike de la phase 0 ([rapport](../spikes/tor.md)) confirme l'hébergement onion avec arti **sous Windows** ; Linux et macOS restent à vérifier, comme l'amorçage par les ponts (lyrebird et les lignes officielles restent à récupérer par le porteur). Le Tor en C n'est qu'un plan B si ces vérifications échouent.
 
 ## Contexte
 
@@ -36,7 +36,7 @@ Chaque membre est joignable par un service onion, ce qui suppose de **l'héberge
 - Hébergement onion fiable, avec « restricted discovery » : **oui sous Windows** (service joignable, 10 redémarrages sur 10 en moins de 2 min avec un nouveau groupe d'isolation à chaque essai, P50 de 2,7 s au rang le plus proche, « restricted discovery » publiée jusqu'à 365 clés). Linux et macOS : non vérifiés.
 - Latence et débit mesurés : aller-retour de 1 Ko en 241 à 513 ms (P50) et 304 à 549 ms (P95) ; environ 800 Kio/s en envoi et 1 000 Kio/s en réception sur 1 Mo ; démarrage à froid 1,7 à 4,9 s, à chaud 0,76 s.
 - Connexions onion simultanées : 100 flux entrants tenus en même temps par un service.
-- Ponts fonctionnels avec lyrebird : **non vérifié**, en attente de l'accord du porteur pour récupérer lyrebird. Vérifié sans lui le 23/12/2026, avec un faux lyrebird sur la machine : arti le lance, lui confie les ponts des trois sortes, en change en marche, et ne joint alors aucun relais directement. Aucune ligne de pont n'est encore intégrée : seuls les ponts collés sont possibles.
+- Ponts fonctionnels avec lyrebird : **non vérifié** : le porteur doit récupérer lyrebird et les lignes de ponts officielles. Vérifié sans lui le 23/12/2026, avec un faux lyrebird sur la machine : arti le lance, lui confie les ponts des trois sortes, en change en marche, et ne joint alors aucun relais directement. Aucune ligne de pont n'est encore intégrée : seuls les ponts collés sont possibles.
 - Aucune fuite : toutes les connexions observées vont vers des relais Tor, aucun appel au résolveur DNS du système ; confirmé par une capture complète le 23/12/2026 ([rapport](../spikes/tor.md)). À refaire sur l'application.
 
 ## Mesures du transport (Windows, 23/12/2026)

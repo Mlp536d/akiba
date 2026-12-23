@@ -990,7 +990,7 @@ proptest! { #[test] fn dm_payload_decode_never_panics(..) }
 |---|---|---|
 | Nouveau groupe d'isolation par essai, délai par essai | 11, 12 | `every_attempt_uses_a_fresh_isolation_group`, `hanging_attempt_is_cut_at_20s`, `ten_restarts_of_a_restricted_service_reconnect` |
 | 150 clés comptées par l'app, échec silencieux au-delà de 365 | 13, 12, 16 | `cap_counts_the_probe_key`, `full_list_never_reaches_the_transport`, `oversized_descriptor_is_reported`, `the_150th_authorized_key_is_refused_before_any_exchange` |
-| Joignabilité sans `State::Running` | 13 | `reachability_comes_from_the_probe_only`, `reachable_is_reported_before_arti_says_running` |
+| Joignabilité sans `State::Running` | 13, 12 | `reachability_comes_from_the_probe_only`, `reachable_is_reported_by_the_probe` (nom changé en tâche 12 : l'ordre d'arti varie, il n'est pas testé) |
 | Ajout et retrait de clés sur un service en marche, redémarrages face à un service restreint | 12 | `authorized_keys_change_on_a_running_service`, `ten_restarts_of_a_restricted_service_reconnect` |
 | Refus HTTP 400 des HSDirs à 150 clés | 12 | `descriptor_with_150_keys_is_published`, `hsdir_rejects_are_counted` |
 | Avis `rsa` d'arti | 11 | `advisory_ignores_match` |
