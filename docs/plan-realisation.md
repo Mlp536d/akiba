@@ -21,7 +21,7 @@ Plan 0 exécuté le 19/12/2026, sous Windows seulement. Ce qui reste est repris 
   - [x] vanguards (mode « lite » fixé dans la configuration) ;
   - [ ] ponts avec lyrebird : en attente de l'accord du porteur pour récupérer lyrebird ;
   - [x] latence, débit, fiabilité au démarrage et aux redémarrages, 100 connexions onion simultanées tenues ;
-  - [ ] capture réseau complète par pktmon, dans un shell administrateur (relevé des connexions par processus fait, sans fuite vue) ;
+  - [x] capture réseau complète par pktmon (23/12/2026) : aucune requête DNS, uniquement des relais Tor ; à refaire sur l'application ;
   - [x] `tor-interface` évalué et écarté : trait maison.
 - [x] **Spike MLS** (ADR 0003, 0008, [rapport](spikes/mls.md)) : groupe de 3 avec OpenMLS et la suite X-Wing. Création, ajout, retrait, renouvellement des clés, validations simultanées, validation par un simple membre.
 - [ ] **Spike interface Slint** (ADR 0007, [rapport](spikes/interface.md)) :
