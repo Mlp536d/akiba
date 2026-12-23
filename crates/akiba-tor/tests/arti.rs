@@ -3,21 +3,27 @@
 //! What needs no network is tested in `src/arti.rs`.
 
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use akiba_tor::problems::{self, TorProblems};
 use akiba_tor::{
-    ArtiService, ArtiTransport, AuthorizedClients, ClientAuthPublic, ClientAuthSecret, ClientLabel,
-    ConnectError, IsolationToken, MAX_AUTHORIZED_CLIENTS, OnionAddress, OnionIdentity,
+    ArtiService, ArtiStream, ArtiTransport, AuthorizedClients, ClientAuthPublic, ClientAuthSecret,
+    ClientLabel, ConnectError, IsolationToken, MAX_AUTHORIZED_CLIENTS, OnionAddress, OnionIdentity,
     OnionService, Reachability, ReachabilityProbe, RetryPolicy, Transport, connect_with_retry,
     probe_once,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::reload;
 
 fn s(n: u64) -> Duration {
     Duration::from_secs(n)
 }
+
+/// By then a new list is published even if arti lost it: the last repeat comes
+/// after 310 s, then its upload.
+const PUBLISHED: Duration = Duration::from_secs(400);
 
 /// A transport connected to Tor.
 async fn connected(dir: &Path) -> ArtiTransport {
@@ -72,15 +78,23 @@ async fn reach_once_authorized(client: &ArtiTransport, to: &OnionAddress) -> Dur
                 talk(&mut stream).await;
                 return start.elapsed();
             }
-            Err(e) => assert!(start.elapsed() < s(300), "never authorized: {e}"),
+            Err(e) => assert!(start.elapsed() < PUBLISHED, "never authorized: {e}"),
         }
         tokio::time::sleep(s(5)).await;
     }
 }
 
+/// What the service answers. A stalled relay says nothing about it: up to three tries.
 async fn attempt(client: &ArtiTransport, to: &OnionAddress) -> Result<(), ConnectError> {
-    let attempt = client.connect_once(to, IsolationToken::fresh(), s(60));
-    attempt.await.map(drop)
+    let mut answer = Err(ConnectError::Timeout);
+    for _ in 0..3 {
+        let attempt = client.connect_once(to, IsolationToken::fresh(), s(60));
+        answer = attempt.await.map(drop);
+        if answer != Err(ConnectError::Timeout) {
+            break;
+        }
+    }
+    answer
 }
 
 /// `n` keys, the first one with its secret.
@@ -91,12 +105,33 @@ fn keys(n: usize) -> (ClientAuthSecret, Vec<ClientAuthPublic>) {
     (first, all)
 }
 
-/// Reads arti's logs for the whole process: one test per process, or one after
-/// the other.
+/// Reads arti's logs for the whole process, from now on and for the last caller
+/// only: one test after the other.
 fn watch_problems() -> TorProblems {
-    let (layer, problems) = problems::layer();
-    let _ = tracing::subscriber::set_global_default(tracing_subscriber::registry().with(layer));
-    problems
+    static WATCH: OnceLock<Box<dyn Fn() -> TorProblems + Send + Sync>> = OnceLock::new();
+    // A subscriber is installed once: its layer is replaced for each test.
+    let watch = WATCH.get_or_init(|| {
+        let (layer, handle) = reload::Layer::new(problems::layer().0);
+        let subscriber = tracing_subscriber::registry().with(layer);
+        tracing::subscriber::set_global_default(subscriber).unwrap();
+        Box::new(move || {
+            let (layer, problems) = problems::layer();
+            handle.reload(layer).unwrap();
+            problems
+        })
+    });
+    watch()
+}
+
+#[test]
+fn each_test_watches_the_problems_anew() {
+    let refused = || tracing::warn!("Invalid HS descriptor. Rejected.");
+    let first = watch_problems();
+    refused();
+    let second = watch_problems();
+    refused();
+    refused();
+    assert_eq!((first.hsdir_rejects(), second.hsdir_rejects()), (1, 2));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -148,6 +183,22 @@ async fn a_service_can_stop_and_start_again() {
     println!("reached again in {:?}", reach(&client, &id.address()).await);
 }
 
+/// A stream on a circuit of its own, and the token that shares this circuit.
+/// Another circuit is tried when a relay stalls, as the app does.
+async fn first_stream(client: &ArtiTransport, to: &OnionAddress) -> (IsolationToken, ArtiStream) {
+    for _ in 0..3 {
+        let token = IsolationToken::fresh();
+        match client.connect_once(to, token, s(60)).await {
+            Ok(mut stream) => {
+                talk(&mut stream).await;
+                return (token, stream);
+            }
+            Err(e) => println!("no first stream: {e}"),
+        }
+    }
+    panic!("no circuit in three tries");
+}
+
 /// Two attempts with the same token share a circuit; the service closes it.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs the Tor network"]
@@ -158,25 +209,29 @@ async fn a_circuit_carries_one_stream() {
     let to = id.address();
     let _echo = echo(host.launch(&id, None).unwrap());
     reach(&client, &to).await;
-    for close_the_first in [false, true] {
-        let token = IsolationToken::fresh();
-        let mut first = client.connect_once(&to, token, s(60)).await.unwrap();
-        talk(&mut first).await;
-        let mut open = Some(first);
-        if close_the_first {
-            open = None;
-            tokio::time::sleep(s(2)).await;
-        }
+    // With the first stream open, the second one ends both. A relay can stall
+    // for longer than a test waits: up to three circuits.
+    let mut ended = false;
+    for _ in 0..3 {
+        let (token, mut first) = first_stream(&client, &to).await;
         let second = client.connect_once(&to, token, s(20)).await;
         println!("second stream: {:?}", second.as_ref().err());
-        if let Some(mut first) = open {
-            let mut rest = [0; 1];
-            let end = tokio::time::timeout(s(30), first.read(&mut rest)).await;
-            assert!(!matches!(end.expect("circuit still open"), Ok(1..)));
-        } else {
-            assert!(second.is_err());
+        let mut rest = [0; 1];
+        let end = tokio::time::timeout(s(30), first.read(&mut rest)).await;
+        ended = end.is_ok_and(|read| !matches!(read, Ok(1..)));
+        if ended {
+            break;
         }
+        println!("circuit still open");
     }
+    assert!(ended, "no circuit was closed");
+    // The first one closed, the circuit is not given a second one either.
+    let (token, first) = first_stream(&client, &to).await;
+    drop(first);
+    tokio::time::sleep(s(2)).await;
+    let second = client.connect_once(&to, token, s(20)).await;
+    println!("after the first: {:?}", second.as_ref().err());
+    assert!(second.is_err());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -275,8 +330,13 @@ async fn authorized_keys_change_on_a_running_service() {
     // points she knows still answer for a while: the session refuses her.)
     change.send(vec![kenji_key.public()]).unwrap();
     let start = Instant::now();
-    while attempt(&lina, &to).await != Err(ConnectError::AuthRequired) {
-        assert!(start.elapsed() < s(300), "still authorized");
+    loop {
+        let answer = attempt(&lina, &to).await;
+        println!("lina after {:?}: {answer:?}", start.elapsed());
+        if answer == Err(ConnectError::AuthRequired) {
+            break;
+        }
+        assert!(start.elapsed() < PUBLISHED, "still authorized");
         tokio::time::sleep(s(5)).await;
     }
     println!("lina removed in {:?}", start.elapsed());

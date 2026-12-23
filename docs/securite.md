@@ -58,7 +58,7 @@ L'interface native (Slint, ADR 0007) supprime la surface « webview » de la ver
 ### Services onion (ADR 0011)
 
 - **Public**, renouvelé à chaque session : lobby, salons publics, demandes de contact.
-- **Privé**, durable, avec « restricted discovery » : seuls les contacts et les co-membres des salons privés peuvent le joindre. Un contact supprimé peut encore l'atteindre pendant quelques minutes, ou plus s'il a gardé l'ancien descripteur : la session le refuse après l'avoir authentifié (ADR 0002).
+- **Privé**, durable, avec « restricted discovery » : seuls les contacts et les co-membres des salons privés peuvent le joindre. Un contact supprimé peut encore l'atteindre pendant quelques minutes (la nouvelle liste est publiée à nouveau pour ne pas être perdue par arti), ou plus s'il a gardé l'ancien descripteur : la session le refuse après l'avoir authentifié (ADR 0002).
 - **Temporaire**, une heure au plus, le temps d'une phrase.
 - Vanguards « lite » pour les utilisateurs, « full » pour les nœuds d'amorçage.
 - **Premier lancement** : avant toute connexion, l'application demande comment joindre Tor, directement ou par un pont, et garde la réponse, chiffrée, dans le profil. Rien ne part sur le réseau avant cette réponse. Un profil créé avant cette question la reçoit une fois. Une réponse illisible n'est jamais prise pour « direct ».
