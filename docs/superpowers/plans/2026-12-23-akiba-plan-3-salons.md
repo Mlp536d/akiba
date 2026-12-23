@@ -485,7 +485,7 @@ proptest! { #[test] fn room_state_decode_never_panics(..) }
 - [x] **Étape 3 : implémenter.** `commit_leave` vérifie la proposition, la range, puis valide elle seule ; aucune proposition n'est rangée autrement.
 - [x] **Étape 4 : vérifier** la crate, clippy, fmt, la cible `mls_open` étendue à un salon, 60 s.
 - [x] **Étape 5 : commit** `git commit -m "feat(mls): private room groups with state bound to the epoch"`
-- [ ] **Étape 6 : `/security-review`.**
+- [x] **Étape 6 : `/security-review`.**
 - **Écarts à l'exécution (23/12/2026)** :
   - **Départ** : pour traiter un commit qui référence une proposition, chaque membre doit l'avoir rangée (RFC 9420). `open` vérifie donc la proposition `Remove` de sa propre feuille (seule proposition admise), la range et rend `Leave { who }`. `commit_leave` valide celle déjà ouverte (reconnue à l'empreinte de ses octets), ou l'ouvre d'abord. Aucune autre proposition n'est jamais rangée. Au plus 100 départs ouverts par époque ; une deuxième proposition du même membre n'est pas rangée.
   - `commit_op` et `renew` ne reprennent jamais une proposition rangée ; `commit_leave` reprend exactement la sienne.
@@ -502,6 +502,7 @@ proptest! { #[test] fn room_state_decode_never_panics(..) }
   - `joined_at` n'est pas borné ici : rien ne le lit encore, et le borner par l'horloge de celui qui reçoit refuserait un ajout honnête reçu des jours plus tard, au rattrapage. À faire en tâche 14, quand il limite l'historique.
   - Mesures (100 membres, arbre clairsemé, ajouts un par un) : commit d'ajout le plus gros 135 248 octets, Welcome 163 850 octets.
   - Tests en plus : `a_departure_sent_twice_is_stored_once`, `a_welcome_from_a_plain_member_is_refused`.
+  - Revue sécurité (23/12/2026) : aucun point à 8 ou plus. Un point corrigé quand même, puisqu'il touche aussi des membres honnêtes : OpenMLS vérifiait la durée de validité de la KeyPackage d'un ajout avec l'horloge de chaque membre. Un ajout ouvert en retard (rattrapage, horloge en avance, KeyPackage de quelques secondes choisie par le nouveau venu) aurait été refusé par certains et gardé par d'autres : salon scindé. Désormais seul celui qui ajoute vérifie cette durée ; `open` et `finish` ne la vérifient plus (`LeafNodeLifetimePolicy::Skip`). Test : `an_add_opened_after_the_key_package_expired_still_passes`.
   - En plus : `RoomGroup::{group_id, last_commit_hash, pending_commit_hash, is_member, ciphersuite, is_broken, tree_view, save, load}`, `room::context_extensions`, `card::{capabilities, leaf_extensions, leaf_card}`, `room_checks::{check_room_kind, check_context, check_room_tree, tree_cards, check_leave_proposal, check_room_commit}`. Crochets de test : `raw_parts`, `resync_for_tests`, `panic_on_next_call`.
 
 ### Task 9: Fenêtre de collecte et départage à plusieurs

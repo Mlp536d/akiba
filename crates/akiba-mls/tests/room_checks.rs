@@ -828,3 +828,45 @@ fn a_welcome_from_a_plain_member_is_refused() {
         "{result:?}"
     );
 }
+
+#[test]
+fn an_add_opened_after_the_key_package_expired_still_passes() {
+    // orin's KeyPackage, valid for 3 s only: the adder checks it at once, the
+    // others open the commit later (catch-up, or a clock ahead).
+    let mut room = Room::new(&["lina"]);
+    let orin = Identity::generate();
+    let provider = Provider::new().unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let kp = KeyPackage::builder()
+        .key_package_lifetime(Lifetime::init(now - 3600, now + 3))
+        .leaf_node_capabilities(akiba_mls::card::capabilities())
+        .leaf_node_extensions(akiba_mls::card::leaf_extensions(&card("orin")).unwrap())
+        .build(
+            CIPHERSUITE,
+            &provider,
+            &IdentitySigner::new(&orin),
+            akiba_mls::credential(&orin.public()),
+        )
+        .unwrap()
+        .key_package()
+        .tls_serialize_detached()
+        .unwrap();
+    let op = RoomOp::Add {
+        who: orin.public(),
+        at: T0,
+        by_phrase: false,
+    };
+    let own = {
+        let kenji = room.get("kenji");
+        kenji.group.commit_op(&kenji.id, op, Some(&kp)).unwrap()
+    };
+    std::thread::sleep(std::time::Duration::from_secs(4));
+    room.spread(0, &own);
+    room.assert_agree();
+    // A later newcomer joins a tree that holds orin's expired leaf.
+    room.add(0, "sam");
+    room.assert_agree();
+}

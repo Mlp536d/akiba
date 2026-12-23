@@ -151,9 +151,13 @@ impl PendingRoomJoin {
             else {
                 return Err(MlsError::Malformed);
             };
-            let staged =
-                StagedWelcome::new_from_welcome(&self.provider, &join_config(), welcome, None)
-                    .map_err(openmls)?;
+            // Leaves still carrying their KeyPackage's lifetime may have
+            // expired since they were added: see `open_inner`.
+            let staged = StagedWelcome::build_from_welcome(&self.provider, &join_config(), welcome)
+                .map_err(openmls)?
+                .leaf_node_lifetime_policy(LeafNodeLifetimePolicy::Skip)
+                .build()
+                .map_err(openmls)?;
             let sender = staged.welcome_sender().map_err(openmls)?;
             if checks::leaf_identity(sender)? != inviter {
                 return Err(Refusal::UnexpectedMember.into());
@@ -616,9 +620,17 @@ impl RoomGroup {
         if message.is_handshake_message() && message.epoch() != epoch {
             return Err(MlsError::WrongEpoch);
         }
+        // The lifetime of a KeyPackage is checked once, by whoever adds its
+        // owner: checked again by each member's clock, an Add opened late
+        // (catch-up, a clock ahead) would be refused by some and kept by
+        // others, and the room would split.
         let processed = self
             .group
-            .process_message(&self.provider, message)
+            .process_message_with_lifetime_policy(
+                &self.provider,
+                message,
+                LeafNodeLifetimePolicy::Skip,
+            )
             .map_err(openmls)?;
         let sender = processed.sender().clone();
         #[allow(unreachable_patterns)]
