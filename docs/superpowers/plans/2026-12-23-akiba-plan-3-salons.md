@@ -636,7 +636,7 @@ proptest! { #[test] fn cert_decode_never_panics(..) }
   - `RoomItem { Message(SignedMessage), Deletion(SignedDeletion) }`. Trame : 64 Kio au plus. `Parts::{split, push}` : 512 Kio au plus, un seul envoi en morceaux à la fois, ordre strict.
 - Règle du dépôt : `only_akiba_tor_opens_connections` refuse `TcpStream`, `TcpListener`, `UdpSocket`, `ToSocketAddrs`, `lookup_host`, `reqwest`, `hyper` et `arti_client` hors de `crates/akiba-tor`.
 
-- [ ] **Étape 1 : tests**
+- [x] **Étape 1 : tests**
 
 ```rust
 #[test] fn two_members_authenticate_and_share_keys()
@@ -650,11 +650,11 @@ proptest! { #[test] fn room_frame_decode_never_panics(..) }
 #[test] fn only_akiba_tor_opens_connections() // akiba-policy
 ```
 
-- [ ] **Étape 2 : lancer** `cargo test -q --locked -p akiba-core --test room_link; cargo test -q --locked -p akiba-policy`. Attendu : échecs.
-- [ ] **Étape 3 : implémenter.**
-- [ ] **Étape 4 : vérifier** les crates touchées, clippy, fmt, la cible `room_frame` 60 s.
-- [ ] **Étape 5 : commit** `git commit -m "feat(core): hybrid encrypted links between room members"`
-- [ ] **Étape 6 : `/security-review`.**
+- [x] **Étape 2 : lancer** `cargo test -q --locked -p akiba-core --test room_link; cargo test -q --locked -p akiba-policy`. Attendu : échecs.
+- [x] **Étape 3 : implémenter.**
+- [x] **Étape 4 : vérifier** les crates touchées, clippy, fmt, la cible `room_frame` 60 s.
+- [x] **Étape 5 : commit** `git commit -m "feat(core): hybrid encrypted links between room members"`
+- [x] **Étape 6 : `/security-review`.**
 
 ### Task 12: Un service onion privé par salon
 
