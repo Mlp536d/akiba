@@ -22,6 +22,8 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Install the fontconfig headers (Slint)
+        run: sudo apt-get update && sudo apt-get install -y libfontconfig-dev
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo install --locked cargo-deny cargo-audit
@@ -43,6 +45,9 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Install the fontconfig headers (Slint)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libfontconfig-dev
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
 
