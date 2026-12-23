@@ -15,6 +15,7 @@ mod guard;
 mod provider;
 pub mod room;
 pub mod room_checks;
+pub mod room_epoch;
 mod signer;
 
 use std::fmt;

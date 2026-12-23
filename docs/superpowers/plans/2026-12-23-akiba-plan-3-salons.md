@@ -522,7 +522,7 @@ proptest! { #[test] fn room_state_decode_never_panics(..) }
   - `renew_after(members: usize) -> Duration` ; `renewal_due(me: &PublicIdentity, members, last: Timestamp, now: Timestamp) -> bool` (décalage : 2 premiers octets de SHA-256(identité), sur une heure) ; `leave_delay(me, linked: &[PublicIdentity]) -> Duration` (position dans l'ordre des identités, 10 s par place : un seul valide le départ).
 - Règles : une seule candidature par auteur et par époque, la première vue ; à la fin de la fenêtre, le plus petit `(Rank, hash)` gagne ; un changement propre seul est appliqué sans accusé ; un renouvellement seul attend un accusé, sinon `ClearOwn` à 60 s ; le perdant reçoit `Retry`, et l'appelant l'abandonne si `apply` le refuse désormais.
 
-- [ ] **Étape 1 : tests**
+- [x] **Étape 1 : tests**
 
 ```rust
 #[test] fn owner_then_oldest_moderator_then_smallest_hash() // 5 members, 3 commits, every order of arrival per member
@@ -535,11 +535,23 @@ proptest! { #[test] fn room_state_decode_never_panics(..) }
 #[test] fn only_one_online_member_commits_a_departure()
 ```
 
-- [ ] **Étape 2 : lancer** `cargo test -q --locked -p akiba-mls --test room_epoch`. Attendu : échec de compilation.
-- [ ] **Étape 3 : implémenter.**
-- [ ] **Étape 4 : vérifier** la crate, clippy, fmt.
-- [ ] **Étape 5 : commit** `git commit -m "feat(mls): commit window and ranking for rooms"`
+- [x] **Étape 2 : lancer** `cargo test -q --locked -p akiba-mls --test room_epoch`. Attendu : échec de compilation.
+- [x] **Étape 3 : implémenter.**
+- [x] **Étape 4 : vérifier** la crate, clippy, fmt.
+- [x] **Étape 5 : commit** `git commit -m "feat(mls): commit window and ranking for rooms"`
 - [ ] **Étape 6 : `/security-review`.**
+
+**Écarts à l'exécution (23/12/2026)**
+
+- `Candidate` porte aussi `author: PublicIdentity` : le rang ne suffit pas à reconnaître un auteur, tous les simples membres ont `Rank::Member`. Une seconde candidature propre dans la même époque est aussi ignorée.
+- `OwnKind::Change(Box<RoomOp>)` : clippy refuse une variante de plus de 200 octets à côté d'une variante vide.
+- Chaque `Merge { hash }` est suivi de `Ack { epoch, hash }`, comme dans une conversation à deux : c'est l'accusé qui libère un renouvellement. Un accusé reçu avant la fin de la fenêtre compte. L'accusé de l'auteur lui-même ne compte pas.
+- Un commit reçu est fusionné à la fin de la fenêtre, renouvellement compris : seul l'auteur attend un accusé.
+- `ClearOwn` n'est dit qu'une fois. Si d'autres commits de la même époque ont été vus, ils règlent l'époque au tick suivant, sans `Retry`.
+- Fenêtre de 10 s seulement : les 5 s « à deux » sont celles de la conversation privée (`epoch::COLLECTION_WINDOW`, plan 2).
+- `renewal_due` : décalage = 2 premiers octets de SHA-256(identité), en gros-boutiste, sur une heure. Une horloge reculée renouvelle tout de suite, comme dans la conversation privée.
+- `leave_delay` : nombre d'identités distinctes plus petites que la sienne, fois 10 s ; la liste peut contenir `me`.
+- `IDLE_EPOCH` n'est qu'une constante ici : le choix du membre en ligne à la plus petite identité revient à l'appelant (tâches 13 et 16).
 
 ### Task 10: Chaîne de commits, choix de branche, retour par commit externe
 
