@@ -1907,3 +1907,16 @@ fn the_main_screen_fits_every_width() {
     main.ended(3, ExchangeOutcome::Refused(AbortReason::CodeMismatch));
     fits("failed");
 }
+
+#[test]
+fn an_older_version_is_named_as_written() {
+    let name = Some(nick("lina"));
+    assert_eq!(
+        akiba_ui::bridge::text(&UserError::OldVersion { name }),
+        "lina uses an older version of Akiba: both must update."
+    );
+    assert_eq!(
+        akiba_ui::bridge::text(&UserError::OldVersion { name: None }),
+        "The other person uses an older version of Akiba: both must update."
+    );
+}

@@ -130,7 +130,7 @@ pub fn decode_frame(bytes: &[u8]) -> Result<PhraseFrame, WireError> {
         return Err(WireError::TooLarge);
     }
     let version = peek_version(bytes)?;
-    if !crate::SUPPORTED_VERSIONS.contains(&version) {
+    if !crate::SESSION_VERSIONS.contains(&version) {
         return Err(WireError::UnsupportedVersion(version));
     }
     let frame: PhraseFrame = decode_exact(bytes)?;

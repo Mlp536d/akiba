@@ -1133,6 +1133,8 @@ async fn a_contact_that_lost_the_session_can_open_another() {
     let mut again = call(&transport, &noor, &seen.contact).await;
     let answer = next_frame(&mut again).await.body;
     assert!(matches!(answer, SessionBody::Sync { .. }));
+    // Silent for 61 s, the first one was asked for a pong.
+    assert_eq!(next_frame(&mut first).await.body, SessionBody::Ping);
     assert_eq!(next_frame(&mut first).await.body, SessionBody::Close);
     assert!(read_frame(&mut first).await.is_err());
 }
@@ -1432,4 +1434,85 @@ fn bridges_can_be_chosen_before_tor_starts() {
         open().set_connection(&chosen).unwrap();
         assert_eq!(open().connection(), Ok(Some(chosen)));
     }
+}
+
+/// An older Akiba calls with a version 1 frame: said once per contact and launch.
+#[tokio::test(start_paused = true)]
+async fn an_older_contact_is_named_once() {
+    let net = MemNetwork::new();
+    let (mut kenji, noor, seen, transport) = with_stranger(&net);
+    let old_hello = SessionFrame {
+        version: 1,
+        body: SessionBody::Hello {
+            nonce: [7; 32],
+            identity: noor.id.public(),
+        },
+    };
+    for _ in 0..3 {
+        let mut stream = transport
+            .connect_once(&seen.contact.onion, IsolationToken::fresh(), s(20))
+            .await
+            .unwrap();
+        send_frame(&mut stream, &old_hello).await;
+        // Nothing to say in version 1: closed.
+        assert!(read_frame(&mut stream).await.is_err());
+    }
+    let told = |e: &Event| match e {
+        Event::Error(UserError::OldVersion { name }) => Some(name.clone()),
+        _ => None,
+    };
+    assert_eq!(kenji.wait("older version", told).await, Some(nick("noor")));
+    assert!(kenji.within(s(60), told).await.is_none());
+    // Someone who is not a contact is not named, nor announced.
+    let stranger = Identity::generate().public();
+    let mut stream = transport
+        .connect_once(&seen.contact.onion, IsolationToken::fresh(), s(20))
+        .await
+        .unwrap();
+    let hello = SessionBody::Hello {
+        nonce: [8; 32],
+        identity: stranger,
+    };
+    let frame = SessionFrame {
+        version: 1,
+        body: hello,
+    };
+    send_frame(&mut stream, &frame).await;
+    assert!(read_frame(&mut stream).await.is_err());
+    assert!(kenji.within(s(5), told).await.is_none());
+}
+
+/// noor reads, but never answers again: no message waits, the ping finds it out.
+#[tokio::test(start_paused = true)]
+async fn an_idle_dead_session_goes_offline_within_90s() {
+    let net = MemNetwork::new();
+    let (mut kenji, noor, seen, transport) = with_stranger(&net);
+    // kenji's calls back never complete.
+    net.set_hanging(&noor.onion.address(), true);
+    let mut stream = call(&transport, &noor, &seen.contact).await;
+    kenji.online(noor.id.public(), true).await;
+    let sync = next_frame(&mut stream).await;
+    send_frame(&mut stream, &sync).await;
+    let start = Instant::now();
+    loop {
+        if next_frame(&mut stream).await.body == SessionBody::Ping {
+            break;
+        }
+    }
+    assert!(
+        (s(59)..s(62)).contains(&start.elapsed()),
+        "{:?}",
+        start.elapsed()
+    );
+    kenji.online(noor.id.public(), false).await;
+    assert!(start.elapsed() <= s(91), "{:?}", start.elapsed());
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_idle_live_session_stays_open_for_a_day() {
+    let (_net, mut kenji, mut lina) = friends().await;
+    let offline = |e: &Event| matches!(e, Event::ContactOnline { online: false, .. }).then_some(());
+    assert!(kenji.within(s(24 * 3600), offline).await.is_none());
+    assert!(lina.within(s(0), offline).await.is_none());
+    one_message_each_way(&mut kenji, &mut lina).await;
 }

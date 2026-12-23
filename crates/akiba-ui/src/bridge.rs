@@ -93,7 +93,11 @@ fn apply(event: &Event, ui: &AppWindow) {
 /// The core has one text per case, in English and without details: only the sentence
 /// is made here.
 pub fn text(error: &UserError) -> String {
-    sentence(&error.to_string())
+    match error {
+        // A nickname stays as written: "lina", not "Lina".
+        UserError::OldVersion { name: Some(_) } => format!("{error}."),
+        _ => sentence(&error.to_string()),
+    }
 }
 
 fn tor_text(error: &UserError) -> String {

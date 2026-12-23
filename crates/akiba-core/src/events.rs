@@ -210,6 +210,12 @@ pub enum UserError {
         "the clocks of this computer and of {name} differ by more than 5 minutes: ephemeral messages are lost; check the date and time"
     )]
     ClockDiffers { name: Nick },
+    /// Said once per contact and launch; `None` for the other side of a phrase.
+    #[error(
+        "{} uses an older version of Akiba: both must update",
+        .name.as_ref().map_or("the other person".to_owned(), Nick::to_string)
+    )]
+    OldVersion { name: Option<Nick> },
     #[error("Tor seems blocked on this network")]
     TorBlocked,
     #[error(transparent)]

@@ -11,7 +11,7 @@ use crate::identity::PublicIdentity;
 use crate::message::{MessageKey, SignedMessage, sig_bytes};
 use crate::phrase::MAX_KEY_PACKAGE_BYTES;
 use crate::wire::{WireError, peek_version};
-use crate::{PROTOCOL_VERSION, SUPPORTED_VERSIONS};
+use crate::{PROTOCOL_VERSION, SESSION_VERSIONS};
 
 /// Largest `Mls` or `Welcome`.
 pub const MAX_MLS_BYTES: usize = 60 * 1024;
@@ -62,6 +62,9 @@ pub enum SessionBody {
     KeyPackage(Vec<u8>),
     Welcome(Vec<u8>),
     Close,
+    /// Asks for a [`SessionBody::Pong`]: a session silent for a while may be dead.
+    Ping,
+    Pong,
 }
 
 impl fmt::Debug for SessionBody {
@@ -76,6 +79,8 @@ impl fmt::Debug for SessionBody {
             SessionBody::KeyPackage(_) => f.write_str("KeyPackage(..)"),
             SessionBody::Welcome(_) => f.write_str("Welcome(..)"),
             SessionBody::Close => f.write_str("Close"),
+            SessionBody::Ping => f.write_str("Ping"),
+            SessionBody::Pong => f.write_str("Pong"),
         }
     }
 }
@@ -90,7 +95,7 @@ pub fn decode_frame(bytes: &[u8]) -> Result<SessionFrame, WireError> {
         return Err(WireError::TooLarge);
     }
     let version = peek_version(bytes)?;
-    if !SUPPORTED_VERSIONS.contains(&version) {
+    if !SESSION_VERSIONS.contains(&version) {
         return Err(WireError::UnsupportedVersion(version));
     }
     let frame: SessionFrame = decode_exact(bytes)?;
@@ -103,6 +108,18 @@ pub fn decode_frame(bytes: &[u8]) -> Result<SessionFrame, WireError> {
         return Err(WireError::TooLarge);
     }
     Ok(frame)
+}
+
+/// The identity a `Hello` of another version claims, read with the layout of this one
+/// (version 1 had the same), only to say who must update. Proves nothing.
+pub fn claimed_identity(bytes: &[u8]) -> Option<PublicIdentity> {
+    if bytes.len() > MAX_SESSION_FRAME_BYTES {
+        return None;
+    }
+    match decode_exact::<SessionFrame>(bytes).ok()?.body {
+        SessionBody::Hello { identity, .. } => Some(identity),
+        _ => None,
+    }
 }
 
 // Kept unboxed: one is built and consumed at a time.

@@ -546,6 +546,16 @@ impl DmSession {
         let phase = std::mem::replace(&mut self.phase, Phase::Closed);
         match (phase, frame.body) {
             (_, SessionBody::Close) => Err(Stop::Close(CloseReason::Peer)),
+            // At any time: the runtime keeps track of silence.
+            (phase, SessionBody::Ping) => {
+                self.phase = phase;
+                out.push(send(SessionBody::Pong));
+                Ok(())
+            }
+            (phase, SessionBody::Pong) => {
+                self.phase = phase;
+                Ok(())
+            }
             (
                 Phase::Sync(mine),
                 SessionBody::Sync {

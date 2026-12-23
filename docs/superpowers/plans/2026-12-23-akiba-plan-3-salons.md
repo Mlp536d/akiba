@@ -143,7 +143,7 @@ Nouvelles tables (`akiba_store::record::Table`) : `Rooms = 11`, `RoomChain = 12`
   - `PROTOCOL_VERSION = 2`, `SUPPORTED_VERSIONS = 1..=2` (messages signés), `SESSION_VERSIONS: RangeInclusive<u16> = 2..=2` (trames de session et de phrase). `WireError::UnsupportedVersion(1)` à l'ouverture donne `UserError::OldVersion { name: Option<Nick> }`, une fois par contact et par lancement : `{name} uses an older version of Akiba: both must update`.
   - `SessionBody::{Ping, Pong}`, ajoutés en fin d'énumération. `PING_AFTER = 60 s` sans trame reçue, session fermée 30 s après un `Ping` sans aucune trame. Remplace `is_silent`.
 
-- [ ] **Étape 1 : tests**
+- [x] **Étape 1 : tests**
 
 ```rust
 #[test] fn version_1_messages_are_still_read_and_verified() // frozen v1 vector of tests/vectors.rs unchanged
@@ -153,10 +153,15 @@ Nouvelles tables (`akiba_store::record::Table`) : `Rooms = 11`, `RoomChain = 12`
 #[tokio::test] async fn an_idle_live_session_stays_open_for_a_day()
 ```
 
-- [ ] **Étape 2 : lancer** `cargo test -q --locked -p akiba-proto`, puis `-p akiba-core`. Attendu : échecs.
-- [ ] **Étape 3 : implémenter.** Le vecteur figé de la version 1 reste, un vecteur de la version 2 s'ajoute.
-- [ ] **Étape 4 : vérifier** les deux crates, clippy, fmt.
-- [ ] **Étape 5 : commit** `git commit -m "feat(proto): protocol version 2, pings and older version notice"`
+- [x] **Étape 2 : lancer** `cargo test -q --locked -p akiba-proto`, puis `-p akiba-core`. Attendu : échecs.
+- [x] **Étape 3 : implémenter.** Le vecteur figé de la version 1 reste, un vecteur de la version 2 s'ajoute.
+- [x] **Étape 4 : vérifier** les deux crates, clippy, fmt.
+- [x] **Étape 5 : commit** `git commit -m "feat(proto): protocol version 2, pings and older version notice"`
+- **Écarts à l'exécution (23/12/2026)** :
+  - Pour nommer le contact, `session::claimed_identity` lit l'identité annoncée par un `Hello` d'une autre version (même disposition en version 1). Elle ne prouve rien : seul un contact déjà connu est nommé, un inconnu ne donne aucun avis.
+  - Une trame de phrase en version 1 donne `OldVersion { name: None }`, affiché « The other person uses... ». Dans l'avis, le pseudo garde sa casse (pas de majuscule ajoutée).
+  - `Ping` et `Pong` passent par `DmSession`, donc par sa limite de trames ; le runtime suit le silence (`PING_AFTER`, `PONG_WITHIN`).
+  - Le test `a_contact_that_lost_the_session_can_open_another` lit désormais le `Ping` envoyé après 61 s de silence.
 
 ### Task 3: La connexion de la phrase devient la session
 

@@ -86,7 +86,7 @@ fn received_nicks_follow_the_nick_rules() {
 #[test]
 fn frames_roundtrip_and_check_the_version_first() {
     let frame = PhraseFrame {
-        version: 1,
+        version: 2,
         seq: u32::MAX,
         nonce: [9; 24],
         ciphertext: vec![1; MAX_CIPHERTEXT_BYTES],
@@ -95,8 +95,8 @@ fn frames_roundtrip_and_check_the_version_first() {
     assert!(bytes.len() <= MAX_FRAME_BYTES);
     assert!(decode_frame(&bytes).unwrap() == frame);
     assert!(decode_frame(&[bytes.as_slice(), &[0]].concat()) == Err(WireError::TrailingBytes));
-    // Version 2 with a body this build cannot read.
-    assert!(decode_frame(&[2, 0xff]) == Err(WireError::UnsupportedVersion(2)));
+    // Version 3 with a body this build cannot read.
+    assert!(decode_frame(&[3, 0xff]) == Err(WireError::UnsupportedVersion(3)));
     assert!(decode_frame(&vec![1; MAX_FRAME_BYTES + 1]) == Err(WireError::TooLarge));
     let too_long = PhraseFrame {
         seq: 0,

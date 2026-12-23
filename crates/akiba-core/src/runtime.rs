@@ -15,10 +15,14 @@ use akiba_messages::ephemeral::EphemeralStore;
 use akiba_messages::permanent::{PermanentLog, StoredEntry};
 use akiba_mls::MlsError;
 use akiba_mls::dm::DmGroup;
+use akiba_proto::SESSION_VERSIONS;
 use akiba_proto::identity::{Nick, PublicIdentity};
 use akiba_proto::message::{Body, MessageKey, MessageMode, RoomId, SignedMessage, Timestamp};
 use akiba_proto::phrase::{AbortReason, PhraseMsg};
-use akiba_proto::session::{SessionBody, SessionFrame, decode_frame, encode_frame};
+use akiba_proto::session::{
+    SessionBody, SessionFrame, claimed_identity, decode_frame, encode_frame,
+};
+use akiba_proto::wire::WireError;
 use akiba_store::kdf::{KdfError, KdfParams};
 use akiba_store::profile::Profile;
 use akiba_store::store::{EncryptedStore, StoreError};
@@ -38,7 +42,7 @@ use crate::events::{
     Command, ContactView, Event, ExchangeId, ExchangeOutcome, MessageState, MessageView,
     PhraseText, UserError,
 };
-use crate::framing::{FrameKeys, FrameOpener, FrameSealer};
+use crate::framing::{FrameCryptoError, FrameKeys, FrameOpener, FrameSealer};
 use crate::handshake::{
     Event as Step, HandshakeError, InviteId, IssuerHandshake, JoinerHandshake, MyCard, NewContact,
     Outcome, PhraseInvites,
@@ -67,8 +71,10 @@ const STALE_SESSION: Duration = Duration::from_secs(60);
 /// Between two sessions opened by the same contact: its message limits
 /// ([`crate::session::RATE_LIMIT`]) start again with each one.
 const SESSION_INTERVAL: Duration = RATE_PERIOD;
-/// Longest silence of a contact while messages wait for it.
-const SILENCE: Duration = Duration::from_secs(90);
+/// A session silent this long is asked for a pong, messages waiting or not.
+const PING_AFTER: Duration = Duration::from_secs(60);
+/// Without any frame this long after a ping, the session is dead.
+const PONG_WITHIN: Duration = Duration::from_secs(30);
 /// Pause between two calls to a contact: with messages waiting, or for a while
 /// after an exchange or a lost session; otherwise.
 const CALL_SOON: Duration = Duration::from_secs(2 * 60);
@@ -193,6 +199,7 @@ impl OpenProfile {
             access_stale: false,
             shown: HashSet::new(),
             wrong_clocks: HashSet::new(),
+            older: HashSet::new(),
             next_purge: Duration::ZERO,
             registry: SessionRegistry::new(),
             sessions: HashMap::new(),
@@ -404,6 +411,11 @@ fn send_sealed(link: &Link, sealer: &mut FrameSealer, messages: &[PhraseMsg]) ->
         .all(|message| sealer.seal(message).is_ok_and(|frame| link.send(frame)))
 }
 
+/// A frame of a version before the one sessions need.
+fn is_older(error: WireError) -> bool {
+    matches!(error, WireError::UnsupportedVersion(v) if v < *SESSION_VERSIONS.start())
+}
+
 fn send_close(link: &Link) {
     link.send(encode_frame(&SessionFrame::new(SessionBody::Close)));
 }
@@ -438,8 +450,8 @@ struct Session {
     opened: Duration,
     /// Last frame received.
     heard: Duration,
-    /// Since when messages wait for the contact.
-    waiting: Option<Duration>,
+    /// A ping was sent since then.
+    pinged: bool,
 }
 
 /// The attempts to reach a contact.
@@ -467,6 +479,8 @@ struct Core<T: Transport, C: Clock + Clone> {
     shown: HashSet<MessageKey>,
     /// Contacts whose clock was already said to differ.
     wrong_clocks: HashSet<PublicIdentity>,
+    /// Contacts already said to use an older version, since the launch.
+    older: HashSet<PublicIdentity>,
     next_purge: Duration,
     registry: SessionRegistry,
     sessions: HashMap<PublicIdentity, Session>,
@@ -621,7 +635,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         }
         let contacts: Vec<PublicIdentity> = self.sessions.keys().copied().collect();
         for contact in contacts {
-            if self.is_silent(&contact, now) {
+            if self.is_dead(&contact, now) {
                 info!("session dropped: no answer");
                 self.hang_up(&contact);
             } else {
@@ -703,8 +717,15 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         } = connection;
         match stage {
             Stage::Incoming(mut auth) => {
-                let Some(frame) = frame.and_then(|f| decode_frame(&f).ok()) else {
-                    return;
+                let frame = match frame.map(|f| (decode_frame(&f), f)) {
+                    Some((Ok(frame), _)) => frame,
+                    Some((Err(e), bytes)) => {
+                        if is_older(e) {
+                            self.show_older(claimed_identity(&bytes));
+                        }
+                        return;
+                    }
+                    None => return,
                 };
                 let step = auth.on_frame(&self.local.profile.identity, &self.local.book, frame);
                 match step {
@@ -724,8 +745,14 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
                 }
             }
             Stage::Outgoing(mut auth, contact) => {
-                let step = match frame.and_then(|f| decode_frame(&f).ok()) {
-                    Some(frame) => auth.on_frame(&self.local.profile.identity, frame).ok(),
+                let step = match frame.map(|f| decode_frame(&f)) {
+                    Some(Ok(frame)) => auth.on_frame(&self.local.profile.identity, frame).ok(),
+                    Some(Err(e)) => {
+                        if is_older(e) {
+                            self.show_older(Some(contact));
+                        }
+                        None
+                    }
                     None => None,
                 };
                 let Some(AuthStep { send, peer }) = step else {
@@ -748,6 +775,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
                         let now = self.now();
                         if let Some(session) = self.sessions.get_mut(&contact) {
                             session.heard = now;
+                            session.pinged = false;
                         }
                         self.with_session(&contact, |session, env| session.on_frame(env, frame));
                     }
@@ -944,7 +972,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
                     session,
                     opened: now,
                     heard: now,
-                    waiting: None,
+                    pinged: false,
                 };
                 self.sessions.insert(contact, session);
                 self.keep(id, link, None, Stage::Session(contact));
@@ -1018,18 +1046,36 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         }
     }
 
-    /// Whether messages wait for the contact and it says nothing.
-    fn is_silent(&mut self, contact: &PublicIdentity, now: Duration) -> bool {
-        let idle = self.local.outbox.is_empty(&self.local.store, contact);
+    /// Silent for [`PING_AFTER`], the contact is asked for a pong; still silent
+    /// [`PONG_WITHIN`] later, the session is dead. A session can die without a word:
+    /// a computer asleep, a network gone.
+    fn is_dead(&mut self, contact: &PublicIdentity, now: Duration) -> bool {
         let Some(session) = self.sessions.get_mut(contact) else {
             return false;
         };
-        if idle.unwrap_or(true) {
-            session.waiting = None;
-            return false;
+        let silent = now.saturating_sub(session.heard);
+        if silent >= PING_AFTER + PONG_WITHIN {
+            return true;
         }
-        let since = *session.waiting.get_or_insert(now);
-        now >= since.max(session.heard) + SILENCE
+        if silent >= PING_AFTER && !session.pinged {
+            session.pinged = true;
+            let ping = encode_frame(&SessionFrame::new(SessionBody::Ping));
+            let connection = self.connections.get(&session.connection);
+            return !connection.is_some_and(|c| c.link.send(ping));
+        }
+        false
+    }
+
+    /// Once per contact and launch; someone else is not named, nor announced.
+    fn show_older(&mut self, claimed: Option<PublicIdentity>) {
+        let Some(contact) = claimed.and_then(|id| self.local.book.get(&id)) else {
+            return;
+        };
+        if self.older.insert(contact.identity) {
+            let name = Some(contact.local_name.clone());
+            self.out
+                .push_back(Event::Error(UserError::OldVersion { name }));
+        }
     }
 
     /// Ends the session, telling the contact.
@@ -1488,8 +1534,15 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         mut exchange: Box<Exchange>,
         frame: &[u8],
     ) {
-        let Ok(message) = exchange.opener.open(frame) else {
-            return self.abort(&link, exchange, AbortReason::Invalid);
+        let message = match exchange.opener.open(frame) {
+            Ok(message) => message,
+            Err(e) => {
+                if matches!(e, FrameCryptoError::Wire(e) if is_older(e)) {
+                    let older = UserError::OldVersion { name: None };
+                    self.out.push_back(Event::Error(older));
+                }
+                return self.abort(&link, exchange, AbortReason::Invalid);
+            }
         };
         if let (None, Some(invite)) = (exchange.id, exchange.invite) {
             // Only a real start spends the phrase.
