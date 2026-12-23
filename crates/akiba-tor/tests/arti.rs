@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 
 use akiba_tor::problems::{self, TorProblems};
 use akiba_tor::{
-    ArtiService, ArtiTransport, AuthorizedClients, ClientAuthPublic, ClientAuthSecret, ClientLabel,
-    ConnectError, IsolationToken, MAX_AUTHORIZED_CLIENTS, OnionAddress, OnionIdentity,
+    ArtiService, ArtiStream, ArtiTransport, AuthorizedClients, ClientAuthPublic, ClientAuthSecret,
+    ClientLabel, ConnectError, IsolationToken, MAX_AUTHORIZED_CLIENTS, OnionAddress, OnionIdentity,
     OnionService, Reachability, ReachabilityProbe, RetryPolicy, Transport, connect_with_retry,
     probe_once,
 };
@@ -183,6 +183,22 @@ async fn a_service_can_stop_and_start_again() {
     println!("reached again in {:?}", reach(&client, &id.address()).await);
 }
 
+/// A stream on a circuit of its own, and the token that shares this circuit.
+/// Another circuit is tried when a relay stalls, as the app does.
+async fn first_stream(client: &ArtiTransport, to: &OnionAddress) -> (IsolationToken, ArtiStream) {
+    for _ in 0..3 {
+        let token = IsolationToken::fresh();
+        match client.connect_once(to, token, s(60)).await {
+            Ok(mut stream) => {
+                talk(&mut stream).await;
+                return (token, stream);
+            }
+            Err(e) => println!("no first stream: {e}"),
+        }
+    }
+    panic!("no circuit in three tries");
+}
+
 /// Two attempts with the same token share a circuit; the service closes it.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs the Tor network"]
@@ -197,9 +213,7 @@ async fn a_circuit_carries_one_stream() {
     // for longer than a test waits: up to three circuits.
     let mut ended = false;
     for _ in 0..3 {
-        let token = IsolationToken::fresh();
-        let mut first = client.connect_once(&to, token, s(60)).await.unwrap();
-        talk(&mut first).await;
+        let (token, mut first) = first_stream(&client, &to).await;
         let second = client.connect_once(&to, token, s(20)).await;
         println!("second stream: {:?}", second.as_ref().err());
         let mut rest = [0; 1];
@@ -212,9 +226,7 @@ async fn a_circuit_carries_one_stream() {
     }
     assert!(ended, "no circuit was closed");
     // The first one closed, the circuit is not given a second one either.
-    let token = IsolationToken::fresh();
-    let mut first = client.connect_once(&to, token, s(60)).await.unwrap();
-    talk(&mut first).await;
+    let (token, first) = first_stream(&client, &to).await;
     drop(first);
     tokio::time::sleep(s(2)).await;
     let second = client.connect_once(&to, token, s(20)).await;

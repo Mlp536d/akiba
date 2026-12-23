@@ -58,7 +58,7 @@ Tests de `crates/akiba-tor/tests/arti.rs` sur le vrai réseau Tor, essais de 20 
 | Refus HTTP 400 par des répertoires | aucun dans la plupart des séries ; vus dans une seule, pendant un redémarrage |
 | Deux applications complètes : phrase, codes, contact, un message dans chaque sens | réussi en 139 à 154 s |
 
-**Linux et macOS** : `.github/workflows/tor.yml`, lancé le 23/12/2026 avant le renvoi automatique. Les deux applications complètes ont réussi sur les trois systèmes (contacts en 146 à 168 s). Trois tests du transport ont échoué : l'un par sa faute, un autre à cause des changements perdus, le dernier sous Windows seulement, sans cause prouvée. À relancer avec les corrections.
+**Linux et macOS** : `.github/workflows/tor.yml`, lancé deux fois le 23/12/2026. Les deux applications complètes ont réussi les deux fois sur les trois systèmes (contacts en 146 à 289 s). Avec le renvoi automatique, clé ajoutée en 66 à 76 s et retirée en 65 à 138 s sur les trois. Un test, celui du flux unique par circuit, a échoué une fois sous Windows puis une fois sous macOS : ouverture de connexion trop lente sous macOS ; cause non prouvée sous Windows. Il change maintenant de circuit, comme l'application.
 
 ## Conséquences
 
