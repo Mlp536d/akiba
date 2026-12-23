@@ -412,7 +412,7 @@ proptest! { #[test] fn room_state_decode_never_panics(..) }
 - [x] **Étape 3 : implémenter.**
 - [x] **Étape 4 : vérifier** la crate, clippy, fmt, la cible `room_state` 60 s.
 - [x] **Étape 5 : commit** `git commit -m "feat(proto): private room state, rights and succession"`
-- [ ] **Étape 6 : `/security-review`.**
+- [x] **Étape 6 : `/security-review`.**
 - **Écarts à l'exécution (23/12/2026)** :
   - L'état encodé commence par le numéro de version du protocole (2) ; `decode` lit ce numéro d'abord. Un état mal formé ou qui ne respecte pas les règles rend `WireError::Malformed`.
   - Un état sans owner n'a aucun modérateur : `Abandon` est refusé (`OwnerMustHandOver`) tant qu'il reste un modérateur, puisque le plus ancien doit devenir owner (conception 5.2). `decode` le vérifie aussi.
@@ -427,6 +427,9 @@ proptest! { #[test] fn room_state_decode_never_panics(..) }
   - Les règles de `Nick` sont partagées avec `RoomName` (`name_rules` dans `identity.rs`), sans changement pour les pseudos.
   - Un salon plein (100 membres, 32 modérateurs, 128 bannis, 256 anciens, noms et sujet au plus long) tient en 31 256 octets.
   - Tests en plus : `every_change_is_counted_and_recorded`, `limits_of_the_room_hold`, `a_full_room_fits_in_its_bound`, `names_and_topics_follow_their_rules`, `a_private_room_never_takes_the_id_of_a_conversation`, et le proptest `a_valid_state_with_changed_bytes_never_panics`. La cible de fuzzing applique aussi un changement choisi par deux octets de tête.
+  - Revue sécurité (23/12/2026) : aucun point à 7 ou plus, rien à corriger. Deux points pour la suite :
+    - `Add { at }` est choisi par celui qui ajoute, et `joined_at` en vient. Un modérateur pourrait antidater une arrivée et ouvrir l'historique d'avant alors que le réglage « History for new members » est désactivé. À traiter quand `joined_at` sert de limite (tâches 8 et 14) : borner `at` par l'horloge de celui qui reçoit le commit, ou prendre la plus tardive des deux dates.
+    - Le pseudo d'un bannissement est relu par `Nick::parse`. Il doit donc être construit par `Nick::parse`, jamais par `Nick::from_saved`, sinon les autres membres ne peuvent pas lire l'état et refusent le commit (tâche 19).
 
 ### Task 8: Groupe MLS d'un salon et contrôle de tout commit
 
