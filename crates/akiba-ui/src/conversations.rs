@@ -105,17 +105,18 @@ impl Conversations {
         self.rooms.entry(id).or_default()
     }
 
+    /// A message already shown keeps its text, its room and its date: only its state
+    /// follows. What was read on the screen does not change afterwards.
     pub fn add(&mut self, message: MessageView) {
         let key = message.key;
         let new = self.me.is_some() && message.state == MessageState::Received;
-        let known = self.places.insert(key, message.room);
-        let room = self.rooms.entry(known.unwrap_or(message.room)).or_default();
-        let shown = Shown::new(message);
-        let place = known.and_then(|_| room.messages.iter().rposition(|m| m.message.key == key));
+        let room = *self.places.entry(key).or_insert(message.room);
+        let room = self.rooms.entry(room).or_default();
+        let place = room.messages.iter().rposition(|m| m.message.key == key);
         match place {
-            Some(place) => room.messages[place] = shown,
+            Some(place) => room.messages[place].message.state = message.state,
             None => {
-                room.messages.push(shown);
+                room.messages.push(Shown::new(message));
                 room.unread += usize::from(new);
             }
         }

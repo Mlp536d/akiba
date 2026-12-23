@@ -24,13 +24,15 @@ pub enum Step {
     Waiting(Peer),
     Added(PublicIdentity),
     /// Nobody was added, and why.
-    Failed(&'static str),
+    Failed(String),
 }
 
 pub struct Issued {
     id: InviteId,
     pub phrase: PhraseText,
     expires_at: Timestamp,
+    /// The same end on the monotonic clock: whichever comes first, as in the core.
+    mono_end: Duration,
     pub left: Duration,
 }
 
@@ -85,11 +87,13 @@ impl PhrasePanel {
         }
     }
 
+    /// `mono`: now, on the monotonic clock.
     pub fn created(
         &mut self,
         id: InviteId,
         phrase: PhraseText,
         expires_at: Timestamp,
+        mono: Duration,
     ) -> Option<Command> {
         if !matches!(self.step, Step::Creating) {
             return Some(Command::CancelPhrase(id));
@@ -98,24 +102,26 @@ impl PhrasePanel {
             id,
             phrase,
             expires_at,
+            mono_end: mono + PHRASE_TTL,
             left: PHRASE_TTL,
         });
         None
     }
 
-    /// Counts down. Once the time has passed, the phrase is given up.
-    pub fn expire(&mut self, now: Timestamp) -> Option<Command> {
+    /// Counts down. Once the first of the two ends has passed, the phrase is given up.
+    pub fn expire(&mut self, wall: Timestamp, mono: Duration) -> Option<Command> {
         let Step::Issued(issued) = &mut self.step else {
             return None;
         };
-        let left = Duration::from_millis(issued.expires_at.0.saturating_sub(now.0));
-        // A clock set back gives no more time: the core counts it another way too.
-        issued.left = issued.left.min(left);
+        let by_wall = Duration::from_millis(issued.expires_at.0.saturating_sub(wall.0));
+        // A clock set back gives no more time: the monotonic one goes on.
+        let by_mono = issued.mono_end.saturating_sub(mono);
+        issued.left = issued.left.min(by_wall).min(by_mono);
         if issued.left.as_secs() > 0 {
             return None;
         }
         let cancel = self.give_up();
-        self.step = Step::Failed("This passphrase has expired.");
+        self.step = Step::Failed("This passphrase has expired.".into());
         cancel
     }
 
@@ -156,7 +162,16 @@ impl PhrasePanel {
         }
     }
 
-    pub fn ended(&mut self, exchange: ExchangeId, outcome: ExchangeOutcome) {
+    /// Who is at the other end, once the codes are shown.
+    pub fn peer(&self) -> Option<&Peer> {
+        match &self.step {
+            Step::Compare(peer, _) | Step::Waiting(peer) => Some(peer),
+            _ => None,
+        }
+    }
+
+    /// `name`: the one kept here for the other person, if a contact already.
+    pub fn ended(&mut self, exchange: ExchangeId, outcome: ExchangeOutcome, name: Option<String>) {
         let ours = match &self.step {
             // It can end before the codes: the phrase is spent all the same.
             Step::Issued(_) | Step::Connecting => true,
@@ -168,9 +183,16 @@ impl PhrasePanel {
         }
         self.step = match outcome {
             ExchangeOutcome::Added(contact) => Step::Added(contact.identity),
-            ExchangeOutcome::Refused(reason) => Step::Failed(refusal(reason)),
-            ExchangeOutcome::Interrupted => {
-                Step::Failed("The exchange was interrupted: nobody was added.")
+            ExchangeOutcome::Refused(reason) => Step::Failed(refusal(reason).into()),
+            ExchangeOutcome::Interrupted { known } => {
+                let mut why = String::from("The exchange was interrupted: nobody was added.");
+                // Its keys may have changed on one side only.
+                if let Some(name) = name.filter(|_| known) {
+                    why.push_str(&format!(
+                        " You may need a new passphrase to reach {name} again."
+                    ));
+                }
+                Step::Failed(why)
             }
         };
     }

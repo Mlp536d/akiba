@@ -5,7 +5,8 @@ use std::fmt;
 
 use akiba_proto::PROTOCOL_VERSION;
 use akiba_proto::phrase::{
-    MAX_FRAME_BYTES, PhraseFrame, PhraseMsg, decode_frame, decode_msg, encode_frame, encode_msg,
+    MAX_FRAME_BYTES, MAX_MSG_BYTES, PhraseFrame, PhraseMsg, decode_frame, decode_msg, encode_frame,
+    encode_msg,
 };
 use akiba_proto::wire::WireError;
 use chacha20poly1305::aead::{Aead, Payload};
@@ -141,6 +142,15 @@ pub struct FrameSealer {
 impl FrameSealer {
     /// The encoded frame, ready for [`write_frame`].
     pub fn seal(&mut self, msg: &PhraseMsg) -> Result<Vec<u8>, FrameCryptoError> {
+        self.seal_bytes(&encode_msg(msg))
+    }
+
+    /// Any bytes up to [`MAX_MSG_BYTES`]: once the exchange is over, the frames of the
+    /// session it becomes.
+    pub fn seal_bytes(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, FrameCryptoError> {
+        if plaintext.len() > MAX_MSG_BYTES {
+            return Err(FrameCryptoError::TooLarge);
+        }
         let seq = self.next;
         let next = seq.checked_add(1).ok_or(FrameCryptoError::Sequence)?;
         let nonce: [u8; 24] = *random();
@@ -149,7 +159,7 @@ impl FrameSealer {
             .encrypt(
                 &XNonce::from(nonce),
                 Payload {
-                    msg: &encode_msg(msg),
+                    msg: plaintext,
                     aad: &associated_data(PROTOCOL_VERSION, seq),
                 },
             )
@@ -173,6 +183,11 @@ impl FrameOpener {
     /// Accepts only the next frame of the other side. After an error the
     /// connection must be closed.
     pub fn open(&mut self, bytes: &[u8]) -> Result<PhraseMsg, FrameCryptoError> {
+        Ok(decode_msg(&self.open_bytes(bytes)?)?)
+    }
+
+    /// As [`FrameSealer::seal_bytes`] sealed them.
+    pub fn open_bytes(&mut self, bytes: &[u8]) -> Result<Zeroizing<Vec<u8>>, FrameCryptoError> {
         let frame = decode_frame(bytes)?;
         let next = self.next.checked_add(1).ok_or(FrameCryptoError::Sequence)?;
         if frame.seq != self.next {
@@ -189,7 +204,7 @@ impl FrameOpener {
             )
             .map_err(|_| FrameCryptoError::Decrypt)?;
         self.next = next;
-        Ok(decode_msg(&plaintext)?)
+        Ok(Zeroizing::new(plaintext))
     }
 }
 

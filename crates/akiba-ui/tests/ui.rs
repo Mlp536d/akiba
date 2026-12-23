@@ -1088,7 +1088,7 @@ fn interrupted_exchange_offers_a_new_phrase() {
     // Even before the codes: the phrase is spent all the same.
     for compared in [false, true] {
         for outcome in [
-            ExchangeOutcome::Interrupted,
+            ExchangeOutcome::Interrupted { known: false },
             ExchangeOutcome::Refused(AbortReason::Expired),
         ] {
             let main = Main::with(&[]);
@@ -1919,4 +1919,70 @@ fn an_older_version_is_named_as_written() {
         akiba_ui::bridge::text(&UserError::OldVersion { name: None }),
         "The other person uses an older version of Akiba: both must update."
     );
+}
+
+#[test]
+fn an_exchange_interrupted_with_a_contact_says_a_new_phrase_may_be_needed() {
+    let main = Main::with(&["lina"]);
+    main.event(Event::Contacts(vec![main.people[0].view("lina", true)]));
+    main.issue();
+    // She gave another nickname this time: the name kept here is the one shown.
+    main.code(3, &main.people[0], "lina_new");
+    main.app.click("It matches, add them");
+    main.commands();
+    main.ended(3, ExchangeOutcome::Interrupted { known: true });
+    main.shows(&[
+        "The exchange was interrupted: nobody was added. You may need a new passphrase to reach lina again.",
+    ]);
+}
+
+#[test]
+fn an_expired_phrase_leaves_the_screen_when_the_clock_goes_back() {
+    let main = Main::with(&[]);
+    main.issue();
+    // Set back two hours: the wall clock alone would give it three hours.
+    main.app.clock.shift_wall(-2 * 3600 * 1000);
+    main.pass(HOUR - 1);
+    main.shows(&["expires in 00:01"]);
+    main.pass(1);
+    main.shows(&["This passphrase has expired."]);
+    main.hides("tiger");
+    assert!(matches!(
+        main.commands().as_slice(),
+        [Command::CancelPhrase(InviteId(7))]
+    ));
+}
+
+#[test]
+fn a_shown_message_never_changes_its_text() {
+    let main = Main::with(&["lina"]);
+    main.app.click("lina, contact, offline");
+    let key = main.received(0, "first words");
+    let person = &main.people[0];
+    // The same key again, with other words and another state.
+    main.event(Event::Message(MessageView {
+        key,
+        room: person.room,
+        author: person.id,
+        sent_at: main.app.clock.wall(),
+        mode: MessageMode::Permanent,
+        body: Body::Text("other words".into()),
+        state: MessageState::Refused,
+    }));
+    main.shows(&["first words"]);
+    main.hides("other words");
+    // Only the state follows, for its own messages.
+    let body = Body::Text("mine".into());
+    let mine = main.message(0, MessageMode::Ephemeral, MessageState::Pending, body);
+    main.event(Event::Message(MessageView {
+        key: mine,
+        room: person.room,
+        author: main.me,
+        sent_at: main.app.clock.wall(),
+        mode: MessageMode::Ephemeral,
+        body: Body::Text("not mine".into()),
+        state: MessageState::Refused,
+    }));
+    main.shows(&["mine, not delivered"]);
+    main.hides("not mine");
 }

@@ -164,6 +164,12 @@ impl Outbox {
         if self.refused(contact, key) {
             return Ok(true);
         }
+        // Read first: a contact may acknowledge anything, as often as it likes, and
+        // each write is a commit to the disk.
+        let record = store.get(Table::Outbox, &contact.to_bytes())?;
+        if !parse_ids(record.as_ref().map(|r| r.as_slice()))?.contains(&key.id) {
+            return Ok(false);
+        }
         store.update(|txn| {
             let contact = contact.to_bytes();
             let record = txn.get(Table::Outbox, &contact)?;
@@ -191,5 +197,41 @@ impl Outbox {
     ) -> Result<bool, StoreError> {
         Ok(!self.ephemeral.contains_key(contact)
             && store.get(Table::Outbox, &contact.to_bytes())?.is_none())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use akiba_proto::identity::Identity;
+    use akiba_store::kdf::KdfParams;
+
+    #[test]
+    fn acknowledging_an_unknown_message_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let fast = KdfParams {
+            m_cost_kib: 64,
+            t_cost: 1,
+            p_cost: 1,
+        };
+        let store = EncryptedStore::create(dir.path(), b"password", fast).unwrap();
+        let contact = Identity::generate().public();
+        let mut outbox = Outbox::new();
+        let unknown = MessageKey {
+            author: contact,
+            id: MessageId([5; 16]),
+        };
+        // Locked while open, on Windows: only what the system says of it.
+        let file = || {
+            let meta = std::fs::metadata(dir.path().join("profile.redb")).unwrap();
+            (meta.len(), meta.modified().unwrap())
+        };
+        let before = file();
+        std::thread::sleep(Duration::from_millis(50));
+        // Not one of the waiting messages: a contact can send as many as it likes.
+        for _ in 0..3 {
+            assert!(!outbox.delivered(&store, &contact, &unknown).unwrap());
+        }
+        assert!(file() == before, "the profile was written");
     }
 }

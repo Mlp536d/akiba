@@ -179,7 +179,7 @@ Nouvelles tables (`akiba_store::record::Table`) : `Rooms = 11`, `RoomChain = 12`
   - `ExchangeOutcome::Interrupted { known: bool }` : `known` ajoute `You may need a new passphrase to reach {name} again.`
 - Corrections de la même zone : une phrase est retirée de l'écran dès la première échéance, monotone ou murale ; `Outbox::delivered` n'ouvre une écriture que si la clé attend ; `Conversations::add` ne remplace jamais le texte d'un message déjà affiché, seulement son état.
 
-- [ ] **Étape 1 : tests**
+- [x] **Étape 1 : tests**
 
 ```rust
 #[tokio::test] async fn first_messages_arrive_within_seconds_of_the_exchange() // private services set_down: message delivered < 5 s
@@ -192,11 +192,18 @@ Nouvelles tables (`akiba_store::record::Table`) : `Rooms = 11`, `RoomChain = 12`
 #[test] fn acknowledging_an_unknown_message_writes_nothing()
 ```
 
-- [ ] **Étape 2 : lancer** `cargo test -q --locked -p akiba-core --test runtime`. Attendu : échecs.
-- [ ] **Étape 3 : implémenter.**
-- [ ] **Étape 4 : vérifier** `akiba-core`, `akiba-ui`, clippy, fmt. Mettre à jour « Devenir contact » dans `docs/securite.md`.
-- [ ] **Étape 5 : commit** `git commit -m "feat(core): keep the passphrase connection as the first session"`
+- [x] **Étape 2 : lancer** `cargo test -q --locked -p akiba-core --test runtime`. Attendu : échecs.
+- [x] **Étape 3 : implémenter.**
+- [x] **Étape 4 : vérifier** `akiba-core`, `akiba-ui`, clippy, fmt. Mettre à jour « Devenir contact » dans `docs/securite.md`.
+- [x] **Étape 5 : commit** `git commit -m "feat(core): keep the passphrase connection as the first session"`
 - [ ] **Étape 6 : `/security-review`.**
+- **Écarts à l'exécution (23/12/2026)** :
+  - Les trames de session passent dans `FrameSealer::seal_bytes` et `FrameOpener::open_bytes`, à la suite des numéros de l'échange ; c'est le `Link` qui scelle et ouvre, une fois `Link::seal` appelé. Aucun nouveau message de phrase.
+  - Liste pleine : `create_phrase` et `join` ne refusent plus d'avance ; `ContactBook::upsert`, qui refusait déjà un inconnu, tranche à la fin. Le test `a_full_contact_book_neither_issues_nor_types_a_phrase` est remplacé par `a_known_contact_can_exchange_again_when_the_list_is_full`.
+  - `a_lost_phrase_connection_falls_back_to_calls` : la connexion tombe avec le runtime de lina (sortie, puis redémarrage). Le réseau en mémoire ne sait pas couper un seul flux.
+  - La fin de `a_phrase_serves_once_even_during_the_exchange` change : le service temporaire vit encore (il porte la session), mais n'admet plus personne.
+  - Le nom de « You may need a new passphrase to reach {name} again » est celui que la personne a donné au contact, pas le pseudo annoncé.
+  - `Conversations::add` garde aussi la place (le salon) d'un message déjà affiché. Test en plus : `an_exchange_interrupted_with_a_contact_says_a_new_phrase_may_be_needed`.
 
 ### Task 4: Journal permanent - volume, effacement, suppression signée
 

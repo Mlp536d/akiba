@@ -74,7 +74,8 @@ impl MainScreen {
                 phrase,
                 expires_at,
             } => {
-                let given_up = self.phrase.created(id, phrase, expires_at);
+                let mono = self.clock.mono();
+                let given_up = self.phrase.created(id, phrase, expires_at, mono);
                 self.command(given_up);
             }
             Event::ExchangeCode {
@@ -83,7 +84,12 @@ impl MainScreen {
                 peer,
                 nick,
             } => self.phrase.code(id, code, peer, nick),
-            Event::ExchangeEnded { id, outcome } => self.phrase.ended(id, outcome),
+            Event::ExchangeEnded { id, outcome } => {
+                let peer = self.phrase.peer().map(|peer| peer.identity);
+                let contact = peer.and_then(|id| self.talk.contact(&id));
+                let name = contact.map(|contact| self.talk.label(contact));
+                self.phrase.ended(id, outcome, name);
+            }
             Event::Nick(nick) => self.talk.set_me(nick),
             Event::Contacts(contacts) => self.talk.set_contacts(contacts),
             Event::ContactOnline { id, online } => self.talk.set_online(&id, online),
@@ -245,7 +251,7 @@ impl MainScreen {
         ui.set_service(service.into());
 
         let now = self.clock.wall();
-        let expired = self.phrase.expire(now);
+        let expired = self.phrase.expire(now, self.clock.mono());
         if expired.is_some() {
             self.command(expired);
             self.refresh_phrase(ui);
@@ -331,7 +337,7 @@ impl MainScreen {
                 PhraseStep::Added
             }
             Step::Failed(why) => {
-                view.set_outcome((*why).into());
+                view.set_outcome(why.as_str().into());
                 PhraseStep::Failed
             }
         };

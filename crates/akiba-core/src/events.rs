@@ -85,7 +85,11 @@ pub enum ExchangeOutcome {
     Added(ContactView),
     Refused(AbortReason),
     /// The connection was lost, or this side failed: a new phrase is needed.
-    Interrupted,
+    /// `known`: the other person was a contact already, whose keys may now differ on
+    /// the two sides.
+    Interrupted {
+        known: bool,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

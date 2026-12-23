@@ -769,8 +769,12 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
                 }
             }
             Stage::Session(contact) => {
+                let frame = frame.map(|f| {
+                    let f = link.unseal(f).ok_or(WireError::Malformed)?;
+                    decode_frame(&f)
+                });
                 self.keep(id, link, deadline, Stage::Session(contact));
-                match frame.map(|f| decode_frame(&f)) {
+                match frame {
                     Some(Ok(frame)) => {
                         let now = self.now();
                         if let Some(session) = self.sessions.get_mut(&contact) {
@@ -785,7 +789,10 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
             }
             Stage::Exchange(exchange) => match frame {
                 Some(frame) => self.on_exchange_frame(id, link, deadline, exchange, &frame),
-                None => self.exchange_over(&exchange, ExchangeOutcome::Interrupted),
+                None => {
+                    let outcome = self.interrupted(&exchange);
+                    self.exchange_over(&exchange, outcome);
+                }
             },
         }
     }
@@ -1297,8 +1304,9 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         });
     }
 
+    /// Also when the list is full: the end of the exchange decides, once it knows
+    /// whether the other person is a contact already.
     fn create_phrase(&mut self) -> Result<(), UserError> {
-        self.local.book.ensure_can_add()?;
         let (wall, mono) = (self.local.clock.wall(), self.now());
         let (id, phrase) = self.invites.issue(wall, mono);
         let ttl = u64::try_from(PHRASE_TTL.as_millis()).unwrap_or(0);
@@ -1426,8 +1434,8 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
 
     // Phrases typed here.
 
+    /// As [`Core::create_phrase`], also when the list is full.
     fn join(&mut self, text: &PhraseText) -> Result<(), UserError> {
-        self.local.book.ensure_can_add()?;
         let phrase = Phrase::parse(text.as_str())?;
         self.stop_joining();
         let id = ExchangeId(self.new_id());
@@ -1503,7 +1511,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
             Ok(started) => started,
             Err(e) => {
                 warn!("phrase exchange not started: {e}");
-                let outcome = ExchangeOutcome::Interrupted;
+                let outcome = ExchangeOutcome::Interrupted { known: false };
                 return self.out.push_back(Event::ExchangeEnded { id, outcome });
             }
         };
@@ -1620,31 +1628,39 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
                 warn!("phrase exchange failed: {e}");
                 let reason = AbortReason::Cancelled;
                 send_sealed(&link, &mut exchange.sealer, &[PhraseMsg::Abort { reason }]);
-                return self.exchange_over(&exchange, ExchangeOutcome::Interrupted);
+                let outcome = self.interrupted(&exchange);
+                return self.exchange_over(&exchange, outcome);
             }
         };
         if let Some(Step::Done(new)) = event {
-            // Kept here before the other side is told it can keep us.
-            let outcome = match self.add_contact(*new) {
-                Ok(contact) => {
-                    send_sealed(&link, &mut exchange.sealer, &send);
-                    ExchangeOutcome::Added(contact)
+            let contact = new.identity;
+            // Kept here before the other side is told it can keep us. A full list
+            // refuses only someone new.
+            match self.add_contact(*new) {
+                Ok(view) => {
+                    let sent = send_sealed(&link, &mut exchange.sealer, &send);
+                    self.exchange_over(&exchange, ExchangeOutcome::Added(view));
+                    if sent {
+                        self.go_on_as_session(connection, link, exchange, contact);
+                    }
                 }
                 // Closed without a word, as if the connection were lost: a reason
                 // could tell the other side who the contacts are.
                 Err(e) => {
                     self.out.push_back(Event::Error(e));
-                    ExchangeOutcome::Interrupted
+                    let outcome = self.interrupted(&exchange);
+                    self.exchange_over(&exchange, outcome);
                 }
-            };
-            return self.exchange_over(&exchange, outcome);
+            }
+            return;
         }
         let sent = send_sealed(&link, &mut exchange.sealer, &send);
         if let Some(Step::Aborted(reason)) = event {
             return self.exchange_over(&exchange, ExchangeOutcome::Refused(reason));
         }
         if !sent {
-            return self.exchange_over(&exchange, ExchangeOutcome::Interrupted);
+            let outcome = self.interrupted(&exchange);
+            return self.exchange_over(&exchange, outcome);
         }
         if let (Some(Step::ShowCode { code, peer, nick }), Some(id)) = (event, exchange.id) {
             deadline = Some(self.now() + COMPARE_TIMEOUT);
@@ -1657,6 +1673,36 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
             });
         }
         self.keep(connection, link, deadline, Stage::Exchange(exchange));
+    }
+
+    /// The exchange proved both identities: its connection goes on as the first
+    /// session of the two contacts, without a new `Hello` and without waiting for the
+    /// private services to be published. The frames stay sealed with the keys of the
+    /// exchange. The one who typed the phrase is the client. On the issuer's side the
+    /// temporary service lives as long as this connection, and lets nobody else in.
+    fn go_on_as_session(
+        &mut self,
+        connection: u64,
+        mut link: Link,
+        exchange: Box<Exchange>,
+        contact: PublicIdentity,
+    ) {
+        let client = match exchange.side {
+            Side::Joiner(_) => self.local.me(),
+            Side::Issuer(_) => contact,
+        };
+        let Exchange { sealer, opener, .. } = *exchange;
+        link.seal(sealer, opener);
+        self.open_session(connection, link, contact, client);
+    }
+
+    /// Lost, or failed here. Between known contacts, the keys may now differ on the
+    /// two sides.
+    fn interrupted(&self, exchange: &Exchange) -> ExchangeOutcome {
+        let known = exchange
+            .peer
+            .is_some_and(|p| self.local.book.get(&p).is_some());
+        ExchangeOutcome::Interrupted { known }
     }
 
     /// Stops an exchange from here, telling the other side.

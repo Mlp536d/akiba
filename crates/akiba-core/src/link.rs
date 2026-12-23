@@ -1,15 +1,16 @@
 //! One connection, as a reader task and a writer task: the runtime never waits
 //! for the network, and no read is ever cancelled halfway through a frame.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{Instant, timeout, timeout_at};
+use zeroize::Zeroizing;
 
-use crate::framing::{read_frame, write_frame};
+use crate::framing::{FrameOpener, FrameSealer, read_frame, write_frame};
 
 /// Frames waiting to be written. Past it the other side is not reading.
 const QUEUE: usize = 256;
@@ -33,6 +34,9 @@ impl Drop for Task {
 /// Dropping it stops reading, writes what is queued, then closes.
 pub(crate) struct Link {
     queue: mpsc::Sender<Vec<u8>>,
+    /// The keys of the phrase exchange that opened the connection, once it goes on
+    /// as a session.
+    sealed: Option<Mutex<(FrameSealer, FrameOpener)>>,
     _reader: Task,
 }
 
@@ -81,13 +85,41 @@ impl Link {
         });
         Link {
             queue,
+            sealed: None,
             _reader: reader,
         }
     }
 
-    /// Queues a frame; `false` if the connection is lost or stuck.
+    /// From now on, every frame is sealed and opened with these keys, in the order of
+    /// the exchange they come from.
+    pub(crate) fn seal(&mut self, sealer: FrameSealer, opener: FrameOpener) {
+        self.sealed = Some(Mutex::new((sealer, opener)));
+    }
+
+    /// Queues a frame; `false` if the connection is lost or stuck, or the frame could
+    /// not be sealed: the connection must then be closed.
     pub(crate) fn send(&self, frame: Vec<u8>) -> bool {
+        let frame = match &self.sealed {
+            None => frame,
+            Some(keys) => {
+                let mut keys = keys.lock().unwrap_or_else(PoisonError::into_inner);
+                match keys.0.seal_bytes(&frame) {
+                    Ok(sealed) => sealed,
+                    Err(_) => return false,
+                }
+            }
+        };
         self.queue.try_send(frame).is_ok()
+    }
+
+    /// A frame received, as it was before sealing; `None` if it is not the next one
+    /// of the other side: the connection must then be closed.
+    pub(crate) fn unseal(&self, frame: Vec<u8>) -> Option<Zeroizing<Vec<u8>>> {
+        let Some(keys) = &self.sealed else {
+            return Some(Zeroizing::new(frame));
+        };
+        let mut keys = keys.lock().unwrap_or_else(PoisonError::into_inner);
+        keys.1.open_bytes(&frame).ok()
     }
 }
 
