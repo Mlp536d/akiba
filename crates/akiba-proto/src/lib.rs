@@ -4,6 +4,7 @@ pub mod deletion;
 pub mod identity;
 pub mod message;
 pub mod phrase;
+pub mod room;
 pub mod session;
 pub mod wire;
 

@@ -179,6 +179,35 @@ impl fmt::Display for Fingerprint {
     }
 }
 
+/// Letters, digits, `_` and `-`, 1 to `max` characters.
+fn saved_rules(s: &str, max: usize) -> Result<(), NickError> {
+    if s.is_empty() {
+        return Err(NickError::Empty);
+    }
+    if s.chars().count() > max {
+        return Err(NickError::TooLong);
+    }
+    if let Some(c) = s
+        .chars()
+        .find(|c| !(c.is_alphanumeric() || *c == '_' || *c == '-'))
+    {
+        return Err(NickError::ForbiddenChar(c));
+    }
+    Ok(())
+}
+
+/// Rules of a new name (nick or room name): composed (NFC), then the rules of
+/// plan 2, then refused if it could pass for another (UTS 39).
+pub(crate) fn name_rules(s: &str, max: usize) -> Result<String, NickError> {
+    let name: String = s.nfc().collect();
+    saved_rules(&name, max)?;
+    let allowed = name.chars().all(GeneralSecurityProfile::identifier_allowed);
+    if !allowed || !name.as_str().is_single_script() {
+        return Err(NickError::Misleading);
+    }
+    Ok(name)
+}
+
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Nick(String);
 
@@ -187,32 +216,13 @@ impl Nick {
     /// pass for another (UTS 39: an identifier character not allowed, such as
     /// an invisible letter, or letters of more than one alphabet).
     pub fn parse(s: &str) -> Result<Nick, NickError> {
-        let nick = Nick::from_saved(&s.nfc().collect::<String>())?;
-        let allowed = nick
-            .0
-            .chars()
-            .all(GeneralSecurityProfile::identifier_allowed);
-        if !allowed || !nick.0.as_str().is_single_script() {
-            return Err(NickError::Misleading);
-        }
-        Ok(nick)
+        name_rules(s, MAX_NICK_CHARS).map(Nick)
     }
 
     /// The rules of plan 2, only to read back what the profile saved: a contact
     /// or a profile named then never becomes unreadable.
     pub fn from_saved(s: &str) -> Result<Nick, NickError> {
-        if s.is_empty() {
-            return Err(NickError::Empty);
-        }
-        if s.chars().count() > MAX_NICK_CHARS {
-            return Err(NickError::TooLong);
-        }
-        if let Some(c) = s
-            .chars()
-            .find(|c| !(c.is_alphanumeric() || *c == '_' || *c == '-'))
-        {
-            return Err(NickError::ForbiddenChar(c));
-        }
+        saved_rules(s, MAX_NICK_CHARS)?;
         Ok(Nick(s.to_owned()))
     }
 

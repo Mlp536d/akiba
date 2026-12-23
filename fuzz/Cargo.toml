@@ -58,3 +58,10 @@ path = "fuzz_targets/deletion.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "room_state"
+path = "fuzz_targets/room_state.rs"
+test = false
+doc = false
+bench = false

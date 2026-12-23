@@ -13,6 +13,7 @@ use crate::{PROTOCOL_VERSION, SUPPORTED_VERSIONS};
 
 const MESSAGE_DOMAIN: &[u8] = b"akiba/msg/v1";
 const DIRECT_ROOM_DOMAIN: &[u8] = b"akiba/dm/v1";
+const PRIVATE_ROOM_DOMAIN: &[u8] = b"akiba/room/v1";
 
 /// Maximum text size of a message, in UTF-8 bytes.
 pub const MAX_TEXT_BYTES: usize = 4096;
@@ -44,6 +45,15 @@ impl RoomId {
         hasher.update(DIRECT_ROOM_DOMAIN);
         hasher.update(low);
         hasher.update(high);
+        RoomId(hasher.finalize().into())
+    }
+
+    /// Room of a private room: SHA-256("akiba/room/v1" || MLS group id). Its own
+    /// domain, so it never takes the id of a conversation.
+    pub fn private(group_id: &[u8; 32]) -> RoomId {
+        let mut hasher = Sha256::new();
+        hasher.update(PRIVATE_ROOM_DOMAIN);
+        hasher.update(group_id);
         RoomId(hasher.finalize().into())
     }
 }
