@@ -261,7 +261,10 @@ impl From<PermanentError> for UserError {
             PermanentError::Damaged => UserError::ProfileDamaged,
             PermanentError::Store(e) => e.into(),
             PermanentError::Invalid(e) => e.into(),
-            PermanentError::NotPermanent | PermanentError::Equivocation => UserError::Internal,
+            PermanentError::NotPermanent
+            | PermanentError::Equivocation
+            | PermanentError::QuotaReached { .. }
+            | PermanentError::InvalidDeletion => UserError::Internal,
         }
     }
 }

@@ -51,3 +51,10 @@ path = "fuzz_targets/dm_payload.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "deletion"
+path = "fuzz_targets/deletion.rs"
+test = false
+doc = false
+bench = false

@@ -224,7 +224,7 @@ Nouvelles tables (`akiba_store::record::Table`) : `Rooms = 11`, `RoomChain = 12`
   - `EphemeralStore::remove_room(&mut self, room: &RoomId) -> Vec<MessageKey>`.
   - `EncryptedStore::request_compaction()` : note la demande, exécutée par `Database::compact` à l'ouverture suivante, avant toute lecture. Un échec est ignoré et retenté.
 
-- [ ] **Étape 1 : tests**
+- [x] **Étape 1 : tests**
 
 ```rust
 #[test] fn a_contact_past_its_quota_is_refused_and_ours_still_pass()
@@ -241,10 +241,20 @@ Nouvelles tables (`akiba_store::record::Table`) : `Rooms = 11`, `RoomChain = 12`
 proptest! { #[test] fn deletion_decode_never_panics(..) }
 ```
 
-- [ ] **Étape 2 : lancer** `cargo test -q --locked -p akiba-messages`. Attendu : échec de compilation.
-- [ ] **Étape 3 : implémenter.**
-- [ ] **Étape 4 : vérifier** `akiba-proto`, `akiba-store`, `akiba-messages`, clippy, fmt, et la cible `deletion` 60 s.
-- [ ] **Étape 5 : commit** `git commit -m "feat(messages): quotas, erasable conversations and signed deletions"`
+- [x] **Étape 2 : lancer** `cargo test -q --locked -p akiba-messages`. Attendu : échec de compilation.
+- [x] **Étape 3 : implémenter.**
+- [x] **Étape 4 : vérifier** `akiba-proto`, `akiba-store`, `akiba-messages`, clippy, fmt, et la cible `deletion` 60 s.
+- [x] **Étape 5 : commit** `git commit -m "feat(messages): quotas, erasable conversations and signed deletions"`
+- **Écarts à l'exécution (23/12/2026)** :
+  - `append(msg)` reste, sans limite (`Quota::NONE`, ajouté) : ce sont nos propres messages. La limite passe par `append_with(msg, &Quota)` et `append_in(txn, msg, &Quota)`. Le `Outbox` appelle `append_in` avec `Quota::NONE`. Dans `akiba-core/src/events.rs`, `QuotaReached` et `InvalidDeletion` donnent pour l'instant `UserError::Internal` (la tâche 5 les traite).
+  - `delete_for_everyone(&SignedDeletion)` prend le salon dans la suppression et rend `true` si la suppression est nouvelle (message remplacé, ou gardée en attendant le message), `false` s'il était déjà supprimé. Une suppression mal signée donne `PermanentError::InvalidDeletion`.
+  - Une suppression gardée avant son message prend de la place, comptée pour l'auteur du message visé : sinon un contact pourrait remplir le disque de suppressions. `delete_with(&SignedDeletion, &Quota)` la refuse au-delà de la limite ; remplacer un message présent n'est jamais refusé. Test en plus : `a_deletion_kept_ahead_takes_space_and_can_be_refused`.
+  - `StoredEntry::Deleted` gagne `deletion: Option<SignedDeletion>` (`None` pour une marque du plan 2). Un message supprimé qui revient avec un autre contenu est un doublon, plus une équivoque.
+  - Effacement : le premier lot note la fin visée et la date dans `RoomLogs`, sous la clé `salon || "erase"`. `erase_step` (un lot, rend `true` à la fin) et `pending_erase(room)` sont publics, pour que la tâche 5 reprenne un effacement interrompu au démarrage. Un effacement repris garde sa date d'origine, et les messages arrivés après son début restent.
+  - Les messages du plan 2 n'ont jamais été comptés : leur place compte pour zéro, et la rendre ne fait jamais passer un compteur sous zéro.
+  - `akiba_store::record::sealed_len(len)` donne la taille scellée ; `EncryptedStore::compaction_pending()` dit si une compaction attend. La compaction (`CompactionMode::Maximum`) a lieu après la vérification du mot de passe : un mauvais mot de passe ne touche pas au fichier.
+  - `SignedDeletion` : versions 2 à `PROTOCOL_VERSION`, 256 octets au plus (environ 190), erreurs de lecture `WireError`.
+  - Tests en plus : `quota_constants_follow_the_owner_decision`, `a_compaction_request_is_carried_out_at_the_next_open`, `sealed_len_is_the_size_written`, `remove_room_forgets_only_that_room`, `a_signed_deletion_verifies_and_round_trips`, `decode_is_strict`.
 
 ### Task 5: Limite, effacement, suppression et historique dans les conversations
 

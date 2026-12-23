@@ -207,6 +207,21 @@ impl<C: Clock + Clone> EphemeralStore<C> {
         before - self.entries.len()
     }
 
+    /// Forgets every message of `room` and returns their keys. The keys stay in the
+    /// seen cache, so a replay is a duplicate and is not shown again.
+    pub fn remove_room(&mut self, room: &RoomId) -> Vec<MessageKey> {
+        let mut removed = Vec::new();
+        self.entries.retain(|key, e| {
+            let keep = e.msg.message.room != *room;
+            if !keep {
+                removed.push(*key);
+            }
+            keep
+        });
+        self.per_room.remove(room);
+        removed
+    }
+
     pub fn len(&self) -> usize {
         self.entries.len()
     }

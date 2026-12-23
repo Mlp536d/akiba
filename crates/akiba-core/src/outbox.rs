@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use akiba_messages::clock::Clock;
 use akiba_messages::ephemeral::EPHEMERAL_TTL;
-use akiba_messages::permanent::{PermanentError, PermanentLog, StoredEntry, append_in};
+use akiba_messages::permanent::{PermanentError, PermanentLog, Quota, StoredEntry, append_in};
 use akiba_proto::identity::PublicIdentity;
 use akiba_proto::message::{MessageId, MessageKey, MessageMode, RoomId, SignedMessage};
 use akiba_store::record::Table;
@@ -75,7 +75,8 @@ impl Outbox {
                 Ok(())
             }
             MessageMode::Permanent => store.update(|txn| {
-                append_in(txn, &message)?;
+                // Our own messages: never limited.
+                append_in(txn, &message, &Quota::NONE)?;
                 let key = contact.to_bytes();
                 let record = txn.get(Table::Outbox, &key)?;
                 let mut ids = parse_ids(record.as_ref().map(|r| r.as_slice()))?;

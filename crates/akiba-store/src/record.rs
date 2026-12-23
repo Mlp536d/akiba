@@ -11,6 +11,7 @@ use zeroize::Zeroizing;
 pub const MAX_VALUE_BYTES: usize = 16 * 1024 * 1024;
 
 const NONCE_LEN: usize = 24;
+const TAG_LEN: usize = 16;
 const HEADER_LEN: usize = 4;
 const BUCKETS: [usize; 5] = [256, 1024, 4096, 16_384, 65_536];
 const AD_PREFIX: &[u8] = b"akiba/store/v1";
@@ -30,6 +31,8 @@ pub enum Table {
     MlsState = 8,
     Onion = 9,
     Outbox = 10,
+    /// Space taken by permanent messages, per room and per author in a room.
+    Usage = 14,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -53,6 +56,16 @@ fn bucket_for(needed: usize) -> Option<usize> {
     }
     let step = BUCKETS[BUCKETS.len() - 1];
     needed.div_ceil(step).checked_mul(step)
+}
+
+/// Size on disk of a sealed value of `value_len` bytes: nonce, padded value, tag.
+/// `None` beyond what `pad` accepts.
+pub fn sealed_len(value_len: usize) -> Option<usize> {
+    if value_len > MAX_VALUE_BYTES {
+        return None;
+    }
+    let padded = bucket_for(value_len.checked_add(HEADER_LEN)?)?;
+    padded.checked_add(NONCE_LEN + TAG_LEN)
 }
 
 /// Opaque, deterministic database key: HMAC-SHA256 over `table || key`.
