@@ -21,6 +21,7 @@ Chaque membre est joignable par un service onion, ce qui suppose de **l'héberge
 - **Disque** : arti ne garde dans `<profil>/tor/` que ses gardes, ses délais mesurés et l'annuaire du réseau. Ses dossiers de services portent un simple numéro (jamais l'adresse) et sont effacés à chaque démarrage.
 - **TLS** : `rustls` avec le moteur `ring`, pour ne pas dépendre de l'OpenSSL du système. rustls marque `ring` déprécié, faute d'échange de clés post-quantique ; TLS ne protège ici que le lien vers le premier relais, les messages gardent X-Wing. aws-lc-rs (C, CMake), que recommande arti, reste possible en changeant une ligne.
 - **Un flux par circuit** : un service donne un seul flux par circuit de rendez-vous, pour toute la vie du circuit. Un contact retiré ne peut rien rouvrir sur un circuit déjà établi. S'il a gardé l'ancien descripteur, il peut encore joindre le service tant que les points d'introduction n'ont pas changé : c'est la session qui le refuse, après l'avoir authentifié. 512 circuits au plus par service.
+- **Liste des clés autorisées, publiée à nouveau après chaque changement** : au bout de 125 s, puis de 310 s. arti 0.49 peut perdre un changement (`tor-hsservice`, `publish/reactor.rs`, leur TODO #1098). Si un envoi commencé avant le changement se termine après, arti croit les répertoires à jour, et la nouvelle liste ne part qu'une à deux heures plus tard. Un contact retiré gardait donc l'accès au descripteur, et un nouveau contact ne pouvait pas nous joindre. arti ignore une configuration identique : les noms internes des clés changent donc à chaque envoi. 125 s dépasse deux fois la minute qu'arti attend entre deux envois ; 310 s dépasse les 5 minutes qu'il laisse à un envoi. Coût : deux publications de plus par changement. À revoir à chaque mise à jour d'arti.
 - **Joignabilité** : une sonde de l'application se connecte au service par Tor ([ADR 0011](0011-services-onion-par-utilisateur.md)). L'état `Running` d'arti peut arriver plusieurs minutes après que le service est joignable (184 s contre 31 s pour le premier hôte du spike) ; il ne sert pas d'indicateur pour l'interface.
 - **Ponts** : arti lance lyrebird (Go, livré avec l'app, à côté de l'exécutable) pour obfs4, Snowflake et WebTunnel, uniquement si l'utilisateur active les ponts.
   - Ponts intégrés à l'app ou collés par l'utilisateur. Pas de récupération automatique (Moat) dans le MVP.
@@ -50,12 +51,14 @@ Tests de `crates/akiba-tor/tests/arti.rs` sur le vrai réseau Tor, essais de 20 
 | Premier accès à un nouveau service | 3 à 25 s |
 | Clé ajoutée à un service en marche | utilisable après 76 à 79 s (arti publie au plus une fois par minute) |
 | Clé retirée | nouvel accès refusé après 66 à 150 s |
+| Clé ajoutée ou retirée peu après un autre changement, avant le renvoi automatique | changement perdu 3 fois sur 10 |
+| Clé ajoutée ou retirée pendant un envoi, avec le renvoi automatique | **8 sur 8** : 4 ajouts en 63 à 129 s, 4 retraits en 134 à 138 s ; perte, au moins partielle, vue dans les journaux d'arti puis rattrapée à 125 s pour un ajout et les 4 retraits |
 | Descripteur de 150 clés | publié, accès avec la clé, refus sans |
 | Descripteur de 375 clés | refusé par arti, signalé par la couche `problems` |
 | Refus HTTP 400 par des répertoires | aucun dans la plupart des séries ; vus dans une seule, pendant un redémarrage |
 | Deux applications complètes : phrase, codes, contact, un message dans chaque sens | réussi en 139 à 154 s |
 
-**Linux et macOS non vérifiés** : le workflow manuel `.github/workflows/tor.yml` est écrit, pas encore lancé.
+**Linux et macOS** : `.github/workflows/tor.yml`, lancé deux fois le 23/12/2026. Les deux applications complètes ont réussi les deux fois sur les trois systèmes (contacts en 146 à 289 s). Avec le renvoi automatique, clé ajoutée en 66 à 76 s et retirée en 65 à 138 s sur les trois. Un test, celui du flux unique par circuit, a échoué une fois sous Windows puis une fois sous macOS : ouverture de connexion trop lente sous macOS ; cause non prouvée sous Windows. Il change maintenant de circuit, comme l'application.
 
 ## Conséquences
 
