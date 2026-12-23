@@ -1,4 +1,4 @@
-use akiba_proto::identity::{Identity, IdentityError, Nick, PublicIdentity};
+use akiba_proto::identity::{Identity, IdentityError, Nick, NickError, PublicIdentity};
 use sha2::{Digest, Sha256};
 
 fn hex(bytes: &[u8]) -> String {
@@ -96,6 +96,75 @@ fn nick_rules() {
     ] {
         assert!(Nick::parse(bad).is_err(), "{bad}");
     }
+}
+
+#[test]
+fn invisible_and_mixed_script_nicks_are_refused() {
+    for bad in [
+        // Hangul filler, a letter that shows nothing.
+        "\u{3164}",
+        "lina\u{3164}",
+        // Latin with a Cyrillic "е".
+        "k\u{0435}nji",
+        // Latin with a Greek "ο".
+        "n\u{03bf}or",
+        // Not invisible, but discouraged in names.
+        "\u{01c3}sam",
+    ] {
+        assert_eq!(Nick::parse(bad), Err(NickError::Misleading), "{bad:?}");
+    }
+    // The old rules still come first.
+    assert_eq!(Nick::parse(""), Err(NickError::Empty));
+    assert_eq!(Nick::parse("a b"), Err(NickError::ForbiddenChar(' ')));
+    // A received nick is held to the same rules.
+    let saved = Nick::from_saved("k\u{0435}nji").unwrap();
+    let bytes = postcard::to_allocvec(&saved).unwrap();
+    assert!(postcard::from_bytes::<Nick>(&bytes).is_err());
+}
+
+#[test]
+fn accents_and_whole_other_alphabets_are_accepted() {
+    for ok in [
+        "zoé",
+        "кира",
+        "ゆき",
+        "大樹",
+        "ゆき2",
+        "noor-x",
+        "yuki_2",
+        "αθηνα",
+    ] {
+        assert_eq!(Nick::parse(ok).map(|n| n.to_string()), Ok(ok.to_owned()));
+    }
+    // A decomposed accent is composed first.
+    assert_eq!(Nick::parse("zoe\u{0301}").unwrap().as_str(), "zoé");
+    let nfd_too_long = "e\u{0301}".repeat(24);
+    assert_eq!(Nick::parse(&nfd_too_long).unwrap().as_str(), "é".repeat(24));
+}
+
+#[test]
+fn look_alikes_of_another_alphabet_are_found() {
+    let n = |s: &str| Nick::parse(s).unwrap();
+    // Whole Cyrillic "сор".
+    let cyrillic = n("\u{0441}\u{043e}\u{0440}");
+    assert!(cyrillic.looks_like(&n("cop")));
+    assert!(n("cop").looks_like(&cyrillic));
+    assert!(n("Lina").looks_like(&n("lina")));
+    assert!(n("rnoor").looks_like(&n("moor")));
+    assert!(n("Il").looks_like(&n("ll")));
+    assert!(n("kenji").looks_like(&n("kenji")));
+    assert!(!n("lina").looks_like(&n("noor")));
+    assert!(!n("lina").looks_like(&n("linas")));
+}
+
+#[test]
+fn saved_nicks_keep_the_old_rules() {
+    for old in ["k\u{0435}nji", "\u{3164}", "kenji"] {
+        assert_eq!(Nick::from_saved(old).unwrap().as_str(), old);
+    }
+    assert_eq!(Nick::from_saved(""), Err(NickError::Empty));
+    assert_eq!(Nick::from_saved("a b"), Err(NickError::ForbiddenChar(' ')));
+    assert_eq!(Nick::from_saved(&"a".repeat(25)), Err(NickError::TooLong));
 }
 
 #[test]

@@ -312,7 +312,7 @@ proptest! { #[test] fn deletion_decode_never_panics(..) }
   - `Nick::from_saved(&str) -> Result<Nick, NickError>` : anciennes règles, réservé à la relecture de la base. Un contact ou un profil du plan 2 ne devient jamais illisible.
   - `Nick::looks_like(&self, other: &Nick) -> bool` : égalité des squelettes (`confusable_detection::skeleton`) en minuscules. Remplace `alike` dans l'interface : tous les porteurs d'un pseudo ressemblant s'affichent avec leur empreinte.
 
-- [ ] **Étape 1 : tests**
+- [x] **Étape 1 : tests**
 
 ```rust
 #[test] fn invisible_and_mixed_script_nicks_are_refused() // U+3164 alone, "k\u{0435}nji"
@@ -322,10 +322,17 @@ proptest! { #[test] fn deletion_decode_never_panics(..) }
 #[test] fn a_look_alike_contact_shows_its_key_in_the_left_column()
 ```
 
-- [ ] **Étape 2 : lancer** `cargo test -q --locked -p akiba-proto --test identity`. Attendu : échecs.
-- [ ] **Étape 3 : implémenter.** `cargo deny check`, `cargo audit`, ligne dans `docs/dependances.md`.
-- [ ] **Étape 4 : vérifier** les crates touchées, clippy, fmt.
-- [ ] **Étape 5 : commit** `git commit -m "feat(proto): refuse misleading nicknames and detect look-alikes"`
+- [x] **Étape 2 : lancer** `cargo test -q --locked -p akiba-proto --test identity`. Attendu : échecs.
+- [x] **Étape 3 : implémenter.** `cargo deny check`, `cargo audit`, ligne dans `docs/dependances.md`.
+- [x] **Étape 4 : vérifier** les crates touchées, clippy, fmt.
+- [x] **Étape 5 : commit** `git commit -m "feat(proto): refuse misleading nicknames and detect look-alikes"`
+- **Écarts à l'exécution (23/12/2026)** :
+  - `looks_like` vaut aussi vrai quand les deux pseudos sont égaux en minuscules, comme l'ancien `alike`. Le squelette est pris deux fois, avant et après le passage en minuscules : `M`, `m` et `rn` se rejoignent, `Il` et `ll` aussi.
+  - L'interface s'en sert aussi pour retrouver un contact dans une commande (`/msg cop` demande lequel si `сор` existe). Un nom tapé selon les règles du plan 2 est encore reconnu. L'ordre de la colonne de gauche reste alphabétique, en minuscules.
+  - Les deux noms d'un contact sont relus comme texte, puis par `Nick::from_saved`. Le format de l'enregistrement ne change pas.
+  - Nouveau texte : `This nickname could pass for another: use letters of one alphabet, none hidden.` La ligne « Usurpateur de pseudo » de `docs/securite.md` le dit aussi.
+  - Test en plus : `saved_nicks_keep_the_old_rules` (`akiba-proto`). Le test d'interface vérifie aussi le refus de `/nick` avec un pseudo mêlant deux alphabets.
+  - Limite connue : un profil du plan 2 dont le pseudo est refusé maintenant s'ouvre, mais un contact à jour refuse ce pseudo pendant un échange de phrase. Il faut alors changer de pseudo (`/nick`).
 
 ## Partie B - Règles et groupe d'un salon
 

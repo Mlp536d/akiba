@@ -125,6 +125,9 @@ pub(crate) fn nick_error(error: NickError) -> &'static str {
         NickError::Empty => "Choose a nickname.",
         NickError::TooLong => "The nickname is too long: 24 characters at most.",
         NickError::ForbiddenChar(_) => "In a nickname, only letters, digits, - and _ are allowed.",
+        NickError::Misleading => {
+            "This nickname could pass for another: use letters of one alphabet, none hidden."
+        }
     }
 }
 

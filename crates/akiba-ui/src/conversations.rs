@@ -61,7 +61,8 @@ impl Conversations {
     }
 
     pub fn set_contacts(&mut self, mut contacts: Vec<ContactView>) {
-        contacts.sort_by_cached_key(|c| (alike(&c.local_name), c.identity.to_bytes()));
+        contacts
+            .sort_by_cached_key(|c| (c.local_name.as_str().to_lowercase(), c.identity.to_bytes()));
         for gone in &self.contacts {
             let kept = contacts.iter().any(|c| c.identity == gone.identity);
             if let Some(room) = self.rooms.get_mut(&gone.room).filter(|_| !kept) {
@@ -208,11 +209,11 @@ impl Conversations {
 
     /// Whether another name, this person's own included, could be taken for this one.
     fn ambiguous(&self, contact: &ContactView) -> bool {
-        let name = alike(&contact.local_name);
+        let name = &contact.local_name;
         let others = self.contacts.iter();
         let mut others = others.filter(|c| c.identity != contact.identity);
-        others.any(|c| alike(&c.local_name) == name)
-            || self.me.as_ref().is_some_and(|me| alike(me) == name)
+        others.any(|c| c.local_name.looks_like(name))
+            || self.me.as_ref().is_some_and(|me| me.looks_like(name))
     }
 
     /// `lina`, or `lina#a3f9c2e1` when the name alone could mislead.
@@ -230,11 +231,14 @@ impl Conversations {
             Some((name, prefix)) => (name, Some(prefix)),
             None => (typed, None),
         };
-        let name = name.to_lowercase();
+        // A name saved under the rules of plan 2 can still be typed.
+        let Ok(name) = Nick::parse(name).or_else(|_| Nick::from_saved(name)) else {
+            return Err(format!("{typed} is not one of your contacts."));
+        };
         let named = self.contacts.iter();
         let named = named.filter(|c| {
             let matches = |p| c.fingerprint.matches_prefix(p).unwrap_or(false);
-            alike(&c.local_name) == name && prefix.is_none_or(matches)
+            c.local_name.looks_like(&name) && prefix.is_none_or(matches)
         });
         let named: Vec<_> = named.collect();
         match named.as_slice() {
@@ -315,11 +319,6 @@ impl Conversations {
 /// One of the own permanent messages, which the core can delete for everyone.
 fn deletable(message: &MessageView) -> bool {
     message.mode == MessageMode::Permanent && message.state != MessageState::Received
-}
-
-/// Names a person could take for one another.
-fn alike(name: &Nick) -> String {
-    name.as_str().to_lowercase()
 }
 
 fn with_key(contact: &ContactView) -> String {

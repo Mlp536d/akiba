@@ -1318,6 +1318,53 @@ fn duplicate_nicks_show_fingerprints() {
 }
 
 #[test]
+fn a_look_alike_contact_shows_its_key_in_the_left_column() {
+    // "cop" in Latin, then the same shapes in Cyrillic.
+    let cyrillic = "\u{0441}\u{043e}\u{0440}";
+    let main = Main::with(&["cop", cyrillic, "noor", "rnoor"]);
+    let key = |i: usize| main.people[i].key();
+    main.shows(&[
+        &format!("cop#{}, contact", key(0)),
+        &format!("{cyrillic}#{}, contact", key(1)),
+        "noor, contact",
+        "rnoor, contact",
+    ]);
+    main.hides("noor#");
+    // Taking a look-alike of this person's own nickname shows too.
+    main.event(Event::Nick(nick("moor")));
+    main.shows(&[&format!("rnoor#{}, contact", key(3)), "noor, contact"]);
+    // Their messages carry the key as well.
+    main.app
+        .click(&format!("{cyrillic}#{}, contact, offline", key(1)));
+    main.received(1, "hi");
+    main.shows(&[&format!("{cyrillic}#{}, ", key(1))]);
+
+    // A command that could mean either asks which one.
+    main.say("/msg cop hi");
+    assert!(main.commands().is_empty());
+    let notice = main.notice();
+    assert!(notice.contains(&format!("cop#{}", key(0))), "{notice}");
+    assert!(
+        notice.contains(&format!("{cyrillic}#{}", key(1))),
+        "{notice}"
+    );
+    main.say(&format!("/msg cop#{} hi", &key(0)[..6]));
+    match main.commands().as_slice() {
+        [Command::Send { to, .. }] => assert_eq!(*to, main.people[0].id),
+        other => panic!("{other:?}"),
+    }
+
+    // A nickname that mixes alphabets is refused, and the screen says why.
+    main.say("/nick k\u{0435}nji");
+    assert!(main.commands().is_empty());
+    assert!(
+        main.notice().contains("could pass for another"),
+        "{}",
+        main.notice()
+    );
+}
+
+#[test]
 fn current_conversation_is_exposed_as_selected() {
     let main = Main::with(&["lina", "noor"]);
     let selected = |label: &str| {

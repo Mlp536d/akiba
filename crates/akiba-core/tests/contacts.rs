@@ -7,6 +7,7 @@ use akiba_mls::dm::DmGroup;
 use akiba_proto::identity::{Identity, Nick, PublicIdentity};
 use akiba_proto::message::{RoomId, Timestamp};
 use akiba_store::kdf::KdfParams;
+use akiba_store::profile::Profile;
 use akiba_store::record::Table;
 use akiba_store::store::EncryptedStore;
 use akiba_tor::{ClientAuthSecret, OnionIdentity};
@@ -104,6 +105,36 @@ fn contacts_survive_reopen_and_are_sealed_on_disk() {
     // The conversation is there too.
     let group = DmGroup::load(&store, &contact.room.0).unwrap().unwrap();
     assert_eq!(group.peer(), lina.public());
+}
+
+/// Plan 2 allowed names that are refused now: they stay readable on disk.
+#[test]
+fn a_contact_and_a_profile_saved_with_an_old_name_still_load() {
+    let old = Nick::from_saved("k\u{0435}nji").unwrap();
+    assert!(Nick::parse(old.as_str()).is_err());
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _) = Profile::create(dir.path(), old.clone(), "password", FAST).unwrap();
+    let (kenji, lina, noor) = (
+        Identity::generate(),
+        Identity::generate(),
+        Identity::generate(),
+    );
+    let mut book = ContactBook::load(&store).unwrap();
+    let mut new = new_contact(&kenji, &lina, "lina");
+    new.nick = Nick::from_saved("lina\u{3164}").unwrap();
+    book.upsert(&store, new, NOW).unwrap();
+    book.upsert(&store, new_contact(&kenji, &noor, "noor"), NOW)
+        .unwrap();
+    let hidden = Nick::from_saved("n\u{03bf}or").unwrap();
+    book.rename(&store, &noor.public(), hidden.clone()).unwrap();
+    drop(store);
+
+    let (store, profile) = Profile::unlock(dir.path(), "password").unwrap();
+    assert_eq!(profile.nick, old);
+    let read = ContactBook::load(&store).unwrap();
+    let lina = read.get(&lina.public()).unwrap();
+    assert_eq!(lina.nick_at_add.as_str(), "lina\u{3164}");
+    assert_eq!(read.get(&noor.public()).unwrap().local_name, hidden);
 }
 
 #[test]

@@ -121,7 +121,8 @@ impl Profile {
             .ok_or(ProfileError::Damaged)?;
         let nick = std::str::from_utf8(&nick_raw)
             .ok()
-            .and_then(|s| Nick::parse(s).ok())
+            // Plan 2 allowed some names that are refused now.
+            .and_then(|s| Nick::from_saved(s).ok())
             .ok_or(ProfileError::Damaged)?;
         Ok((store, Profile { nick, identity }))
     }

@@ -71,7 +71,18 @@ impl fmt::Debug for Contact {
 }
 
 /// Version, local name, nick at add, onion, reach key, their key, room, date.
-type Record = (u8, Nick, Nick, [u8; 32], [u8; 32], [u8; 32], [u8; 32], u64);
+/// The names are read with [`Nick::from_saved`]: plan 2 allowed some that are
+/// refused now.
+type Record = (
+    u8,
+    String,
+    String,
+    [u8; 32],
+    [u8; 32],
+    [u8; 32],
+    [u8; 32],
+    u64,
+);
 
 impl Contact {
     fn put(&self, txn: &mut StoreTxn<'_>) -> Result<(), ContactError> {
@@ -106,8 +117,8 @@ impl Contact {
         }
         Some(Contact {
             identity,
-            local_name,
-            nick_at_add,
+            local_name: Nick::from_saved(&local_name).ok()?,
+            nick_at_add: Nick::from_saved(&nick_at_add).ok()?,
             onion: OnionAddress::from_bytes(&onion).ok()?,
             reach_key: ClientAuthSecret::from_bytes(&reach_key),
             their_key: ClientAuthPublic::from_untrusted(&their_key).ok()?,
