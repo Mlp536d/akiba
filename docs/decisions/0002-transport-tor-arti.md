@@ -25,6 +25,9 @@ Chaque membre est joignable par un service onion, ce qui suppose de **l'héberge
 - **Ponts** : arti lance lyrebird (Go, livré avec l'app, à côté de l'exécutable) pour obfs4, Snowflake et WebTunnel, uniquement si l'utilisateur active les ponts.
   - Ponts intégrés à l'app ou collés par l'utilisateur. Pas de récupération automatique (Moat) dans le MVP.
   - Si lyrebird manque, l'app le dit clairement au lieu de laisser arti bloqué à 0 %. Au spike, sans lyrebird, arti ne s'est pas rabattu sur une connexion directe (un essai de 60 s, resté bloqué à 0 %) ; à revérifier avec lyrebird, en contrôlant que les connexions ne vont qu'aux adresses IP des ponts.
+  - **Jamais de repli direct** : avec des ponts, l'app ne joint aucun relais directement, dès la première connexion. Si les ponts gardés dans le profil sont illisibles ou si lyrebird manque, elle le dit et attend un choix.
+  - Les ponts se changent pendant que Tor tourne, sans fermer le profil. Une seule sorte à la fois : une ligne d'une autre sorte est refusée, sinon l'avertissement affiché serait faux.
+  - Le choix est gardé chiffré dans le profil. Mais arti écrit en clair, dans `<profil>/tor/`, l'adresse des ponts utilisés, comme celle de ses gardes : la saisie du disque les montre.
   - Snowflake et WebTunnel font par conception du trafic hors de Tor pour atteindre le pont. L'interface le signale, et le test de capture réseau ne l'autorise que lorsqu'ils sont actifs.
 - Organisation des services onion : [ADR 0011](0011-services-onion-par-utilisateur.md).
 
@@ -33,7 +36,7 @@ Chaque membre est joignable par un service onion, ce qui suppose de **l'héberge
 - Hébergement onion fiable, avec « restricted discovery » : **oui sous Windows** (service joignable, 10 redémarrages sur 10 en moins de 2 min avec un nouveau groupe d'isolation à chaque essai, P50 de 2,7 s au rang le plus proche, « restricted discovery » publiée jusqu'à 365 clés). Linux et macOS : non vérifiés.
 - Latence et débit mesurés : aller-retour de 1 Ko en 241 à 513 ms (P50) et 304 à 549 ms (P95) ; environ 800 Kio/s en envoi et 1 000 Kio/s en réception sur 1 Mo ; démarrage à froid 1,7 à 4,9 s, à chaud 0,76 s.
 - Connexions onion simultanées : 100 flux entrants tenus en même temps par un service.
-- Ponts fonctionnels avec lyrebird : **non vérifié**, en attente de l'accord du porteur pour récupérer lyrebird. Le chemin de configuration est écrit et échoue proprement sans le binaire.
+- Ponts fonctionnels avec lyrebird : **non vérifié**, en attente de l'accord du porteur pour récupérer lyrebird. Vérifié sans lui le 23/12/2026, avec un faux lyrebird sur la machine : arti le lance, lui confie les ponts des trois sortes, en change en marche, et ne joint alors aucun relais directement. Aucune ligne de pont n'est encore intégrée : seuls les ponts collés sont possibles.
 - Aucune fuite : toutes les connexions observées vont vers des relais Tor, aucun appel au résolveur DNS du système ; confirmé par une capture complète le 23/12/2026 ([rapport](../spikes/tor.md)). À refaire sur l'application.
 
 ## Mesures du transport (Windows, 23/12/2026)

@@ -8,6 +8,7 @@
 
 mod arti;
 mod authz;
+pub mod bridges;
 mod keys;
 pub mod mem;
 pub mod problems;
@@ -17,6 +18,7 @@ mod transport;
 
 pub use arti::{ArtiService, ArtiStream, ArtiTransport};
 pub use authz::{AuthorizedClients, AuthzError, ClientLabel, MAX_AUTHORIZED_CLIENTS};
+pub use bridges::{BridgeConfig, BridgeError, BridgeKind};
 pub use keys::{
     AddressError, ClientAuthPublic, ClientAuthSecret, IsolationToken, OnionAddress, OnionIdentity,
 };

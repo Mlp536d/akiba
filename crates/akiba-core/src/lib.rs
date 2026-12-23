@@ -13,6 +13,7 @@ pub mod outbox;
 pub mod phrase;
 pub mod runtime;
 pub mod session;
+mod settings;
 
 use hkdf::Hkdf;
 use sha2::Sha256;

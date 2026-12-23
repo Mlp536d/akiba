@@ -400,6 +400,11 @@ impl EncryptedStore {
         })
     }
 
+    /// Whether `dir` holds a store, readable or not.
+    pub fn exists(dir: &Path) -> Result<bool, StoreError> {
+        Ok(dir.join(DB_FILE).try_exists()?)
+    }
+
     /// Opens an existing profile database.
     pub fn open(dir: &Path, password: &[u8]) -> Result<EncryptedStore, StoreError> {
         let path = dir.join(DB_FILE);

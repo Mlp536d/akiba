@@ -11,7 +11,9 @@ use akiba_proto::message::{Body, MessageError, MessageKey, MessageMode, RoomId, 
 use akiba_proto::phrase::AbortReason;
 use akiba_store::profile::ProfileError;
 use akiba_store::store::StoreError;
-use akiba_tor::{BootstrapProgress, Reachability, TransportError};
+use akiba_tor::{
+    BootstrapProgress, BridgeConfig, BridgeError, BridgeKind, Reachability, TransportError,
+};
 use zeroize::Zeroizing;
 
 use crate::contacts::ContactError;
@@ -66,6 +68,9 @@ pub enum Command {
     SetNick(Nick),
     RenameContact(PublicIdentity, Nick),
     RemoveContact(PublicIdentity),
+    /// From now on and at the next starts; `None` for a direct connection. Answered
+    /// by [`Event::Bridges`].
+    UseBridges(Option<BridgeConfig>),
     /// The event channel closes once the profile is closed.
     Quit,
 }
@@ -114,6 +119,8 @@ pub struct MessageView {
 #[derive(Debug)]
 pub enum Event {
     TorProgress(BootstrapProgress),
+    /// The bridges in use, at the start and after every change.
+    Bridges(Option<BridgeKind>),
     Reachability(Reachability),
     PhraseCreated {
         id: InviteId,
@@ -187,6 +194,8 @@ pub enum UserError {
     TooManyMessages,
     #[error("Tor seems blocked on this network")]
     TorBlocked,
+    #[error(transparent)]
+    Bridge(#[from] BridgeError),
     #[error("the onion service could not start")]
     OnionService,
     #[error("internal error")]
@@ -285,6 +294,7 @@ impl From<TransportError> for UserError {
     fn from(e: TransportError) -> UserError {
         match e {
             TransportError::Bootstrap(_) => UserError::TorBlocked,
+            TransportError::Bridge(e) => UserError::Bridge(e),
             TransportError::Launch(_) | TransportError::Config(_) => UserError::OnionService,
         }
     }

@@ -9,7 +9,7 @@ description = "Akiba's only network crate: onion keys, the transport trait, isol
 workspace = true
 
 [dependencies]
-arti-client = { version = "0.49.0", default-features = false, features = ["compression", "ephemeral-keystore", "experimental-api", "onion-service-client", "onion-service-service", "restricted-discovery", "rustls", "static-sqlite", "tokio", "vanguards"] }
+arti-client = { version = "0.49.0", default-features = false, features = ["bridge-client", "compression", "ephemeral-keystore", "experimental-api", "onion-service-client", "onion-service-service", "pt-client", "restricted-discovery", "rustls", "static-sqlite", "tokio", "vanguards"] }
 futures = { version = "0.3.34", default-features = false, features = ["std"] }
 getrandom = "0.4.4"
 # Only to choose rustls's cryptography: ring, not aws-lc-rs (C and CMake).
@@ -32,4 +32,4 @@ zeroize = "1.9.2"
 
 [dev-dependencies]
 tempfile = "3.27.0"
-tokio = { version = "1.54.2", features = ["io-util", "macros", "rt-multi-thread", "sync", "test-util", "time"] }
+tokio = { version = "1.54.2", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "test-util", "time"] }

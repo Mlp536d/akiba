@@ -9,6 +9,7 @@ use std::time::Duration;
 use tokio::io::DuplexStream;
 use tokio::sync::{mpsc, watch};
 
+use crate::bridges::{BridgeConfig, BridgeError};
 use crate::keys::{
     ClientAuthPublic, ClientAuthSecret, IsolationToken, OnionAddress, OnionIdentity,
 };
@@ -61,6 +62,11 @@ impl MemNetwork {
         MemTransport {
             net: self.net.clone(),
             keys: Arc::default(),
+            progress: Arc::new(watch::Sender::new(BootstrapProgress {
+                percent: 100,
+                blocked: None,
+            })),
+            bridges: Arc::default(),
         }
     }
 
@@ -109,6 +115,14 @@ pub struct MemTransport {
     net: Arc<Mutex<Net>>,
     /// Public part of the key this node presents to each restricted service.
     keys: Arc<Mutex<HashMap<OnionAddress, ClientAuthPublic>>>,
+    progress: Arc<watch::Sender<BootstrapProgress>>,
+    bridges: Arc<Mutex<Bridges>>,
+}
+
+#[derive(Default)]
+struct Bridges {
+    current: Option<BridgeConfig>,
+    refused: bool,
 }
 
 enum Attempt {
@@ -117,6 +131,24 @@ enum Attempt {
 }
 
 impl MemTransport {
+    /// Connected from the start, unless told otherwise here.
+    pub fn set_progress(&self, percent: u8, blocked: Option<&str>) {
+        self.progress.send_replace(BootstrapProgress {
+            percent,
+            blocked: blocked.map(str::to_owned),
+        });
+    }
+
+    /// The last bridges given and accepted.
+    pub fn bridges(&self) -> Option<BridgeConfig> {
+        lock(&self.bridges).current.clone()
+    }
+
+    /// While refused, bridges fail as they do without lyrebird.
+    pub fn refuse_bridges(&self, refused: bool) {
+        lock(&self.bridges).refused = refused;
+    }
+
     fn attempt(&self, to: &OnionAddress, isolation: IsolationToken) -> Attempt {
         let mut net = lock(&self.net);
         net.attempts.entry(*to).or_default().push(isolation);
@@ -150,13 +182,8 @@ impl Transport for MemTransport {
     type Stream = DuplexStream;
     type Service = MemService;
 
-    /// Always connected.
     fn progress(&self) -> watch::Receiver<BootstrapProgress> {
-        let connected = BootstrapProgress {
-            percent: 100,
-            blocked: None,
-        };
-        watch::channel(connected).1
+        self.progress.subscribe()
     }
 
     fn connect_once(
@@ -219,6 +246,15 @@ impl Transport for MemTransport {
             Some(key) => keys.insert(*to, key.public()),
             None => keys.remove(to),
         };
+        Ok(())
+    }
+
+    fn set_bridges(&self, bridges: Option<&BridgeConfig>) -> Result<(), TransportError> {
+        let mut state = lock(&self.bridges);
+        if state.refused && bridges.is_some() {
+            return Err(BridgeError::LyrebirdMissing("lyrebird".into()).into());
+        }
+        state.current = bridges.cloned();
         Ok(())
     }
 }

@@ -6,6 +6,7 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::watch;
 
+use crate::bridges::{BridgeConfig, BridgeError};
 use crate::keys::{
     ClientAuthPublic, ClientAuthSecret, IsolationToken, OnionAddress, OnionIdentity,
 };
@@ -31,6 +32,8 @@ pub enum TransportError {
     Launch(String),
     #[error("transport configuration failed: {0}")]
     Config(String),
+    #[error(transparent)]
+    Bridge(#[from] BridgeError),
 }
 
 /// How far the connection to the Tor network has come.
@@ -71,6 +74,10 @@ pub trait Transport: Send + Sync + 'static {
         to: &OnionAddress,
         key: Option<&ClientAuthSecret>,
     ) -> Result<(), TransportError>;
+
+    /// Reaches Tor through these bridges from now on; `None` goes back to a direct
+    /// connection. Nothing changes on error.
+    fn set_bridges(&self, bridges: Option<&BridgeConfig>) -> Result<(), TransportError>;
 }
 
 /// A running onion service; dropping it stops it.

@@ -28,8 +28,8 @@ use akiba_store::record::Table;
 use akiba_store::store::EncryptedStore;
 use akiba_tor::mem::{MemNetwork, MemTransport};
 use akiba_tor::{
-    ArtiTransport, ClientAuthPublic, ClientAuthSecret, IsolationToken, OnionAddress, OnionService,
-    Reachability, Transport,
+    ArtiTransport, BridgeConfig, BridgeError, BridgeKind, ClientAuthPublic, ClientAuthSecret,
+    IsolationToken, OnionAddress, OnionService, Reachability, Transport,
 };
 use tempfile::TempDir;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -95,14 +95,10 @@ impl<T: Transport + Clone> Home<T> {
     }
 
     fn start(self, clock: impl Clock + Clone + Send + 'static) -> Node<T> {
-        let handle = Runtime::start_with(
-            self.dir.path(),
-            PASSWORD,
-            self.transport.clone(),
-            clock,
-            FAST,
-        )
-        .unwrap();
+        let profile = Runtime::open(self.dir.path(), PASSWORD).unwrap();
+        let handle = profile
+            .start_with(self.transport.clone(), clock, FAST)
+            .unwrap();
         Node {
             home: self,
             handle,
@@ -520,7 +516,7 @@ async fn two_runtimes_over_real_tor() {
     let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
     let clock = akiba_messages::clock::SystemClock::new();
     let start = std::time::Instant::now();
-    let [kenji, lina] = [&dirs[0], &dirs[1]].map(|dir| ArtiTransport::start(dir.path()));
+    let [kenji, lina] = [&dirs[0], &dirs[1]].map(|dir| ArtiTransport::start(dir.path(), None));
     let (kenji, lina) = (kenji.await.unwrap(), lina.await.unwrap());
     let mut kenji = Home::new(kenji, "kenji").start(clock);
     let mut lina = Home::new(lina, "lina").start(clock);
@@ -1127,17 +1123,13 @@ async fn unreachable_contacts_do_not_take_every_call() {
 
 #[tokio::test]
 async fn opening_errors_are_told_apart() {
-    let transport = MemNetwork::new().transport();
-    let start = |dir: &Path, password: &str| {
-        let clock = TokioClock(Instant::now());
-        Runtime::start_with(dir, password, transport.clone(), clock, FAST)
-    };
+    let start = Runtime::open;
     let empty = tempfile::tempdir().unwrap();
     assert_eq!(
         start(empty.path(), PASSWORD).err(),
         Some(UserError::ProfileNotFound)
     );
-    let home = Home::new(transport.clone(), "kenji");
+    let home = Home::new(MemNetwork::new().transport(), "kenji");
     let dir = home.dir.path();
     assert_eq!(
         start(dir, "wrong password").err(),
@@ -1152,7 +1144,9 @@ fn a_created_profile_opens_with_its_password() {
     let dir = tempfile::tempdir().unwrap();
     let short = Runtime::create_profile(dir.path(), nick("kenji"), "short");
     assert_eq!(short, Err(UserError::PasswordTooShort));
+    assert_eq!(Runtime::profile_exists(dir.path()), Ok(false));
     Runtime::create_profile(dir.path(), nick("kenji"), PASSWORD).unwrap();
+    assert_eq!(Runtime::profile_exists(dir.path()), Ok(true));
     let (_, profile) = Profile::unlock(dir.path(), PASSWORD).unwrap();
     assert_eq!(profile.nick, nick("kenji"));
 }
@@ -1169,6 +1163,97 @@ fn an_existing_profile_is_never_replaced() {
 fn starting_outside_tokio_is_an_error_not_a_panic() {
     let home = Home::new(MemNetwork::new().transport(), "kenji");
     let clock = ManualClock::new(Timestamp(START));
-    let handle = Runtime::start(home.dir.path(), PASSWORD, home.transport.clone(), clock);
+    let profile = Runtime::open(home.dir.path(), PASSWORD).unwrap();
+    let handle = profile.start(home.transport.clone(), clock);
     assert_eq!(handle.err(), Some(UserError::Internal));
+}
+
+// Bridges.
+
+fn bridges(kind: BridgeKind) -> BridgeConfig {
+    let line = format!("{} 192.0.2.1:443 {:040X}", kind.name(), 7);
+    BridgeConfig::pasted(kind, &line).unwrap()
+}
+
+fn bridges_shown(event: &Event) -> Option<Option<BridgeKind>> {
+    match event {
+        Event::Bridges(kind) => Some(*kind),
+        _ => None,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn chosen_bridges_are_used_at_once_and_at_the_next_start() {
+    let home = Home::new(MemNetwork::new().transport(), "kenji");
+    let (dir, transport) = (home.dir.path().to_owned(), home.transport.clone());
+    let clock = TokioClock(Instant::now());
+    let mut node = home.start(clock.clone());
+    assert_eq!(node.wait("no bridges", bridges_shown).await, None);
+    for chosen in [Some(BridgeKind::WebTunnel), None, Some(BridgeKind::Obfs4)] {
+        let config = chosen.map(bridges);
+        node.send(Command::UseBridges(config.clone())).await;
+        assert_eq!(node.wait("bridges", bridges_shown).await, chosen);
+        assert_eq!(transport.bridges(), config);
+    }
+    let home = node.quit().await;
+    let kept = Runtime::open(&dir, PASSWORD).unwrap().bridges();
+    assert_eq!(kept, Ok(Some(bridges(BridgeKind::Obfs4))));
+    let mut node = home.start(clock);
+    let shown = node.wait("bridges", bridges_shown).await;
+    assert_eq!(shown, Some(BridgeKind::Obfs4));
+}
+
+#[tokio::test(start_paused = true)]
+async fn refused_bridges_change_nothing() {
+    let home = Home::new(MemNetwork::new().transport(), "kenji");
+    let (dir, transport) = (home.dir.path().to_owned(), home.transport.clone());
+    let mut node = home.start(TokioClock(Instant::now()));
+    transport.refuse_bridges(true);
+    let config = bridges(BridgeKind::Obfs4);
+    node.send(Command::UseBridges(Some(config))).await;
+    let error = node.wait("error", |e| match e {
+        Event::Error(e) => Some(e.clone()),
+        _ => None,
+    });
+    assert!(matches!(
+        error.await,
+        UserError::Bridge(BridgeError::LyrebirdMissing(_))
+    ));
+    let _home = node.quit().await;
+    assert_eq!(Runtime::open(&dir, PASSWORD).unwrap().bridges(), Ok(None));
+}
+
+#[test]
+fn bridges_that_cannot_be_read_are_never_taken_for_none() {
+    // A direct connection could put the person at risk.
+    let home = Home::new(MemNetwork::new().transport(), "kenji");
+    // No built-in obfs4 bridges yet, a line refused, an unknown kind, nothing.
+    for (stored, error) in [
+        ("obfs4\n", UserError::Bridge(BridgeError::Empty)),
+        (
+            "obfs4\nnonsense",
+            UserError::Bridge(BridgeError::BadLine { line: 1 }),
+        ),
+        ("obfs9\n", UserError::ProfileDamaged),
+        ("", UserError::ProfileDamaged),
+    ] {
+        let (store, _) = home.unlock();
+        store
+            .put(Table::Settings, b"bridges", stored.as_bytes())
+            .unwrap();
+        drop(store);
+        let read = Runtime::open(home.dir.path(), PASSWORD).unwrap().bridges();
+        assert_eq!(read, Err(error), "{stored:?}");
+    }
+}
+
+#[test]
+fn bridges_can_be_chosen_before_tor_starts() {
+    let home = Home::new(MemNetwork::new().transport(), "kenji");
+    let config = Some(bridges(BridgeKind::Snowflake));
+    let open = || Runtime::open(home.dir.path(), PASSWORD).unwrap();
+    open().set_bridges(config.as_ref()).unwrap();
+    assert_eq!(open().bridges(), Ok(config));
+    open().set_bridges(None).unwrap();
+    assert_eq!(open().bridges(), Ok(None));
 }

@@ -161,6 +161,8 @@ Ce qui est écrit et vérifié sans lyrebird :
 | Amorçage par Snowflake | non vérifié, lyrebird absent |
 | Destinations hors Tor de Snowflake | non vérifié ; d'après les lignes de ponts : le courtier `https://1098762253.rsc.cdn77.org/` avec les façades `www.cdn77.com` et `www.phpmyadmin.net`, et 9 serveurs STUN (`stun.l.google.com:19302`, `stun.antisip.com:3478`, etc.) |
 
+**Dans l'app (23/12/2026)** : `crates/akiba-tor/src/bridges.rs`, testé avec un faux lyrebird qui parle à arti comme le vrai (`src/arti.rs`). Restent à faire avec le vrai : les deux tests ignorés de `crates/akiba-tor/tests/bridges.rs`, les destinations, et sous Windows vérifier que lyrebird n'ouvre pas de console (arti le lance sans l'interdire).
+
 Pour finir l'étape : déposer `lyrebird.exe` (Tor Browser ou Tor Expert Bundle, version notée) dans `target/release/`, puis `$E --data-dir run/bridge-obfs4 --bridges obfs4 bootstrap` et `$E --data-dir run/bridge-snowflake --bridges snowflake bootstrap`, avec `watch-conns.ps1` en route (il surveille aussi le processus `lyrebird`).
 
 ## Étape 5 - Aucune fuite

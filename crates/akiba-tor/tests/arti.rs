@@ -21,7 +21,7 @@ fn s(n: u64) -> Duration {
 
 /// A transport connected to Tor.
 async fn connected(dir: &Path) -> ArtiTransport {
-    let transport = ArtiTransport::start(dir).await.unwrap();
+    let transport = ArtiTransport::start(dir, None).await.unwrap();
     let mut progress = transport.progress();
     let ready = progress.wait_for(|p| p.percent == 100);
     tokio::time::timeout(s(180), ready).await.unwrap().unwrap();
@@ -293,7 +293,7 @@ async fn ten_restarts_of_a_restricted_service_reconnect() {
     client.set_client_key(&id.address(), Some(&key)).unwrap();
     let mut times = Vec::new();
     for run in 0..10 {
-        let host = ArtiTransport::start(host_dir.path()).await.unwrap();
+        let host = ArtiTransport::start(host_dir.path(), None).await.unwrap();
         let serving = echo(host.launch(&id, Some(&keys)).unwrap());
         let start = Instant::now();
         let stream = connect_with_retry(&client, &id.address(), &RetryPolicy::PEER).await;

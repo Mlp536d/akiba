@@ -23,9 +23,9 @@ use akiba_store::kdf::{KdfError, KdfParams};
 use akiba_store::profile::Profile;
 use akiba_store::store::{EncryptedStore, StoreError};
 use akiba_tor::{
-    BootstrapProgress, ClientAuthPublic, ClientAuthSecret, ConnectError, OnionAddress,
-    OnionIdentity, OnionService, Reachability, ReachabilityProbe, RetryPolicy, Transport,
-    connect_with_retry, probe_once,
+    BootstrapProgress, BridgeConfig, ClientAuthPublic, ClientAuthSecret, ConnectError,
+    OnionAddress, OnionIdentity, OnionService, Reachability, ReachabilityProbe, RetryPolicy,
+    Transport, connect_with_retry, probe_once,
 };
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
@@ -50,6 +50,7 @@ use crate::session::{
     Admission, AuthStep, ClientAuth, DmSession, Env, RATE_PERIOD, ServerAuth, SessionError,
     SessionOut, SessionRegistry,
 };
+use crate::settings::{load_bridges, save_bridges};
 
 /// Drives the sessions, the deadlines and the calls.
 const TICK: Duration = Duration::from_secs(1);
@@ -96,33 +97,62 @@ pub struct RuntimeHandle {
 pub struct Runtime;
 
 impl Runtime {
-    /// Slow on purpose (Argon2id), like [`Runtime::start`]: not on the interface
+    pub fn profile_exists(dir: &Path) -> Result<bool, UserError> {
+        Ok(EncryptedStore::exists(dir)?)
+    }
+
+    /// Slow on purpose (Argon2id), like [`Runtime::open`]: not on the interface
     /// thread.
     pub fn create_profile(dir: &Path, nick: Nick, password: &str) -> Result<(), UserError> {
         Profile::create(dir, nick, password, KdfParams::PROFILE_DEFAULT)?;
         Ok(())
     }
 
-    /// Opens the profile and goes online. To call within a Tokio runtime.
+    /// Before the transport starts: an open profile keeps a second Akiba out of the
+    /// directory, whose Tor files the transport cleans.
+    pub fn open(dir: &Path, password: &str) -> Result<OpenProfile, UserError> {
+        let (store, profile) = Profile::unlock(dir, password)?;
+        Ok(OpenProfile { store, profile })
+    }
+}
+
+/// An unlocked profile, not online yet.
+#[derive(Debug)]
+pub struct OpenProfile {
+    store: EncryptedStore,
+    profile: Profile,
+}
+
+impl OpenProfile {
+    /// The bridges to start the transport with. On error, ask the person: never
+    /// connect directly.
+    pub fn bridges(&self) -> Result<Option<BridgeConfig>, UserError> {
+        load_bridges(&self.store)
+    }
+
+    pub fn set_bridges(&self, bridges: Option<&BridgeConfig>) -> Result<(), UserError> {
+        save_bridges(&self.store, bridges)
+    }
+
+    /// Goes online. To call within a Tokio runtime.
     pub fn start<T: Transport>(
-        dir: &Path,
-        password: &str,
+        self,
         transport: T,
         clock: impl Clock + Clone + Send + 'static,
     ) -> Result<RuntimeHandle, UserError> {
-        Runtime::start_with(dir, password, transport, clock, PHRASE_KDF)
+        self.start_with(transport, clock, PHRASE_KDF)
     }
 
     /// For tests: any other phrase cost gives keys the other side will not find.
     pub fn start_with<T: Transport>(
-        dir: &Path,
-        password: &str,
+        self,
         transport: T,
         clock: impl Clock + Clone + Send + 'static,
         phrase_kdf: KdfParams,
     ) -> Result<RuntimeHandle, UserError> {
         Handle::try_current().map_err(|_| UserError::Internal)?;
-        let (store, profile) = Profile::unlock(dir, password)?;
+        let bridges = self.bridges()?.map(|config| config.kind());
+        let OpenProfile { store, profile } = self;
         let book = ContactBook::load(&store)?;
         let keys = OnionKeys::load_or_create(&store)?;
         let own = keys.service.address();
@@ -171,7 +201,7 @@ impl Runtime {
             joining: None,
             writers: JoinSet::new(),
             inbox,
-            out: VecDeque::new(),
+            out: VecDeque::from([Event::Bridges(bridges)]),
             _helpers: helpers,
         };
         core.sync_access();
@@ -523,6 +553,12 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
                 self.show_contacts();
             }
             Command::RemoveContact(id) => self.remove_contact(&id)?,
+            Command::UseBridges(bridges) => {
+                self.transport.set_bridges(bridges.as_ref())?;
+                let kind = bridges.as_ref().map(BridgeConfig::kind);
+                self.out.push_back(Event::Bridges(kind));
+                save_bridges(&self.local.store, bridges.as_ref())?;
+            }
             // Handled by `run`.
             Command::Quit => {}
         }
