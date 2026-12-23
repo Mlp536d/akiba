@@ -196,7 +196,7 @@ Nouvelles tables (`akiba_store::record::Table`) : `Rooms = 11`, `RoomChain = 12`
 - [x] **Étape 3 : implémenter.**
 - [x] **Étape 4 : vérifier** `akiba-core`, `akiba-ui`, clippy, fmt. Mettre à jour « Devenir contact » dans `docs/securite.md`.
 - [x] **Étape 5 : commit** `git commit -m "feat(core): keep the passphrase connection as the first session"`
-- [ ] **Étape 6 : `/security-review`.**
+- [x] **Étape 6 : `/security-review`.** Fait le 23/12/2026 : aucune faille retenue (aucune à confiance 8 ou plus). Une phrase ajoutée à « Devenir contact » : face à qui connaît la phrase, la session repose sur Tor et MLS.
 - **Écarts à l'exécution (23/12/2026)** :
   - Les trames de session passent dans `FrameSealer::seal_bytes` et `FrameOpener::open_bytes`, à la suite des numéros de l'échange ; c'est le `Link` qui scelle et ouvre, une fois `Link::seal` appelé. Aucun nouveau message de phrase.
   - Liste pleine : `create_phrase` et `join` ne refusent plus d'avance ; `ContactBook::upsert`, qui refusait déjà un inconnu, tranche à la fin. Le test `a_full_contact_book_neither_issues_nor_types_a_phrase` est remplacé par `a_known_contact_can_exchange_again_when_the_list_is_full`.
