@@ -3,14 +3,14 @@ mod common;
 use std::collections::BTreeSet;
 
 use akiba_mls::MlsError;
-use akiba_mls::branch::{Chain, ChainError, Verdict, compare};
+use akiba_mls::branch::{Chain, ChainError, Verdict, Winner, compare};
 use akiba_mls::checks::Refusal;
-use akiba_mls::room::{OwnRoomCommit, RoomGroup, RoomOpened};
-use akiba_proto::chain::{CertFields, CommitCert, JoinInfo};
+use akiba_mls::room::{LeaveRequest, OwnRoomCommit, RoomGroup, RoomOpened, context_extensions};
+use akiba_proto::chain::{CertFields, CommitCert, JoinInfo, LeaveNote, state_digest};
 use akiba_proto::identity::{Identity, Nick, PublicIdentity};
 use akiba_proto::message::RoomId;
-use akiba_proto::room::{Authority, Rank, RoomName, RoomOp, Topic};
-use common::room::{T0, card, expect_commit, forge_external};
+use akiba_proto::room::{Authority, OpRecord, Rank, RoomName, RoomOp, RoomState, Topic};
+use common::room::{T0, card, expect_commit, forge_external, forge_raw};
 use proptest::prelude::*;
 
 const ROOM: RoomId = RoomId([3u8; 32]);
@@ -73,8 +73,10 @@ fn sign(
             parent,
             hash: h,
             context: [0u8; 32],
+            state: [0u8; 32],
             rank,
             external,
+            leave: None,
         },
     )
 }
@@ -549,7 +551,8 @@ fn found(others: &[&'static str]) -> Vec<Member> {
     let id = Identity::generate();
     let group =
         RoomGroup::create(&id, card("kenji"), RoomName::parse("#den").unwrap(), T0).unwrap();
-    let chain = Chain::new(group.room());
+    let mut chain = Chain::new(group.room());
+    chain.set_state(group.state()).unwrap();
     assert!(chain.fits(&group));
     let mut people = vec![Member {
         nick: "kenji",
@@ -571,7 +574,8 @@ fn found(others: &[&'static str]) -> Vec<Member> {
         let info = people[0].chain.join_info(own.welcome.clone().unwrap());
         let info = JoinInfo::decode(&info.encode()).unwrap();
         let group = pending.finish(&id, &info.welcome, people[0].who()).unwrap();
-        let chain = Chain::from_join(group.room(), info.certs, info.authorities).unwrap();
+        let mut chain = Chain::from_join(group.room(), info.certs, info.authorities).unwrap();
+        chain.set_state(group.state()).unwrap();
         assert!(chain.fits(&group));
         people.push(Member {
             nick,
@@ -595,12 +599,30 @@ fn spread(people: &mut [Member], by: usize, own: &OwnRoomCommit, to: &[usize]) -
         let authority = person.group.state().authority();
         person.group.merge_incoming(incoming).unwrap();
         person.chain.push(cert.clone(), &authority).unwrap();
+        person.chain.set_state(person.group.state()).unwrap();
     }
     let author = &mut people[by];
     let authority = author.group.state().authority();
     author.group.merge_own().unwrap();
     author.chain.push(cert.clone(), &authority).unwrap();
+    author.chain.set_state(author.group.state()).unwrap();
     cert
+}
+
+/// The winning branch of `from`, its certs sent since `fork`, as `who`
+/// checks it: with the states `from` reached after the fork its own
+/// comparison finds.
+fn winner_for(people: &[Member], who: usize, from: usize, fork: u64) -> Winner {
+    let theirs = people[from].chain.since(fork);
+    let Verdict::KeepMine { fork: real } =
+        compare(&people[from].chain, people[who].chain.since(fork))
+    else {
+        panic!("{} does not win", people[from].nick);
+    };
+    let changes = people[from].chain.changes(real);
+    let winner = people[who].chain.check_winner(theirs, &changes).unwrap();
+    assert_eq!(winner.fork(), real);
+    winner
 }
 
 /// `who` comes back from the group info of `from`: a new group, already
@@ -613,21 +635,24 @@ fn rejoin(
 ) -> (OwnRoomCommit, CommitCert) {
     let info = people[from].group.group_info(&people[from].id).unwrap();
     let expected = people[from].chain.last().unwrap().clone();
-    let (certs, authorities) = people[from].chain.export(fork);
+    let winner = winner_for(people, who, from, fork);
+    assert_eq!(winner.head(), &expected);
+    assert_eq!(winner.state(), people[from].group.state());
     let person = &mut people[who];
-    let (group, own) = RoomGroup::rejoin(&person.id, card(person.nick), &info, &expected).unwrap();
+    let (group, own) = RoomGroup::rejoin(&person.id, card(person.nick), &info, &winner).unwrap();
     assert_eq!(own.epoch, expected.epoch + 1);
     assert_eq!(group.epoch(), own.epoch + 1);
     assert_eq!(group.pending_commit_hash(), None);
     assert_eq!(group.last_commit_hash(), Some(own.hash));
     assert!(own.external);
-    person.chain.adopt(&certs, &authorities).unwrap();
+    person.chain.adopt(&winner).unwrap();
     let cert = own.certify(&person.id, group.room(), person.chain.head());
     assert!(cert.external);
     person
         .chain
         .push(cert.clone(), &group.state().authority())
         .unwrap();
+    person.chain.set_state(group.state()).unwrap();
     person.group = group;
     (own, cert)
 }
@@ -645,6 +670,7 @@ fn accept_rejoin(people: &mut [Member], own: &OwnRoomCommit, cert: &CommitCert, 
         let authority = person.group.state().authority();
         person.group.merge_incoming(incoming).unwrap();
         person.chain.push(cert.clone(), &authority).unwrap();
+        person.chain.set_state(person.group.state()).unwrap();
     }
 }
 
@@ -751,9 +777,12 @@ fn the_losing_member_comes_back_and_reads_and_writes() {
 fn a_stranger_a_kicked_or_a_banned_person_cannot_come_back() {
     let mut p = found(&["lina", "noor", "sam", "yuki"]);
     let (kenji, lina, noor, sam, yuki) = (0, 1, 2, 3, 4);
-    // sam keeps the group info of a time he was a member.
+    // sam keeps the group info of a time he was a member, then renews alone
+    // while kenji kicks him: kenji's branch wins.
     let old_info = p[sam].group.group_info(&p[sam].id).unwrap();
-    let old_cert = p[sam].chain.last().unwrap().clone();
+    let fork = p[sam].chain.next_epoch();
+    let alone = p[sam].renew();
+    spread(&mut p, sam, &alone, &[sam]);
 
     let kick = RoomOp::Kick(p[sam].who());
     let own = p[kenji].commit(kick, None);
@@ -766,17 +795,18 @@ fn a_stranger_a_kicked_or_a_banned_person_cannot_come_back() {
     spread(&mut p, kenji, &own, &[kenji, lina, noor]);
     let stayed = [kenji, lina, noor];
 
-    // lina leaks the current group info.
+    // lina leaks the current group info. The branch checks out for sam, but
+    // he is no member of its state.
     let info = p[lina].group.group_info(&p[lina].id).unwrap();
-    let expected = p[lina].chain.last().unwrap().clone();
+    let winner = winner_for(&p, sam, lina, fork);
+    assert!(matches!(
+        RoomGroup::rejoin(&p[sam].id, card("sam"), &info, &winner),
+        Err(MlsError::Refused(Refusal::UnexpectedMember))
+    ));
     let orin = Identity::generate();
     let outsiders = [(&orin, "orin"), (&p[sam].id, "sam"), (&p[yuki].id, "yuki")];
     let mut forged = Vec::new();
     for (id, nick) in outsiders {
-        assert!(matches!(
-            RoomGroup::rejoin(id, card(nick), &info, &expected),
-            Err(MlsError::Refused(Refusal::UnexpectedMember))
-        ));
         forged.push(forge_external(id, card(nick), &info, Vec::new()).unwrap());
     }
     for bytes in &forged {
@@ -794,10 +824,10 @@ fn a_stranger_a_kicked_or_a_banned_person_cannot_come_back() {
 
     // sam's old group info still lets him build an external commit, but of a
     // past epoch: refused before anything is read.
-    let (_, old_own) = RoomGroup::rejoin(&p[sam].id, card("sam"), &old_info, &old_cert).unwrap();
+    let old_bytes = forge_external(&p[sam].id, card("sam"), &old_info, Vec::new()).unwrap();
     for &i in &stayed {
         assert!(matches!(
-            p[i].group.open(&old_own.bytes),
+            p[i].group.open(&old_bytes),
             Err(MlsError::WrongEpoch)
         ));
     }
@@ -809,11 +839,17 @@ fn a_stranger_a_kicked_or_a_banned_person_cannot_come_back() {
 #[test]
 fn a_group_info_that_does_not_match_the_chain_is_refused() {
     let mut p = found(&["lina", "noor"]);
-    let (kenji, lina) = (0, 1);
-    let own = p[lina].renew();
-    spread(&mut p, lina, &own, &[0, 1, 2]);
+    let (kenji, lina, noor) = (0, 1, 2);
+    // kenji's group info from before the split.
+    let old_info = p[kenji].group.group_info(&p[kenji].id).unwrap();
+    let fork = p[lina].chain.next_epoch();
+    let alone = p[lina].renew();
+    spread(&mut p, lina, &alone, &[lina]);
+    let topic = RoomOp::Topic(Topic::parse("kept").unwrap());
+    let own = p[kenji].commit(topic, None);
+    spread(&mut p, kenji, &own, &[kenji, noor]);
     let info = p[kenji].group.group_info(&p[kenji].id).unwrap();
-    let expected = p[kenji].chain.last().unwrap().clone();
+    let winner = winner_for(&p, lina, kenji, fork);
     let lina_id = &p[lina].id;
     let refused = |result: Result<(RoomGroup, OwnRoomCommit), MlsError>| {
         assert!(
@@ -822,52 +858,367 @@ fn a_group_info_that_does_not_match_the_chain_is_refused() {
         );
     };
 
-    // A context other than the one the chain promises.
-    let mut wrong = expected.clone();
-    wrong.context[0] ^= 1;
+    // A context other than the one the group info has: kenji's cert signed
+    // again with another one checks out as a branch, not against the group.
+    let expected = p[kenji].chain.last().unwrap().clone();
+    let mut fields = fields_of(&expected);
+    fields.context[0] ^= 1;
+    let resigned = CommitCert::sign(&p[kenji].id, fields);
+    let wrong = p[lina]
+        .chain
+        .check_winner(&[resigned], &p[kenji].chain.changes(fork))
+        .unwrap();
     refused(RoomGroup::rejoin(lina_id, card("lina"), &info, &wrong));
-    let resigned = CommitCert::sign(
-        &p[kenji].id,
-        CertFields {
-            room: expected.room,
-            epoch: expected.epoch,
-            parent: expected.parent,
-            hash: expected.hash,
-            context: wrong.context,
-            rank: Rank::Owner,
-            external: false,
-        },
-    );
-    refused(RoomGroup::rejoin(lina_id, card("lina"), &info, &resigned));
-    // An older cert of the same chain.
-    let older = p[kenji].chain.at(expected.epoch - 1).unwrap().clone();
-    refused(RoomGroup::rejoin(lina_id, card("lina"), &info, &older));
-    // The cert of another room, and the group info of another room.
+    // A group info of before the split, and one of another room.
+    refused(RoomGroup::rejoin(lina_id, card("lina"), &old_info, &winner));
     let other = found(&["lina"]);
-    let other_cert = other[0].chain.last().unwrap().clone();
-    refused(RoomGroup::rejoin(lina_id, card("lina"), &info, &other_cert));
     let other_info = other[0].group.group_info(&other[0].id).unwrap();
     refused(RoomGroup::rejoin(
         lina_id,
         card("lina"),
         &other_info,
-        &expected,
+        &winner,
     ));
     // Bytes that are no group info.
     assert!(matches!(
-        RoomGroup::rejoin(lina_id, card("lina"), &own.bytes, &expected),
+        RoomGroup::rejoin(lina_id, card("lina"), &own.bytes, &winner),
         Err(MlsError::Malformed)
     ));
     assert!(matches!(
-        RoomGroup::rejoin(lina_id, card("lina"), b"nonsense", &expected),
+        RoomGroup::rejoin(lina_id, card("lina"), b"nonsense", &winner),
         Err(MlsError::Malformed)
     ));
 
     // The right pair works, and nothing above reached the others.
+    let (own, cert) = rejoin(&mut p, lina, kenji, fork);
+    accept_rejoin(&mut p, &own, &cert, &[kenji, noor]);
     assert_agree(&p);
-    let (own, cert) = rejoin(&mut p, lina, kenji, expected.epoch);
-    accept_rejoin(&mut p, &own, &cert, &[0, 2]);
-    assert_agree(&p);
+}
+
+/// What `cert` signs, to sign it again with a field changed.
+fn fields_of(cert: &CommitCert) -> CertFields {
+    CertFields {
+        room: cert.room,
+        epoch: cert.epoch,
+        parent: cert.parent,
+        hash: cert.hash,
+        context: cert.context,
+        state: cert.state,
+        rank: cert.rank,
+        external: cert.external,
+        leave: cert.leave,
+    }
+}
+
+#[test]
+fn a_forged_branch_cannot_hand_the_room_to_a_plain_member() {
+    let mut p = found(&["lina", "sam"]);
+    let (kenji, lina, sam) = (0, 1, 2);
+    let fork = p[lina].chain.next_epoch();
+    let room = p[sam].group.room();
+    let parent = p[sam].chain.head();
+    let before = p[sam].group.state().clone();
+    // lina renews; kenji takes it, sam does not.
+    let own = p[lina].renew();
+    spread(&mut p, lina, &own, &[kenji, lina]);
+
+    // sam, on his own copy of the fork, puts himself in charge: a context
+    // the rules refuse him, merged by him alone.
+    let transfer = RoomOp::Transfer(p[sam].who());
+    let forged = before.apply(p[kenji].who(), &transfer).unwrap();
+    assert_eq!(forged.owner, Some(p[sam].who()));
+    let extensions = context_extensions(&forged).unwrap();
+    {
+        let s = &mut p[sam];
+        forge_raw(&s.id, &mut s.group, true, |b| {
+            b.propose_group_context_extensions(extensions).unwrap()
+        });
+    }
+    assert_eq!(p[sam].group.state(), &forged);
+    let info = p[sam].group.group_info(&p[sam].id).unwrap();
+    let context = p[sam].group.context_hash();
+    let sam_id = &p[sam].id;
+    let cert = |state: [u8; 32]| {
+        CommitCert::sign(
+            sam_id,
+            CertFields {
+                room,
+                epoch: fork,
+                parent,
+                hash: [0u8; 32],
+                context,
+                state,
+                rank: Rank::Member,
+                external: false,
+                leave: None,
+            },
+        )
+    };
+    // His tiny hash wins the tie against lina's renewal.
+    let says_kenji = cert(state_digest(&forged));
+    for i in [kenji, lina] {
+        assert_eq!(
+            compare(&p[i].chain, std::slice::from_ref(&says_kenji)),
+            Verdict::TakeTheirs { fork }
+        );
+    }
+
+    for i in [kenji, lina] {
+        let chain = &p[i].chain;
+        // The change, made by kenji as sam's state says: not by its committer.
+        assert_eq!(
+            chain.check_winner(
+                std::slice::from_ref(&says_kenji),
+                std::slice::from_ref(&forged)
+            ),
+            Err(ChainError::BadBranch)
+        );
+        // Made by sam: the rules refuse it.
+        let mut his = forged.clone();
+        his.last = Some(OpRecord {
+            author: sam_id.public(),
+            op: transfer.clone(),
+        });
+        let says_sam = cert(state_digest(&his));
+        assert_eq!(
+            chain.check_winner(&[says_sam], &[his]),
+            Err(ChainError::BadBranch)
+        );
+        // A change whose state he keeps for himself.
+        assert_eq!(
+            chain.check_winner(std::slice::from_ref(&says_kenji), &[]),
+            Err(ChainError::BadBranch)
+        );
+        // He says nothing changed: the branch replays to the state of the
+        // fork, and his group info, whose state differs, is refused.
+        let says_nothing = cert(state_digest(&before));
+        let winner = chain.check_winner(&[says_nothing], &[]).unwrap();
+        assert_eq!(winner.state(), &before);
+        assert!(matches!(
+            RoomGroup::rejoin(&p[i].id, card(p[i].nick), &info, &winner),
+            Err(MlsError::Refused(Refusal::StateMismatch))
+        ));
+    }
+}
+
+#[test]
+fn a_departure_needs_the_leavers_note() {
+    let mut p = found(&["lina", "sam"]);
+    let (kenji, lina, sam) = (0, 1, 2);
+    let room = p[sam].group.room();
+    let epoch = p[sam].group.epoch();
+    let request = {
+        let l = &mut p[lina];
+        l.group.propose_leave(&l.id).unwrap()
+    };
+    assert!(request.note.verify(&p[lina].who(), room, epoch));
+    for i in [kenji, sam] {
+        assert!(matches!(
+            p[i].group.open(&request.proposal),
+            Ok(RoomOpened::Leave { .. })
+        ));
+    }
+    // A note by someone else, or for another epoch: sam does not commit.
+    for note in [
+        LeaveNote::sign(&p[sam].id, room, epoch),
+        LeaveNote::sign(&p[lina].id, room, epoch + 1),
+    ] {
+        let bad = LeaveRequest {
+            proposal: request.proposal.clone(),
+            note,
+        };
+        let s = &mut p[sam];
+        assert!(matches!(
+            s.group.commit_leave(&s.id, &bad),
+            Err(MlsError::Refused(Refusal::CertMismatch))
+        ));
+    }
+    let own = {
+        let s = &mut p[sam];
+        s.group.commit_leave(&s.id, &request).unwrap()
+    };
+    assert_eq!(own.leave, Some(request.note));
+    let cert = own.certify(&p[sam].id, room, p[sam].chain.head());
+
+    // kenji refuses the cert without the note, or with another one.
+    let head = p[kenji].chain.head();
+    let incoming = expect_commit(p[kenji].group.open(&own.bytes));
+    for leave in [None, Some(LeaveNote::sign(&p[sam].id, room, epoch))] {
+        let other = CommitCert::sign(
+            &p[sam].id,
+            CertFields {
+                leave,
+                ..fields_of(&cert)
+            },
+        );
+        assert!(matches!(
+            incoming.check_cert(&other, &head),
+            Err(MlsError::Refused(Refusal::CertMismatch))
+        ));
+    }
+    // Nor a state other than the one after the commit.
+    let mut state = fields_of(&cert);
+    state.state[0] ^= 1;
+    let other = CommitCert::sign(&p[sam].id, state);
+    assert!(matches!(
+        incoming.check_cert(&other, &head),
+        Err(MlsError::Refused(Refusal::CertMismatch))
+    ));
+    incoming.check_cert(&cert, &head).unwrap();
+}
+
+/// One side of a split room, its certs signed by hand: its chain and state.
+#[derive(Clone)]
+struct Side {
+    chain: Chain,
+    state: RoomState,
+}
+
+impl Side {
+    /// kenji's room: lina, noor and sam added, noor a moderator.
+    fn new(c: &Cast) -> Side {
+        let state = RoomState::create(RoomName::parse("#den").unwrap(), c.kenji.public(), T0);
+        let mut chain = Chain::new(ROOM);
+        chain.set_state(&state).unwrap();
+        let mut side = Side { chain, state };
+        for who in [&c.lina, &c.noor, &c.sam] {
+            let add = RoomOp::Add {
+                who: who.public(),
+                at: T0,
+                by_phrase: false,
+            };
+            side.step(&c.kenji, 0xB0, Some((c.kenji.public(), add)));
+        }
+        side.step(
+            &c.kenji,
+            0xB1,
+            Some((c.kenji.public(), RoomOp::Op(c.noor.public()))),
+        );
+        side
+    }
+
+    /// The cert by `by` of a commit of hash `h` leading to `after`.
+    fn cert(
+        &self,
+        by: &Identity,
+        h: u8,
+        after: &RoomState,
+        rank: Rank,
+        leave: Option<LeaveNote>,
+    ) -> CommitCert {
+        CommitCert::sign(
+            by,
+            CertFields {
+                room: ROOM,
+                epoch: self.chain.next_epoch(),
+                parent: self.chain.head(),
+                hash: hash(h),
+                context: [0u8; 32],
+                state: state_digest(after),
+                rank,
+                external: false,
+                leave,
+            },
+        )
+    }
+
+    /// `by` commits `change` (its author and op), or renews its keys.
+    fn step(&mut self, by: &Identity, h: u8, change: Option<(PublicIdentity, RoomOp)>) {
+        let next = match &change {
+            Some((author, op)) => self.state.apply(*author, op).unwrap(),
+            None => self.state.clone(),
+        };
+        let rank = self.state.authority().rank(&by.public());
+        let cert = self.cert(by, h, &next, rank, None);
+        let authority = self.state.authority();
+        self.chain.push(cert, &authority).unwrap();
+        self.chain.set_state(&next).unwrap();
+        self.state = next;
+    }
+}
+
+#[test]
+fn a_winning_branch_must_follow_the_rules_of_the_room() {
+    let c = cast();
+    let trunk = Side::new(&c);
+    let fork = trunk.chain.next_epoch();
+    // Mine: sam renews, with a hash larger than any of theirs.
+    let mut mine = trunk.clone();
+    mine.step(&c.sam, 0xF0, None);
+    let at_fork = &trunk.state;
+    let check = |theirs: CommitCert, changes: &[RoomState]| {
+        assert_eq!(
+            compare(&mine.chain, std::slice::from_ref(&theirs)),
+            Verdict::TakeTheirs { fork }
+        );
+        mine.chain.check_winner(&[theirs], changes)
+    };
+
+    // A stranger's renewal.
+    let theirs = trunk.cert(&c.yuki, 0x01, at_fork, Rank::Member, None);
+    assert_eq!(check(theirs, &[]), Err(ChainError::BadBranch));
+    // lina stating a rank she does not have.
+    let theirs = trunk.cert(&c.lina, 0x01, at_fork, Rank::Owner, None);
+    assert_eq!(check(theirs, &[]), Err(ChainError::BadBranch));
+
+    // noor's departure, committed by sam: only with noor's note for the fork.
+    let gone = at_fork
+        .apply(c.noor.public(), &RoomOp::Leave(c.noor.public()))
+        .unwrap();
+    let notes = [
+        None,
+        Some(LeaveNote::sign(&c.sam, ROOM, fork)),
+        Some(LeaveNote::sign(&c.noor, ROOM, fork + 1)),
+        Some(LeaveNote::sign(&c.noor, RoomId([4u8; 32]), fork)),
+    ];
+    for note in notes {
+        let theirs = trunk.cert(&c.sam, 0x01, &gone, Rank::Member, note);
+        assert_eq!(
+            check(theirs, std::slice::from_ref(&gone)),
+            Err(ChainError::BadBranch)
+        );
+    }
+    let note = Some(LeaveNote::sign(&c.noor, ROOM, fork));
+    let theirs = trunk.cert(&c.sam, 0x01, &gone, Rank::Member, note);
+    // One state too many, then the right ones.
+    assert_eq!(
+        check(theirs.clone(), &[gone.clone(), gone.clone()]),
+        Err(ChainError::BadBranch)
+    );
+    let winner = check(theirs.clone(), std::slice::from_ref(&gone)).unwrap();
+    assert_eq!(winner.state(), &gone);
+    assert_eq!(winner.head(), &theirs);
+    assert_eq!(winner.fork(), fork);
+
+    // A renewal note on a commit that changes nothing.
+    let note = Some(LeaveNote::sign(&c.sam, ROOM, fork));
+    let theirs = trunk.cert(&c.sam, 0x01, at_fork, Rank::Member, note);
+    assert_eq!(check(theirs, &[]), Err(ChainError::BadBranch));
+
+    // Mine wins against mine, and a chain that never kept its state cannot
+    // check anything.
+    assert_eq!(
+        mine.chain.check_winner(mine.chain.since(fork), &[]),
+        Err(ChainError::NotWinner)
+    );
+    let mut without = Chain::new(ROOM);
+    for cert in trunk.chain.since(0) {
+        without.push(cert.clone(), &authority(&c)).unwrap();
+    }
+    let renewal = trunk.cert(&c.sam, 0xF0, at_fork, Rank::Member, None);
+    without.push(renewal, &authority(&c)).unwrap();
+    let theirs = trunk.cert(&c.lina, 0x01, at_fork, Rank::Member, None);
+    assert_eq!(
+        without.check_winner(std::slice::from_ref(&theirs), &[]),
+        Err(ChainError::BadBranch)
+    );
+
+    // The winner taken: my chain now holds their branch and its state.
+    let mut taken = mine.chain.clone();
+    taken.adopt(&winner).unwrap();
+    assert_eq!(taken.head(), winner.head().hash);
+    assert_eq!(taken.changes(fork), vec![gone.clone()]);
+    assert_eq!(taken.authority_at(fork + 1), Some(&gone.authority()));
 }
 
 #[test]
@@ -906,8 +1257,10 @@ fn a_member_100_commits_late_catches_up_in_order() {
             parent: topic_cert.parent,
             hash: topic_cert.hash,
             context: topic_cert.context,
+            state: topic_cert.state,
             rank: Rank::Member,
             external: false,
+            leave: None,
         },
     );
 
@@ -935,6 +1288,7 @@ fn a_member_100_commits_late_catches_up_in_order() {
         let authority = person.group.state().authority();
         person.group.merge_incoming(incoming).unwrap();
         person.chain.push(cert.clone(), &authority).unwrap();
+        person.chain.set_state(person.group.state()).unwrap();
     }
     assert_agree(&p);
     assert_eq!(
@@ -943,4 +1297,67 @@ fn a_member_100_commits_late_catches_up_in_order() {
     );
     assert_eq!(p[sam].group.state().topic.as_str(), "round 99");
     talk(&mut p, sam, b"caught up");
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    /// Whatever a member of the other side signs and sends, checking its
+    /// branch returns a verdict and never panics; a branch that passes leads
+    /// to a state the rules allow from the fork.
+    #[test]
+    fn checking_any_signed_branch_never_panics(
+        steps in proptest::collection::vec(
+            (0usize..5, 0usize..3, 0usize..4, 0usize..3, any::<u8>()),
+            1..5,
+        ),
+        extra in 0usize..3,
+    ) {
+        let c = cast();
+        let people = [&c.kenji, &c.lina, &c.noor, &c.sam, &c.yuki];
+        let trunk = Side::new(&c);
+        let fork = trunk.chain.next_epoch();
+        let mut mine = trunk.clone();
+        mine.step(&c.sam, 0xFF, None);
+        let mut theirs = trunk.clone();
+        let mut certs = Vec::new();
+        let mut changes = Vec::new();
+        for (who, rank, state, leave, h) in steps {
+            let by = people[who];
+            let gone = theirs
+                .state
+                .apply(c.lina.public(), &RoomOp::Leave(c.lina.public()))
+                .unwrap_or_else(|_| theirs.state.clone());
+            let after = match state {
+                0 => theirs.state.clone(),
+                1 => gone.clone(),
+                _ => {
+                    let mut odd = theirs.state.clone();
+                    odd.rev = odd.rev.wrapping_add(7);
+                    odd
+                }
+            };
+            let rank = [Rank::Owner, Rank::Moderator(0), Rank::Member][rank];
+            let note = match leave {
+                0 => None,
+                1 => Some(LeaveNote::sign(&c.lina, ROOM, theirs.chain.next_epoch())),
+                _ => Some(LeaveNote::sign(by, ROOM, theirs.chain.next_epoch())),
+            };
+            let cert = theirs.cert(by, h.min(0xFE), &after, rank, note);
+            let authority = theirs.state.authority();
+            theirs.chain.push(cert.clone(), &authority).unwrap();
+            if after != theirs.state {
+                changes.push(after.clone());
+            }
+            theirs.state = after;
+            certs.push(cert);
+        }
+        for _ in 0..extra {
+            changes.push(theirs.state.clone());
+        }
+        if let Ok(winner) = mine.chain.check_winner(&certs, &changes) {
+            prop_assert_eq!(winner.fork(), fork);
+            prop_assert!(winner.state() == &trunk.state || winner.state().rev > trunk.state.rev);
+        }
+    }
 }

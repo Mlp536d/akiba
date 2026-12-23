@@ -17,9 +17,12 @@ fuzz_target!(|data: &[u8]| {
         let room = info.certs[0].room;
         let fresh = Chain::new(room);
         let _ = compare(&fresh, &info.certs);
+        let _ = fresh.check_winner(&info.certs, &[]);
         if let Ok(chain) = Chain::from_join(room, info.certs.clone(), info.authorities) {
             let _ = compare(&chain, &info.certs);
+            let _ = chain.check_winner(&info.certs, &[]);
             let _ = chain.export(0);
+            let _ = chain.changes(0);
         }
     }
 });

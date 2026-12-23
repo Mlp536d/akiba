@@ -10,7 +10,7 @@
 
 use std::fmt;
 
-use akiba_proto::chain::{CertFields, CommitCert};
+use akiba_proto::chain::{CertFields, CommitCert, LeaveNote, state_digest};
 use akiba_proto::identity::{Identity, PublicIdentity};
 use akiba_proto::message::{RoomId, Timestamp};
 use akiba_proto::room::{OpRecord, Rank, Role, RoomName, RoomOp, RoomState};
@@ -23,6 +23,7 @@ use openmls_traits::random::OpenMlsRand;
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
+use crate::branch::Winner;
 use crate::card::{MemberCard, capabilities, leaf_card, leaf_extensions};
 use crate::checks::{self, ProposalKind, Refusal, TreeView};
 use crate::dm::{
@@ -228,11 +229,25 @@ impl fmt::Debug for IncomingRoomCommit {
 
 impl IncomingRoomCommit {
     /// `cert` is this commit's: signed by its committer, for this room, this
-    /// epoch, its hash, the context after it, its rank and its kind, on top of
-    /// `parent` (the head of this member's chain). Anything else is refused.
+    /// epoch, its hash, the context and the state after it, its rank and its
+    /// kind, on top of `parent` (the head of this member's chain); for a
+    /// departure, with the leaver's note for this epoch, and none otherwise.
+    /// Anything else is refused.
     pub fn check_cert(&self, cert: &CommitCert, parent: &[u8; 32]) -> Result<(), MlsError> {
+        let room = RoomId::private(&self.group_id);
+        let leave = match &self.change {
+            Some(OpRecord {
+                author,
+                op: RoomOp::Leave(_),
+            }) => cert
+                .leave
+                .is_some_and(|note| note.verify(author, room, self.epoch)),
+            _ => cert.leave.is_none(),
+        };
         let fits = cert.verify().is_ok()
-            && cert.room == RoomId::private(&self.group_id)
+            && leave
+            && cert.room == room
+            && cert.state == state_digest(&self.state)
             && cert.epoch == self.epoch
             && cert.parent == *parent
             && cert.hash == self.hash
@@ -260,6 +275,10 @@ pub struct OwnRoomCommit {
     pub welcome: Option<Vec<u8>>,
     /// SHA-256 of the group context after the commit.
     pub context: [u8; 32],
+    /// [`state_digest`] of the room state after the commit.
+    pub state: [u8; 32],
+    /// The leaver's note, for a departure.
+    pub leave: Option<LeaveNote>,
     /// An external commit ([`RoomGroup::rejoin`]), already merged.
     pub external: bool,
     /// The committer's rank in `epoch`; `Member` for an external commit.
@@ -278,11 +297,22 @@ impl OwnRoomCommit {
                 parent,
                 hash: self.hash,
                 context: self.context,
+                state: self.state,
                 rank: self.rank,
                 external: self.external,
+                leave: self.leave,
             },
         )
     }
+}
+
+/// A member's request to leave: the Remove proposal of its own leaf, for the
+/// others to commit, and its signed note for the cert of that commit. Both go
+/// together to whoever commits.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LeaveRequest {
+    pub proposal: Vec<u8>,
+    pub note: LeaveNote,
 }
 
 /// What a received message turned out to be.
@@ -498,11 +528,14 @@ impl RoomGroup {
         let bytes = encode(bundle.commit())?;
         let welcome = bundle.to_welcome_msg().map(|w| encode(&w)).transpose()?;
         let hash = sha256(&bytes);
-        let context = self
+        let staged = self
             .group
             .pending_commit()
-            .map(|staged| context_hash_of(staged.group_context()))
             .ok_or(MlsError::NoPendingCommit)?;
+        let context = context_hash_of(staged.group_context());
+        let state = state_digest(&room_checks::check_context(
+            staged.group_context().extensions(),
+        )?);
         self.own_pending = Some(hash);
         Ok(OwnRoomCommit {
             epoch,
@@ -510,6 +543,8 @@ impl RoomGroup {
             hash,
             welcome,
             context,
+            state,
+            leave: None,
             external: false,
             rank: self.state.authority().rank(&self.me),
         })
@@ -597,26 +632,31 @@ impl RoomGroup {
 
     /// A proposal to remove the own leaf, for the others to commit. Refused if
     /// the rules refuse the departure (an owner must hand the room over first).
-    pub fn propose_leave(&mut self, me: &Identity) -> Result<Vec<u8>, MlsError> {
+    pub fn propose_leave(&mut self, me: &Identity) -> Result<LeaveRequest, MlsError> {
         self.run(|g| {
             let signer = signer(me, &g.me)?;
             g.state
                 .apply(g.me, &RoomOp::Leave(g.me))
                 .map_err(Refusal::Op)?;
             let message = g.group.leave_group(&g.provider, &signer).map_err(openmls)?;
-            encode(&message)
+            Ok(LeaveRequest {
+                proposal: encode(&message)?,
+                note: LeaveNote::sign(me, g.room(), g.group.epoch().as_u64()),
+            })
         })
     }
 
-    /// Commits the departure asked by `proposal`: checked and stored first if
-    /// this group has not opened it yet, then committed alone.
+    /// Commits the departure `request` asks: its proposal checked and stored
+    /// first if this group has not opened it yet, its note signed by the
+    /// leaver for this epoch, then committed alone.
     pub fn commit_leave(
         &mut self,
         me: &Identity,
-        proposal: &[u8],
+        request: &LeaveRequest,
     ) -> Result<OwnRoomCommit, MlsError> {
         self.run(|g| {
             signer(me, &g.me)?;
+            let proposal = request.proposal.as_slice();
             let hash = sha256(proposal);
             let leaver = match g.opened_leaves.iter().find(|(h, _)| *h == hash) {
                 Some((_, who)) => *who,
@@ -635,12 +675,18 @@ impl RoomGroup {
                 })
                 .map(|p| p.proposal_reference_ref().clone())
                 .ok_or(Refusal::WrongProposals)?;
+            if !request
+                .note
+                .verify(&leaver, g.room(), g.group.epoch().as_u64())
+            {
+                return Err(Refusal::CertMismatch.into());
+            }
             let next = g
                 .state
                 .apply(leaver, &RoomOp::Leave(leaver))
                 .map_err(Refusal::Op)?;
             let extensions = context_extensions(&next)?;
-            g.stage(
+            let mut own = g.stage(
                 me,
                 |b| {
                     b.propose_group_context_extensions(extensions)
@@ -648,7 +694,9 @@ impl RoomGroup {
                 },
                 Some(stored),
                 None,
-            )
+            )?;
+            own.leave = Some(request.note);
+            Ok(own)
         })
     }
 
@@ -843,10 +891,11 @@ impl RoomGroup {
     }
 
     /// Comes back into the room by an external commit that replaces the own
-    /// leaf, from the group info `info` of a member on the branch to keep, at
-    /// the head `expected` of its chain. Before anything is built: the cert
-    /// is signed and names this room, the epoch and the context of `info`; the
-    /// context is admitted and `me` is a member of its state. The resulting
+    /// leaf, from the group info `info` of a member on the `winner` branch,
+    /// at its head. Before anything is built: the head cert is signed and
+    /// names this room, the epoch and the context of `info`; the context is
+    /// admitted, its state is the one the branch was replayed to, and `me` is
+    /// a member of it. The resulting
     /// group then passes the checks of a Welcome (tree against state). The
     /// group is active at once, the commit already merged: if another commit
     /// of the same epoch wins elsewhere, [`crate::branch::compare`] says so
@@ -855,8 +904,9 @@ impl RoomGroup {
         me: &Identity,
         card: MemberCard,
         info: &[u8],
-        expected: &CommitCert,
+        winner: &Winner,
     ) -> Result<(RoomGroup, OwnRoomCommit), MlsError> {
+        let expected = winner.head();
         guard(|| {
             let MlsMessageBodyIn::GroupInfo(info) = MlsMessageIn::tls_deserialize_exact(info)
                 .map_err(|_| MlsError::Malformed)?
@@ -890,6 +940,9 @@ impl RoomGroup {
                 return Err(Refusal::CertMismatch.into());
             }
             let state = room_checks::check_context(context.extensions())?;
+            if state != *winner.state() {
+                return Err(Refusal::StateMismatch.into());
+            }
             if state.role(&me.public()).is_none() {
                 return Err(Refusal::UnexpectedMember.into());
             }
@@ -921,6 +974,8 @@ impl RoomGroup {
                 hash,
                 welcome: None,
                 context: room.context_hash(),
+                state: state_digest(&room.state),
+                leave: None,
                 external: true,
                 rank: Rank::Member,
             };

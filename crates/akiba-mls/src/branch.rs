@@ -24,12 +24,20 @@
 //! another: with the lower of the two, every member ends on the same branch
 //! whatever the order in which they meet.
 //!
-//! Members of the losing branch come back by an external commit
-//! ([`crate::room::RoomGroup::rejoin`]) and [`Chain::adopt`] the winning certs.
+//! Ranks and hashes decide which branch wins, but they come from certs alone:
+//! before coming back, a member of the losing branch checks the winning one
+//! ([`Chain::check_winner`]). From its own state at the fork, it replays each
+//! state change the winning member sends ([`Chain::changes`]): every
+//! committer a member with the rank its cert states, every change allowed
+//! by the rules and made by its committer (a departure: asked by the leaver,
+//! whose signed note the cert carries), each state the one its cert's digest
+//! names. Only then does it come back by an external commit
+//! ([`crate::room::RoomGroup::rejoin`], into the state replayed) and
+//! [`Chain::adopt`] the winning branch.
 
-use akiba_proto::chain::{CommitCert, JOIN_CERTS, JoinInfo};
+use akiba_proto::chain::{CommitCert, JOIN_CERTS, JoinInfo, state_digest};
 use akiba_proto::message::RoomId;
-use akiba_proto::room::{Authority, Rank};
+use akiba_proto::room::{Authority, Rank, RoomOp, RoomState};
 
 use crate::room::RoomGroup;
 
@@ -67,6 +75,48 @@ pub enum ChainError {
     /// No cert where at least one is needed.
     #[error("no certificate")]
     Empty,
+    /// A state that is not the one the last cert names.
+    #[error("state does not match the chain")]
+    BadState,
+    /// Their certs do not win against this chain.
+    #[error("not the winning branch")]
+    NotWinner,
+    /// The winning branch breaks the rules of the room, or this chain does
+    /// not know its own state at the fork.
+    #[error("the winning branch does not follow the rules")]
+    BadBranch,
+}
+
+/// The winning branch, checked by [`Chain::check_winner`]: what a member of
+/// the losing one comes back into.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Winner {
+    fork: u64,
+    /// From the fork on, at least one.
+    certs: Vec<CommitCert>,
+    /// Authorities that change after the fork, from the replayed states.
+    authorities: Vec<(u64, Authority)>,
+    /// Each state reached after the fork, from the epoch it holds.
+    states: Vec<(u64, RoomState)>,
+    state: RoomState,
+}
+
+impl Winner {
+    pub fn fork(&self) -> u64 {
+        self.fork
+    }
+
+    /// The last cert of the branch: the group info to come back from must be
+    /// at the epoch after it, with the context it names.
+    pub fn head(&self) -> &CommitCert {
+        // Never empty: built from a branch that won.
+        &self.certs[self.certs.len() - 1]
+    }
+
+    /// The state the branch leads to, replayed from the fork.
+    pub fn state(&self) -> &RoomState {
+        &self.state
+    }
 }
 
 /// The certs of a room's commits, in order, from `start` on.
@@ -80,6 +130,9 @@ pub struct Chain {
     certs: Vec<CommitCert>,
     /// The authority in effect from each epoch on, strictly increasing.
     authorities: Vec<(u64, Authority)>,
+    /// The room state in effect from each epoch on, where this member knows
+    /// it ([`Chain::set_state`]), strictly increasing.
+    states: Vec<(u64, RoomState)>,
 }
 
 /// Signed for `room`, with a version this build reads.
@@ -108,6 +161,7 @@ impl Chain {
             base: CommitCert::genesis(room),
             certs: Vec::new(),
             authorities: Vec::new(),
+            states: Vec::new(),
         }
     }
 
@@ -137,6 +191,7 @@ impl Chain {
             base: first.parent,
             certs,
             authorities,
+            states: Vec::new(),
         })
     }
 
@@ -198,8 +253,39 @@ impl Chain {
         Ok(())
     }
 
+    /// The room state after the head: the group's, once it merged the commit
+    /// of the last cert, or once it was created or joined. It must be the one
+    /// the last cert names. Kept when it changes: needed to check a winning
+    /// branch from a fork ([`Chain::check_winner`]) and to send one
+    /// ([`Chain::changes`]).
+    pub fn set_state(&mut self, state: &RoomState) -> Result<(), ChainError> {
+        if self
+            .certs
+            .last()
+            .is_some_and(|last| last.state != state_digest(state))
+        {
+            return Err(ChainError::BadState);
+        }
+        let at = self.next_epoch();
+        if self.state_at(at) != Some(state) {
+            self.states.retain(|(e, _)| *e < at);
+            self.states.push((at, state.clone()));
+        }
+        Ok(())
+    }
+
+    /// The states reached after `fork`, in order: what a member of the
+    /// losing branch replays ([`Chain::check_winner`]).
+    pub fn changes(&self, fork: u64) -> Vec<RoomState> {
+        self.states
+            .iter()
+            .filter(|(e, _)| *e > fork)
+            .map(|(_, s)| s.clone())
+            .collect()
+    }
+
     /// The certs from `from` on, and the authorities in effect for them: to
-    /// send to a member who takes this chain ([`Chain::adopt`]).
+    /// send to a member who catches up or joins.
     pub fn export(&self, from: u64) -> (Vec<CommitCert>, Vec<(u64, Authority)>) {
         let certs = self.since(from).to_vec();
         let first = certs.first().map_or(self.next_epoch(), |c| c.epoch);
@@ -225,46 +311,92 @@ impl Chain {
         }
     }
 
-    /// Takes the certs of the winning branch, sent by a member of it with
-    /// [`Chain::export`]: they must link to this chain (their first parent is
-    /// a commit of it, or its base). This chain keeps what comes before them
-    /// and the authority of that epoch, which both branches shared, and takes
-    /// their authorities for the later epochs.
-    pub fn adopt(
-        &mut self,
-        certs: &[CommitCert],
-        authorities: &[(u64, Authority)],
-    ) -> Result<(), ChainError> {
-        let Some(first) = certs.first() else {
-            return Err(ChainError::Empty);
+    /// Checks `theirs`, certs a member of the winning branch sent, and
+    /// `changes`, its states after the fork ([`Chain::changes`]): see the
+    /// module documentation.
+    pub fn check_winner(
+        &self,
+        theirs: &[CommitCert],
+        changes: &[RoomState],
+    ) -> Result<Winner, ChainError> {
+        let Verdict::TakeTheirs { fork } = compare(self, theirs) else {
+            return Err(ChainError::NotWinner);
         };
-        if !linked(certs, self.room) {
-            return Err(ChainError::BadCert);
+        let first = theirs
+            .iter()
+            .position(|c| c.epoch == fork)
+            .ok_or(ChainError::NotWinner)?;
+        let certs = theirs[first..].to_vec();
+        let mut state = self
+            .state_at_fork(fork)
+            .ok_or(ChainError::BadBranch)?
+            .clone();
+        let mut changes = changes.iter();
+        let mut authorities: Vec<(u64, Authority)> = Vec::new();
+        let mut states = Vec::new();
+        for cert in &certs {
+            let next = replay(self.room, &state, cert, &mut changes)?;
+            if let Some(next) = next {
+                let at = cert.epoch.checked_add(1).ok_or(ChainError::BadBranch)?;
+                if next.authority() != state.authority() {
+                    authorities.push((at, next.authority()));
+                }
+                states.push((at, next.clone()));
+                state = next;
+            }
         }
-        if first.epoch < self.start
-            || first.epoch > self.next_epoch()
+        if changes.next().is_some() {
+            return Err(ChainError::BadBranch);
+        }
+        Ok(Winner {
+            fork,
+            certs,
+            authorities,
+            states,
+            state,
+        })
+    }
+
+    /// Takes the winning branch, checked from this chain: keeps what comes
+    /// before the fork, with its authorities and states, then the branch.
+    pub fn adopt(&mut self, winner: &Winner) -> Result<(), ChainError> {
+        let first = &winner.certs[0];
+        if winner.fork < self.start
+            || winner.fork > self.next_epoch()
+            || first.epoch != winner.fork
             || self.parent_of(first.epoch) != Some(first.parent)
         {
             return Err(ChainError::NotNext);
         }
-        let last = first.epoch.saturating_add(certs.len() as u64 - 1);
-        let later: Vec<(u64, Authority)> = authorities
-            .iter()
-            .filter(|(e, _)| *e > first.epoch)
-            .cloned()
-            .collect();
-        if !sorted(authorities) || later.iter().any(|(e, _)| *e > last) {
-            return Err(ChainError::BadAuthorities);
-        }
-        let keep = usize::try_from(first.epoch - self.start).map_err(|_| ChainError::NotNext)?;
+        let keep = usize::try_from(winner.fork - self.start).map_err(|_| ChainError::NotNext)?;
         self.certs.truncate(keep);
-        self.authorities.retain(|(e, _)| *e <= first.epoch);
-        if self.authority_at(first.epoch).is_none() {
-            return Err(ChainError::BadAuthorities);
-        }
-        self.authorities.extend(later);
-        self.certs.extend_from_slice(certs);
+        self.certs.extend_from_slice(&winner.certs);
+        self.authorities.retain(|(e, _)| *e <= winner.fork);
+        self.authorities.extend(winner.authorities.iter().cloned());
+        self.states.retain(|(e, _)| *e <= winner.fork);
+        self.states.extend(winner.states.iter().cloned());
         Ok(())
+    }
+
+    /// The state in effect at `fork`, if this chain knows it for sure: the
+    /// one the cert before the fork names, or (no cert before) the one kept
+    /// from that very epoch.
+    fn state_at_fork(&self, fork: u64) -> Option<&RoomState> {
+        let state = self.state_at(fork)?;
+        let named = match fork.checked_sub(1).and_then(|e| self.at(e)) {
+            Some(before) => before.state == state_digest(state),
+            None => self.states.iter().any(|(e, _)| *e == fork),
+        };
+        named.then_some(state)
+    }
+
+    /// The state in effect in `epoch`, if this chain knows it.
+    fn state_at(&self, epoch: u64) -> Option<&RoomState> {
+        self.states
+            .iter()
+            .rev()
+            .find(|(e, _)| *e <= epoch)
+            .map(|(_, s)| s)
     }
 
     /// This chain describes `group`: same room, the group at the next epoch,
@@ -286,6 +418,62 @@ impl Chain {
         let before = epoch.checked_sub(1)?;
         self.at(before).map(|c| c.hash)
     }
+}
+
+/// One commit of a winning branch, on top of `state`: its committer a member
+/// with the rank its cert states; either the state unchanged, or the next of
+/// `changes`, the very result of the change it records, made by the committer
+/// (a departure: by the leaver, whose note the cert carries). Returns the new
+/// state, `None` if unchanged.
+fn replay<'a>(
+    room: RoomId,
+    state: &RoomState,
+    cert: &CommitCert,
+    changes: &mut impl Iterator<Item = &'a RoomState>,
+) -> Result<Option<RoomState>, ChainError> {
+    if state.role(&cert.committer).is_none() {
+        return Err(ChainError::BadBranch);
+    }
+    let rank = if cert.external {
+        Rank::Member
+    } else {
+        state.authority().rank(&cert.committer)
+    };
+    if cert.rank != rank {
+        return Err(ChainError::BadBranch);
+    }
+    if cert.state == state_digest(state) {
+        return if cert.leave.is_none() {
+            Ok(None)
+        } else {
+            Err(ChainError::BadBranch)
+        };
+    }
+    if cert.external {
+        return Err(ChainError::BadBranch);
+    }
+    let next = changes.next().ok_or(ChainError::BadBranch)?;
+    let record = next.last.as_ref().ok_or(ChainError::BadBranch)?;
+    let asked = match &record.op {
+        RoomOp::Leave(who) => {
+            *who == record.author
+                && *who != cert.committer
+                && cert
+                    .leave
+                    .is_some_and(|note| note.verify(who, room, cert.epoch))
+        }
+        _ => record.author == cert.committer && cert.leave.is_none(),
+    };
+    if !asked {
+        return Err(ChainError::BadBranch);
+    }
+    let expected = state
+        .apply(record.author, &record.op)
+        .map_err(|_| ChainError::BadBranch)?;
+    if expected != *next || state_digest(next) != cert.state {
+        return Err(ChainError::BadBranch);
+    }
+    Ok(Some(expected))
 }
 
 /// A cert's rank at a fork: the lower of the committer's rank by the

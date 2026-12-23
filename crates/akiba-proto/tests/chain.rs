@@ -1,9 +1,11 @@
 use akiba_proto::chain::{
-    CertError, CertFields, CommitCert, JOIN_CERTS, JoinInfo, MAX_CERT_BYTES, MAX_JOIN_INFO_BYTES,
+    CertError, CertFields, CommitCert, JOIN_CERTS, JoinInfo, LeaveNote, MAX_CERT_BYTES,
+    MAX_JOIN_INFO_BYTES, state_digest,
 };
 use akiba_proto::identity::Identity;
 use akiba_proto::message::RoomId;
-use akiba_proto::room::{Authority, MAX_MODERATORS, Rank};
+use akiba_proto::message::Timestamp;
+use akiba_proto::room::{Authority, MAX_MODERATORS, Rank, RoomName, RoomState};
 use akiba_proto::wire::WireError;
 use proptest::prelude::*;
 
@@ -20,8 +22,10 @@ fn fields() -> CertFields {
         parent: CommitCert::genesis(ROOM),
         hash: [4u8; 32],
         context: [5u8; 32],
+        state: [6u8; 32],
         rank: Rank::Owner,
         external: false,
+        leave: None,
     }
 }
 
@@ -41,6 +45,43 @@ fn a_signed_cert_verifies_and_round_trips() {
 }
 
 #[test]
+fn a_leave_note_is_bound_to_its_room_epoch_and_leaver() {
+    let lina = Identity::from_secret_bytes(&[2u8; 32]);
+    let note = LeaveNote::sign(&lina, ROOM, 7);
+    assert!(note.verify(&lina.public(), ROOM, 7));
+    assert!(!note.verify(&kenji().public(), ROOM, 7));
+    assert!(!note.verify(&lina.public(), RoomId([8u8; 32]), 7));
+    assert!(!note.verify(&lina.public(), ROOM, 8));
+    // A cert can carry one, signed with it.
+    let c = CommitCert::sign(
+        &kenji(),
+        CertFields {
+            leave: Some(note),
+            ..fields()
+        },
+    );
+    let bytes = c.encode();
+    assert!(bytes.len() <= MAX_CERT_BYTES, "{}", bytes.len());
+    assert_eq!(CommitCert::decode(&bytes), Ok(c));
+}
+
+#[test]
+fn the_state_digest_follows_every_field_of_the_state() {
+    let name = RoomName::parse("tea").unwrap();
+    let a = RoomState::create(name.clone(), kenji().public(), Timestamp(1));
+    let mut b = a.clone();
+    assert_eq!(state_digest(&a), state_digest(&b));
+    b.rev += 1;
+    assert_ne!(state_digest(&a), state_digest(&b));
+    let c = RoomState::create(
+        name,
+        Identity::from_secret_bytes(&[2u8; 32]).public(),
+        Timestamp(1),
+    );
+    assert_ne!(state_digest(&a), state_digest(&c));
+}
+
+#[test]
 fn genesis_depends_on_the_room() {
     assert_ne!(
         CommitCert::genesis(ROOM),
@@ -51,7 +92,9 @@ fn genesis_depends_on_the_room() {
 
 #[test]
 fn a_tampered_cert_is_refused() {
-    let tampered: [fn(&mut CommitCert); 9] = [
+    let tampered: [fn(&mut CommitCert); 11] = [
+        |c| c.state[0] ^= 1,
+        |c| c.leave = Some(LeaveNote::sign(&kenji(), ROOM, 3)),
         |c| c.room = RoomId([8u8; 32]),
         |c| c.epoch += 1,
         |c| c.parent[0] ^= 1,
@@ -113,6 +156,14 @@ fn decode_is_strict() {
     };
     let external = CommitCert::sign(&kenji(), external);
     assert_eq!(CommitCert::decode(&external.encode()), Ok(external));
+    let leaving = CertFields {
+        external: true,
+        rank: Rank::Member,
+        leave: Some(LeaveNote::sign(&kenji(), ROOM, 3)),
+        ..fields()
+    };
+    let leaving = CommitCert::sign(&kenji(), leaving).encode();
+    assert_eq!(CommitCert::decode(&leaving), Err(WireError::Malformed));
 }
 
 fn join_info() -> JoinInfo {

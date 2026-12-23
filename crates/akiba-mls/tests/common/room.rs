@@ -156,15 +156,25 @@ pub fn forge_with(
     merge: bool,
     f: impl FnOnce(CommitBuilder<'_, Initial>) -> CommitBuilder<'_, Initial>,
 ) -> (Vec<u8>, Option<Vec<u8>>) {
+    forge_raw(&person.id, &mut person.group, merge, f)
+}
+
+/// Like [`forge_with`], for the group `room` of `id`.
+pub fn forge_raw(
+    id: &Identity,
+    room: &mut RoomGroup,
+    merge: bool,
+    f: impl FnOnce(CommitBuilder<'_, Initial>) -> CommitBuilder<'_, Initial>,
+) -> (Vec<u8>, Option<Vec<u8>>) {
     let (bytes, welcome) = {
-        let (provider, group) = person.group.raw_parts();
+        let (provider, group) = room.raw_parts();
         let bundle = f(group.commit_builder().consume_proposal_store(false))
             .load_psks(provider.storage())
             .unwrap()
             .build(
                 provider.rand(),
                 provider.crypto(),
-                &IdentitySigner::new(&person.id),
+                &IdentitySigner::new(id),
                 |_| true,
             )
             .unwrap()
@@ -180,9 +190,9 @@ pub fn forge_with(
         (bytes, welcome)
     };
     if merge {
-        person.group.resync_for_tests();
+        room.resync_for_tests();
     } else {
-        person.group.clear_own().unwrap();
+        room.clear_own().unwrap();
     }
     (bytes, welcome)
 }

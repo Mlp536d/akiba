@@ -2,8 +2,9 @@
 //!
 //! Each commit of a private room comes with a [`CommitCert`] signed by its
 //! committer: the epoch it was made in, the hash of the commit before it, its
-//! own hash, the hash of the group context after it, and the committer's rank
-//! in that epoch. The certs chain by
+//! own hash, the hash of the group context and the digest of the room state
+//! after it, and the committer's rank in that epoch; for a departure committed
+//! by another member, the leaver's [`LeaveNote`]. The certs chain by
 //! `parent`, so two halves of a split room can tell where they parted and which
 //! branch to keep (`akiba_mls::branch`). A cert only proves who signed what:
 //! that it matches its commit is checked by whoever opens the commit.
@@ -14,14 +15,16 @@ use sha2::{Digest, Sha256};
 use crate::PROTOCOL_VERSION;
 use crate::identity::{Identity, PublicIdentity};
 use crate::message::{RoomId, sig_bytes};
-use crate::room::{Authority, MAX_MODERATORS, Rank};
+use crate::room::{Authority, MAX_MODERATORS, Rank, RoomState};
 use crate::wire::{WireError, peek_version};
 
 const CERT_DOMAIN: &[u8] = b"akiba/room/commit/v1";
 const GENESIS_DOMAIN: &[u8] = b"akiba/room/genesis/v1";
+const STATE_DOMAIN: &[u8] = b"akiba/room/state/v1";
+const LEAVE_DOMAIN: &[u8] = b"akiba/room/leave/v1";
 
-/// Largest accepted encoded cert, in bytes. A cert takes about 240.
-pub const MAX_CERT_BYTES: usize = 320;
+/// Largest accepted encoded cert, in bytes. A cert takes about 340 at most.
+pub const MAX_CERT_BYTES: usize = 400;
 
 /// Certs a newcomer receives: the last ones of the chain.
 pub const JOIN_CERTS: usize = 256;
@@ -47,6 +50,45 @@ pub enum CertError {
     BadSignature,
 }
 
+/// SHA-256("akiba/room/state/v1" || encoded state): what a cert says the
+/// room state is after its commit.
+pub fn state_digest(state: &RoomState) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(STATE_DOMAIN);
+    hasher.update(state.encode());
+    hasher.finalize().into()
+}
+
+/// A member's signed wish to leave a room in an epoch. Another member commits
+/// the departure, and its cert carries this note: whoever checks the branch
+/// later, without the commit, knows the leaver asked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeaveNote(#[serde(with = "sig_bytes")] pub [u8; 64]);
+
+impl LeaveNote {
+    pub fn sign(by: &Identity, room: RoomId, epoch: u64) -> LeaveNote {
+        LeaveNote(by.sign(
+            LEAVE_DOMAIN,
+            &Self::signing_bytes(room, epoch, &by.public()),
+        ))
+    }
+
+    /// Signed by `who`, to leave `room` in `epoch`.
+    pub fn verify(&self, who: &PublicIdentity, room: RoomId, epoch: u64) -> bool {
+        who.verify(
+            LEAVE_DOMAIN,
+            &Self::signing_bytes(room, epoch, who),
+            &self.0,
+        )
+        .is_ok()
+    }
+
+    fn signing_bytes(room: RoomId, epoch: u64, who: &PublicIdentity) -> Vec<u8> {
+        postcard::to_allocvec(&(PROTOCOL_VERSION, room, epoch, who.to_bytes()))
+            .expect("tuple encoding cannot fail")
+    }
+}
+
 /// What a [`CommitCert`] says about its commit, before it is signed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CertFields {
@@ -55,8 +97,10 @@ pub struct CertFields {
     pub parent: [u8; 32],
     pub hash: [u8; 32],
     pub context: [u8; 32],
+    pub state: [u8; 32],
     pub rank: Rank,
     pub external: bool,
+    pub leave: Option<LeaveNote>,
 }
 
 /// The signed certificate of one commit.
@@ -72,12 +116,16 @@ pub struct CommitCert {
     pub hash: [u8; 32],
     /// SHA-256 of the group context after the commit.
     pub context: [u8; 32],
+    /// [`state_digest`] of the room state after the commit.
+    pub state: [u8; 32],
     pub committer: PublicIdentity,
     /// The committer's rank in `epoch`, by the authority of that epoch: what
     /// the commit window ranked it by. `Member` for an external commit.
     pub rank: Rank,
     /// A member coming back by an external commit.
     pub external: bool,
+    /// The leaver's note, for a departure; `None` for any other commit.
+    pub leave: Option<LeaveNote>,
     #[serde(with = "sig_bytes")]
     pub signature: [u8; 64],
 }
@@ -99,9 +147,11 @@ impl CommitCert {
             parent: fields.parent,
             hash: fields.hash,
             context: fields.context,
+            state: fields.state,
             committer: by.public(),
             rank: fields.rank,
             external: fields.external,
+            leave: fields.leave,
             signature: [0u8; 64],
         };
         cert.signature = by.sign(CERT_DOMAIN, &cert.signing_bytes());
@@ -117,9 +167,11 @@ impl CommitCert {
             self.parent,
             self.hash,
             self.context,
+            self.state,
             self.committer.to_bytes(),
             self.rank,
             self.external,
+            self.leave,
         ))
         .expect("tuple encoding cannot fail")
     }
@@ -160,13 +212,13 @@ impl CommitCert {
     }
 
     /// A moderator's place within [`MAX_MODERATORS`]; an external commit ranked
-    /// as a plain member.
+    /// as a plain member, with no departure.
     fn is_bounded(&self) -> bool {
         let place = match self.rank {
             Rank::Moderator(i) => i < MAX_MODERATORS,
             Rank::Owner | Rank::Member => true,
         };
-        place && (!self.external || self.rank == Rank::Member)
+        place && (!self.external || (self.rank == Rank::Member && self.leave.is_none()))
     }
 }
 

@@ -594,7 +594,7 @@ proptest! { #[test] fn cert_decode_never_panics(..) }
 - [x] **Étape 4 : ADR 0014** (décisions 2, 4 à 8 et 10 de ce plan, avec les limites : un membre hors ligne garde de vieux secrets d'époque jusqu'à son retour ; un membre malveillant peut provoquer des retours en série, il est nommé par ses certificats) et ADR 0003 (points marqués « plan 3 »).
 - [x] **Étape 5 : vérifier** les deux crates, clippy, fmt.
 - [x] **Étape 6 : commit** `git commit -m "feat(mls): signed commit chain, branch choice and rejoin"`
-- [ ] **Étape 7 : `/security-review`.**
+- [x] **Étape 7 : `/security-review`.** Fait le 23/12/2026 : une faille retenue (confiance 8) et corrigée, voir le dernier écart ci-dessous.
 
 **Écarts à l'exécution (23/12/2026)**
 
@@ -608,6 +608,13 @@ proptest! { #[test] fn cert_decode_never_panics(..) }
 - `open` accepte un seul message public : un commit d'expéditeur `NewMemberCommit`. Une proposition d'adhésion reste refusée (`Malformed`). `check_room_commit` passe alors à `check_external_commit` : membre de l'état autre que moi, feuille X-Wing et carte valide, propositions toutes par valeur, exactement un `ExternalInit` et un `Remove` de la feuille de la même identité, état inchangé, arbre contrôlé.
 - OpenMLS refuse déjà lui-même (`InvalidCommit`) un commit externe qui retire aussi un autre membre, et ne sait pas en fabriquer un qui change le contexte : la règle de la salle reste une seconde barrière.
 - Cible de fuzzing en plus : `commit_chain` (certificat, `JoinInfo`, chaîne construite et comparée).
+- **Revue de sécurité : branche gagnante vérifiée avant le retour.** Faille trouvée : le choix de branche ne lit que les certificats, et `rejoin` ne vérifiait pas l'état du `GroupInfo`. Un simple membre pouvait, sur sa propre copie du point de séparation, se donner le salon (contexte forgé, fusionné par lui seul), signer un certificat de rang `Member` à petite empreinte, gagner contre une branche de simples renouvellements, et faire revenir les autres dans son état. Correctif :
+  - le certificat porte aussi `state`, l'empreinte de l'état après le commit (`state_digest` : SHA-256(`akiba/room/state/v1` || état encodé)), et `leave`, la note signée du partant (`LeaveNote`, domaine `akiba/room/leave/v1`, salon et époque) pour un départ, aucune sinon. `check_cert` vérifie les deux. Certificat de 400 octets au plus ;
+  - `propose_leave` rend une `LeaveRequest { proposal, note }`, et `commit_leave(me, &request)` refuse (`CertMismatch`) une note qui n'est pas celle du partant pour cette époque ;
+  - `Chain` garde l'état de chaque époque où il change (`set_state`, à appeler après chaque fusion, à la création et à l'arrivée ; refusé s'il ne concorde pas avec le dernier certificat) et donne les états atteints après une séparation (`changes(fork)`, à envoyer avec les certificats, `fork` étant celui de la comparaison faite par l'expéditeur) ;
+  - `Chain::check_winner(theirs, changes)` : la comparaison doit donner `TakeTheirs`, puis, depuis mon propre état au point de séparation (celui que nomme mon certificat d'avant), chaque commit de la branche est rejoué : auteur membre, rang déclaré exact, état inchangé ou suivant exactement le changement qu'il inscrit, fait par l'auteur du commit (un départ : par le partant, avec sa note). Rend un `Winner` (état rejoué, autorités et états déduits) ; erreurs `NotWinner` et `BadBranch`, et `BadState` pour `set_state` ;
+  - `rejoin(me, card, info, &winner)` : en plus, l'état du `GroupInfo` doit être celui du `Winner` (`StateMismatch`). `adopt(&winner)` remplace `adopt(certs, authorities)` : les autorités après la séparation ne sont plus crues de l'expéditeur ;
+  - tests : `a_forged_branch_cannot_hand_the_room_to_a_plain_member` (l'attaque, refusée), `a_winning_branch_must_follow_the_rules_of_the_room`, `a_departure_needs_the_leavers_note`, proptest `checking_any_signed_branch_never_panics` ; `check_winner` ajouté à la cible `commit_chain`.
 
 ## Partie C - Liaisons entre membres
 

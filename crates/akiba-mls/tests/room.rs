@@ -185,7 +185,7 @@ fn a_plain_member_commits_a_departure() {
     let sam = room.index("sam");
     for (i, opened) in (0..room.people.len())
         .filter(|i| *i != lina)
-        .zip(room.deliver(lina, &proposal))
+        .zip(room.deliver(lina, &proposal.proposal))
     {
         match opened {
             Ok(RoomOpened::Leave { who }) => assert_eq!(who, lina_id),

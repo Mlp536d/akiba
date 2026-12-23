@@ -5,9 +5,10 @@ mod common;
 
 use akiba_mls::card::STATE_EXTENSION;
 use akiba_mls::checks::{ProposalKind, Refusal, TreeView};
-use akiba_mls::room::{PendingRoomJoin, RoomGroup, RoomOpened, context_extensions};
+use akiba_mls::room::{LeaveRequest, PendingRoomJoin, RoomGroup, RoomOpened, context_extensions};
 use akiba_mls::room_checks::{check_not_in_table, check_not_in_tree, check_room_kind};
 use akiba_mls::{CIPHERSUITE, IdentitySigner, MlsError, Provider};
+use akiba_proto::chain::LeaveNote;
 use akiba_proto::identity::{Identity, Nick, PublicIdentity};
 use akiba_proto::message::RoomId;
 use akiba_proto::room::{OpRecord, OpRefusal, RoomOp, RoomState, Topic};
@@ -430,7 +431,7 @@ fn a_departure_is_recognised_by_its_leaf_not_its_identity() {
     };
     for person in room.people.iter_mut().filter(|p| p.nick != "sam") {
         assert!(matches!(
-            person.group.open(&proposal),
+            person.group.open(&proposal.proposal),
             Ok(RoomOpened::Leave { who }) if who == sam
         ));
     }
@@ -514,7 +515,11 @@ fn a_member_cannot_make_someone_else_leave() {
 
     // RoomGroup will not commit another member's removal as a departure either.
     let p = room.get("sam");
-    assert!(p.group.commit_leave(&p.id, &proposal).is_err());
+    let request = LeaveRequest {
+        note: LeaveNote::sign(&p.id, p.group.room(), p.group.epoch()),
+        proposal,
+    };
+    assert!(p.group.commit_leave(&p.id, &request).is_err());
     let _ = sam;
 }
 
@@ -775,7 +780,7 @@ fn a_departure_sent_twice_is_stored_once() {
         )
     };
     for person in room.people.iter_mut().filter(|p| p.nick != "sam") {
-        for bytes in [&first, &second] {
+        for bytes in [&first.proposal, &second.proposal] {
             assert!(matches!(
                 person.group.open(bytes),
                 Ok(RoomOpened::Leave { who }) if who == sam
