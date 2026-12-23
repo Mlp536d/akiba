@@ -461,7 +461,7 @@ proptest! { #[test] fn room_state_decode_never_panics(..) }
 - Unicité à l'ajout, deux fonctions séparées et testées chacune seule : `check_not_in_table(who, &RoomState)` et `check_not_in_tree(who, &TreeView)`. L'une ne se repose pas sur l'autre.
 - Les mêmes contrôles 5 et le contexte admis s'appliquent à l'arbre reçu par un Welcome, avant de garder le groupe. `max_past_epochs = 1`, `padding_size = 1024`, `PURE_CIPHERTEXT_WIRE_FORMAT_POLICY`.
 
-- [ ] **Étape 1 : tests** (les commits interdits sont fabriqués avec OpenMLS directement, sans passer par `RoomGroup`)
+- [x] **Étape 1 : tests** (les commits interdits sont fabriqués avec OpenMLS directement, sans passer par `RoomGroup`)
 
 ```rust
 #[test] fn a_room_of_four_talks_and_survives_reload()
@@ -481,11 +481,28 @@ proptest! { #[test] fn room_state_decode_never_panics(..) }
 #[test] fn sizes_at_100_members_fit_in_512_kib() // add commit and welcome, sparse tree
 ```
 
-- [ ] **Étape 2 : lancer** `cargo test -q --locked -p akiba-mls --test room --test room_checks`. Attendu : échec de compilation.
-- [ ] **Étape 3 : implémenter.** `commit_leave` vérifie la proposition, la range, puis valide elle seule ; aucune proposition n'est rangée autrement.
-- [ ] **Étape 4 : vérifier** la crate, clippy, fmt, la cible `mls_open` étendue à un salon, 60 s.
-- [ ] **Étape 5 : commit** `git commit -m "feat(mls): private room groups with state bound to the epoch"`
+- [x] **Étape 2 : lancer** `cargo test -q --locked -p akiba-mls --test room --test room_checks`. Attendu : échec de compilation.
+- [x] **Étape 3 : implémenter.** `commit_leave` vérifie la proposition, la range, puis valide elle seule ; aucune proposition n'est rangée autrement.
+- [x] **Étape 4 : vérifier** la crate, clippy, fmt, la cible `mls_open` étendue à un salon, 60 s.
+- [x] **Étape 5 : commit** `git commit -m "feat(mls): private room groups with state bound to the epoch"`
 - [ ] **Étape 6 : `/security-review`.**
+- **Écarts à l'exécution (23/12/2026)** :
+  - **Départ** : pour traiter un commit qui référence une proposition, chaque membre doit l'avoir rangée (RFC 9420). `open` vérifie donc la proposition `Remove` de sa propre feuille (seule proposition admise), la range et rend `Leave { who }`. `commit_leave` valide celle déjà ouverte (reconnue à l'empreinte de ses octets), ou l'ouvre d'abord. Aucune autre proposition n'est jamais rangée. Au plus 100 départs ouverts par époque ; une deuxième proposition du même membre n'est pas rangée.
+  - `commit_op` et `renew` ne reprennent jamais une proposition rangée ; `commit_leave` reprend exactement la sienne.
+  - `commit_op` refuse `Leave`, et `Kick` ou `Ban` de soi-même (MLS interdit de retirer sa propre feuille dans son commit) : c'est un départ, par `propose_leave`.
+  - `RoomOpened::Commit(Box<IncomingRoomCommit>)` : en boîte, puisqu'il porte l'état d'après (clippy).
+  - `PendingRoomJoin::key()` = SHA-256(`akiba/room-join/v1` || octets de la KeyPackage) ; `save(txn)` l'enregistre sous cette clé dans `MlsState`, `load(store, key)` le relit. Le groupe d'un salon est rangé sous `RoomId::private(group_id)`, dans la même table.
+  - `finish` vérifie aussi que le dernier changement de l'état reçu est l'ajout de ce membre par celui qui invite, et que celui-ci est owner ou modérateur.
+  - Un commit avec changement doit porter `rev` + 1 et un dernier changement : sinon `StateMismatch`, avant tout le reste. Les états sont comparés décodés.
+  - Nouveaux refus (`Refusal`) : `Op(OpRefusal)`, `StateMismatch`, `BadState`, `UnexpectedContext`, `BadCard`, `MembersMismatch`, `WrongProposals`, `WrongAuthor`, `NotOwnLeaf`, `AlreadyInTable`, `AlreadyInTree`.
+  - Carte : postcard (version 2, pseudo relu par `Nick::parse`, onion, clé d'accès), 256 octets au plus ; une feuille porte exactement cette extension.
+  - Contexte admis : `RequiredCapabilities` avec les seuls types d'extension `0xF1A0` et `0xF1A1` (ni proposition ni credential), et l'état. OpenMLS refuse lui-même un contexte sans `RequiredCapabilities` et une proposition `Custom` que personne ne gère : ces cas ne se construisent pas.
+  - Un salon n'accepte que des messages chiffrés : commit externe et proposition d'adhésion (messages publics) sont refusés comme mal formés (`Malformed`), comme dans une conversation. La tâche 10 ajoute le commit externe d'un membre. OpenMLS ne sait pas fabriquer ici un commit externe (la feuille du nouveau venu n'aurait pas les capacités du salon) : le test passe par la proposition d'adhésion.
+  - `check_not_in_table` et `check_not_in_tree` sont testées chacune seule, sur des entrées construites : après les contrôles, l'arbre et la table ont toujours les mêmes membres, donc aucun commit ne montre l'un sans l'autre. Un ajout reçu passe par les deux.
+  - `joined_at` n'est pas borné ici : rien ne le lit encore, et le borner par l'horloge de celui qui reçoit refuserait un ajout honnête reçu des jours plus tard, au rattrapage. À faire en tâche 14, quand il limite l'historique.
+  - Mesures (100 membres, arbre clairsemé, ajouts un par un) : commit d'ajout le plus gros 135 248 octets, Welcome 163 850 octets.
+  - Tests en plus : `a_departure_sent_twice_is_stored_once`, `a_welcome_from_a_plain_member_is_refused`.
+  - En plus : `RoomGroup::{group_id, last_commit_hash, pending_commit_hash, is_member, ciphersuite, is_broken, tree_view, save, load}`, `room::context_extensions`, `card::{capabilities, leaf_extensions, leaf_card}`, `room_checks::{check_room_kind, check_context, check_room_tree, tree_cards, check_leave_proposal, check_room_commit}`. Crochets de test : `raw_parts`, `resync_for_tests`, `panic_on_next_call`.
 
 ### Task 9: Fenêtre de collecte et départage à plusieurs
 

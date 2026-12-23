@@ -35,7 +35,18 @@ fn sign_with_label(signer: &IdentitySigner<'_>, label: &str, tbs: &[u8]) -> Vec<
 /// A KeyPackage of `member` with its init key and/or its leaf encryption key
 /// replaced, both signatures redone with the member's own key.
 fn reforged(member: &Member, init_key: Option<&[u8]>, leaf_key: Option<&[u8]>) -> KeyPackage {
-    let bytes = member.key_package().tls_serialize_detached().unwrap();
+    reforge(&member.key_package(), &member.identity, init_key, leaf_key)
+}
+
+/// `key_package` of `identity` with its init key and/or its leaf encryption key
+/// replaced, both signatures redone with the identity's key.
+pub fn reforge(
+    key_package: &KeyPackage,
+    identity: &akiba_proto::identity::Identity,
+    init_key: Option<&[u8]>,
+    leaf_key: Option<&[u8]>,
+) -> KeyPackage {
+    let bytes = key_package.tls_serialize_detached().unwrap();
     let mut r: &[u8] = &bytes;
     let head = take(&mut r, 4).to_vec(); // version, ciphersuite
     let original_init = read_vl(&mut r);
@@ -59,7 +70,7 @@ fn reforged(member: &Member, init_key: Option<&[u8]>, leaf_key: Option<&[u8]>) -
     read_vl(&mut r); // key package signature
     assert!(r.is_empty());
 
-    let signer = IdentitySigner::new(&member.identity);
+    let signer = IdentitySigner::new(identity);
     let mut leaf = vl(leaf_key.unwrap_or(&original_leaf_key));
     leaf.extend_from_slice(body);
     let leaf_signature = sign_with_label(&signer, "LeafNodeTBS", &leaf);
@@ -73,7 +84,10 @@ fn reforged(member: &Member, init_key: Option<&[u8]>, leaf_key: Option<&[u8]>) -
     tbs.extend(vl(&signature));
     KeyPackageIn::tls_deserialize_exact(tbs.as_slice())
         .unwrap()
-        .validate(member.provider.crypto(), ProtocolVersion::Mls10)
+        .validate(
+            akiba_mls::Provider::new().unwrap().crypto(),
+            ProtocolVersion::Mls10,
+        )
         .expect("OpenMLS accepts the forged KeyPackage")
 }
 

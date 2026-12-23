@@ -1,16 +1,20 @@
-//! Two-member MLS groups for Akiba: the X-Wing provider, the adapter that signs
-//! with the profile identity, sealed group storage, a panic guard, the checks on
-//! everything received and the conversation group ([`dm::DmGroup`]).
+//! MLS groups for Akiba: the X-Wing provider, the adapter that signs with the
+//! profile identity, sealed group storage, a panic guard, the checks on
+//! everything received, the conversation group ([`dm::DmGroup`]) and the group
+//! of a private room ([`room::RoomGroup`]).
 #![cfg_attr(
     not(test),
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
 )]
 
+pub mod card;
 pub mod checks;
 pub mod dm;
 pub mod epoch;
 mod guard;
 mod provider;
+pub mod room;
+pub mod room_checks;
 mod signer;
 
 use std::fmt;

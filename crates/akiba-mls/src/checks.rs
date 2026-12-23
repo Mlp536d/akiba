@@ -1,11 +1,13 @@
 //! Checks on everything received over MLS, before OpenMLS acts on it: X-Wing
 //! key sizes (RUSTSEC-2026-0331 in older libcrux), identities bound to their
 //! signature keys, the two members of a conversation, allowed proposals and
-//! senders. Nothing unknown passes: a new OpenMLS variant is refused.
+//! senders. Nothing unknown passes: a new OpenMLS variant is refused. The
+//! checks of a private room are in [`crate::room_checks`].
 
 use std::collections::HashSet;
 
 use akiba_proto::identity::PublicIdentity;
+use akiba_proto::room::OpRefusal;
 use openmls::prelude::tls_codec::{Deserialize as _, Serialize, VLBytes};
 use openmls::prelude::*;
 use openmls::treesync::RatchetTree;
@@ -49,6 +51,39 @@ pub enum Refusal {
     ExternalSender,
     #[error("unsupported proposal: {0:?}")]
     Unsupported(ProposalKind),
+    /// The rules of the room refuse the change ([`RoomState::apply`]).
+    ///
+    /// [`RoomState::apply`]: akiba_proto::room::RoomState::apply
+    #[error("change refused: {0}")]
+    Op(OpRefusal),
+    /// The new room state is not the old one with its change applied.
+    #[error("room state does not follow from its change")]
+    StateMismatch,
+    /// A room state that is missing or does not decode.
+    #[error("room state is missing or malformed")]
+    BadState,
+    /// A group context other than the required capabilities and the state.
+    #[error("unexpected group context")]
+    UnexpectedContext,
+    /// A leaf without exactly one well-formed member card.
+    #[error("member card is missing or malformed")]
+    BadCard,
+    /// The members of the tree are not those of the room state.
+    #[error("tree members differ from the room's")]
+    MembersMismatch,
+    /// The proposals of a commit are not those its change needs.
+    #[error("proposals do not match the change")]
+    WrongProposals,
+    /// The change is claimed by someone other than its committer.
+    #[error("change made in someone else's name")]
+    WrongAuthor,
+    /// A departure that does not remove the leaf of whoever asked for it.
+    #[error("a departure must remove its sender's own leaf")]
+    NotOwnLeaf,
+    #[error("identity already in the room's table")]
+    AlreadyInTable,
+    #[error("identity already in the group")]
+    AlreadyInTree,
 }
 
 pub fn kind_of(proposal: &Proposal) -> ProposalKind {
@@ -90,7 +125,7 @@ pub fn check_hpke_key(key: &[u8]) -> Result<(), Refusal> {
 /// or a parent node, whose first field it is): OpenMLS keeps the accessor
 /// crate-private. An encoding that does not decode gives an empty key, which
 /// `check_hpke_key` refuses.
-fn leading_hpke_key(item: &impl Serialize) -> Vec<u8> {
+pub(crate) fn leading_hpke_key(item: &impl Serialize) -> Vec<u8> {
     let Ok(encoded) = item.tls_serialize_detached() else {
         return Vec::new();
     };
@@ -100,7 +135,7 @@ fn leading_hpke_key(item: &impl Serialize) -> Vec<u8> {
         .unwrap_or_default()
 }
 
-fn identity_from_key(key: &[u8]) -> Result<PublicIdentity, Refusal> {
+pub(crate) fn identity_from_key(key: &[u8]) -> Result<PublicIdentity, Refusal> {
     let bytes: [u8; 32] = key.try_into().map_err(|_| Refusal::BadIdentityKey)?;
     PublicIdentity::from_bytes(&bytes).map_err(|_| Refusal::BadIdentityKey)
 }
@@ -200,7 +235,7 @@ pub fn sender_identity(group: &MlsGroup, sender: &Sender) -> Result<PublicIdenti
 }
 
 /// A new leaf of `owner` (Update proposal or commit path): X-Wing key, same identity.
-fn check_new_leaf(leaf: &LeafNode, owner: PublicIdentity) -> Result<(), Refusal> {
+pub(crate) fn check_new_leaf(leaf: &LeafNode, owner: PublicIdentity) -> Result<(), Refusal> {
     check_hpke_key(&leading_hpke_key(leaf.encryption_key()))?;
     if leaf_identity(leaf)? != owner {
         return Err(Refusal::IdentityChanged);

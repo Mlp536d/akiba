@@ -1,0 +1,188 @@
+//! Members of one private room exchanging bytes, as they would over their links.
+
+use akiba_mls::card::MemberCard;
+use akiba_mls::room::{OwnRoomCommit, RoomGroup, RoomOpened};
+use akiba_mls::{IdentitySigner, MlsError};
+use akiba_proto::identity::{Identity, Nick, PublicIdentity};
+use akiba_proto::message::Timestamp;
+use akiba_proto::room::{RoomName, RoomOp};
+use openmls::prelude::tls_codec::Serialize as _;
+use openmls::prelude::*;
+use openmls_traits::OpenMlsProvider;
+
+pub const T0: Timestamp = Timestamp(1_800_000_000_000);
+
+pub fn card(nick: &str) -> MemberCard {
+    let seed = nick
+        .bytes()
+        .fold(7u8, |a, b| a.wrapping_mul(31).wrapping_add(b));
+    MemberCard {
+        nick: Nick::parse(nick).unwrap(),
+        onion: [seed; 32],
+        client_key: [seed.wrapping_add(1); 32],
+    }
+}
+
+pub struct Person {
+    pub nick: &'static str,
+    pub id: Identity,
+    pub group: RoomGroup,
+}
+
+impl Person {
+    pub fn who(&self) -> PublicIdentity {
+        self.id.public()
+    }
+}
+
+/// Members of one room, kenji (the creator) first.
+pub struct Room {
+    pub people: Vec<Person>,
+}
+
+pub fn expect_commit(opened: Result<RoomOpened, MlsError>) -> akiba_mls::room::IncomingRoomCommit {
+    match opened {
+        Ok(RoomOpened::Commit(commit)) => *commit,
+        other => panic!("expected a commit, got {other:?}"),
+    }
+}
+
+impl Room {
+    /// kenji creates `#den`, then adds each of `others` in turn.
+    pub fn new(others: &[&'static str]) -> Room {
+        let id = Identity::generate();
+        let group =
+            RoomGroup::create(&id, card("kenji"), RoomName::parse("#den").unwrap(), T0).unwrap();
+        let mut room = Room {
+            people: vec![Person {
+                nick: "kenji",
+                id,
+                group,
+            }],
+        };
+        for nick in others {
+            room.add(0, nick);
+        }
+        room
+    }
+
+    pub fn index(&self, nick: &str) -> usize {
+        self.people.iter().position(|p| p.nick == nick).unwrap()
+    }
+
+    pub fn who(&self, nick: &str) -> PublicIdentity {
+        self.people[self.index(nick)].who()
+    }
+
+    pub fn get(&mut self, nick: &str) -> &mut Person {
+        let i = self.index(nick);
+        &mut self.people[i]
+    }
+
+    /// `by` adds a newcomer: its KeyPackage, the commit merged everywhere, its Welcome.
+    pub fn add(&mut self, by: usize, nick: &'static str) {
+        let id = Identity::generate();
+        let (pending, key_package) = RoomGroup::start_join(&id, card(nick)).unwrap();
+        let op = RoomOp::Add {
+            who: id.public(),
+            at: T0,
+            by_phrase: false,
+        };
+        let own = self.commit(by, op, Some(&key_package));
+        let inviter = self.people[by].who();
+        let group = pending
+            .finish(&id, own.welcome.as_deref().unwrap(), inviter)
+            .unwrap();
+        self.people.push(Person { nick, id, group });
+    }
+
+    /// `by` commits `op`; everyone else checks and merges it, then `by` merges.
+    pub fn commit(&mut self, by: usize, op: RoomOp, key_package: Option<&[u8]>) -> OwnRoomCommit {
+        let author = &mut self.people[by];
+        let own = author.group.commit_op(&author.id, op, key_package).unwrap();
+        self.spread(by, &own);
+        own
+    }
+
+    /// Every other member opens and merges `own`; then its author merges it.
+    pub fn spread(&mut self, by: usize, own: &OwnRoomCommit) {
+        for (i, person) in self.people.iter_mut().enumerate() {
+            if i == by {
+                continue;
+            }
+            let incoming = expect_commit(person.group.open(&own.bytes));
+            assert_eq!((incoming.epoch, incoming.hash), (own.epoch, own.hash));
+            person.group.merge_incoming(incoming).unwrap();
+        }
+        self.people[by].group.merge_own().unwrap();
+        self.people
+            .retain(|p| p.group.state().members.iter().any(|m| m.who == p.who()));
+    }
+
+    /// Every member but `by` opens `bytes`.
+    pub fn deliver(&mut self, by: usize, bytes: &[u8]) -> Vec<Result<RoomOpened, MlsError>> {
+        self.people
+            .iter_mut()
+            .enumerate()
+            .filter(|(i, _)| *i != by)
+            .map(|(_, p)| p.group.open(bytes))
+            .collect()
+    }
+
+    /// Every member holds the same state and the same group context.
+    pub fn assert_agree(&self) {
+        let first = &self.people[0].group;
+        for person in &self.people[1..] {
+            assert_eq!(person.group.state(), first.state(), "{}", person.nick);
+            assert_eq!(person.group.context_hash(), first.context_hash());
+            assert_eq!(person.group.epoch(), first.epoch());
+        }
+    }
+}
+
+/// A commit `person` builds with OpenMLS directly, without the checks of
+/// `RoomGroup`; its pending commit is then dropped.
+pub fn forge(
+    person: &mut Person,
+    f: impl FnOnce(CommitBuilder<'_, Initial>) -> CommitBuilder<'_, Initial>,
+) -> Vec<u8> {
+    forge_with(person, false, f).0
+}
+
+/// Like [`forge`]; with `merge`, the commit is merged by its author (who then
+/// holds whatever state it put in the context), and the Welcome is returned.
+pub fn forge_with(
+    person: &mut Person,
+    merge: bool,
+    f: impl FnOnce(CommitBuilder<'_, Initial>) -> CommitBuilder<'_, Initial>,
+) -> (Vec<u8>, Option<Vec<u8>>) {
+    let (bytes, welcome) = {
+        let (provider, group) = person.group.raw_parts();
+        let bundle = f(group.commit_builder().consume_proposal_store(false))
+            .load_psks(provider.storage())
+            .unwrap()
+            .build(
+                provider.rand(),
+                provider.crypto(),
+                &IdentitySigner::new(&person.id),
+                |_| true,
+            )
+            .unwrap()
+            .stage_commit(provider)
+            .unwrap();
+        let welcome = bundle
+            .to_welcome_msg()
+            .map(|w| w.tls_serialize_detached().unwrap());
+        let bytes = bundle.commit().tls_serialize_detached().unwrap();
+        if merge {
+            group.merge_pending_commit(provider).unwrap();
+        }
+        (bytes, welcome)
+    };
+    if merge {
+        person.group.resync_for_tests();
+    } else {
+        person.group.clear_own().unwrap();
+    }
+    (bytes, welcome)
+}
