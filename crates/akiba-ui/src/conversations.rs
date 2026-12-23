@@ -33,6 +33,10 @@ pub struct Room {
     unread: usize,
     /// It has older messages than the ones the core sent.
     pub older: bool,
+    /// No space left for the contact's permanent messages here; for the own ones on the
+    /// contact's side.
+    pub full_here: bool,
+    pub full_there: bool,
     /// Of the next message written here.
     pub mode: MessageMode,
     /// Typed, not sent.
@@ -122,8 +126,51 @@ impl Conversations {
         }
     }
 
+    /// Older messages than the ones shown, oldest first: before them, and not new.
+    pub fn add_older(&mut self, id: RoomId, messages: Vec<MessageView>, more: bool) {
+        let mut older = Vec::new();
+        for message in messages {
+            if self.places.contains_key(&message.key) {
+                continue;
+            }
+            self.places.insert(message.key, id);
+            older.push(Shown::new(message));
+        }
+        let room = self.room(id);
+        room.messages.splice(0..0, older);
+        room.older = more;
+    }
+
+    /// Nothing is left of this conversation on this computer.
+    pub fn erase(&mut self, id: RoomId) {
+        let room = self.rooms.entry(id).or_default();
+        for shown in room.messages.drain(..) {
+            self.places.remove(&shown.message.key);
+        }
+        room.unread = 0;
+        room.older = false;
+        room.full_here = false;
+    }
+
+    /// The key of the message at this place in [`Conversations::message_rows`], if it
+    /// can be deleted for everyone.
+    pub fn deletable_at(&self, id: &RoomId, index: i32) -> Option<MessageKey> {
+        let room = self.rooms.get(id)?;
+        let shown = room.messages.get(usize::try_from(index).ok()?)?;
+        deletable(&shown.message).then_some(shown.message.key)
+    }
+
     pub fn delivered(&mut self, key: &MessageKey) {
         self.set_state(key, MessageState::Delivered);
+        let room = self.places.get(key).and_then(|id| self.rooms.get_mut(id));
+        // A permanent one got through: there is space again.
+        if let Some(room) = room {
+            let permanent =
+                |m: &Shown| m.message.key == *key && m.message.mode == MessageMode::Permanent;
+            if room.messages.iter().any(permanent) {
+                room.full_there = false;
+            }
+        }
     }
 
     pub fn refused(&mut self, key: &MessageKey) {
@@ -136,6 +183,11 @@ impl Conversations {
         for shown in messages.filter(|m| m.message.key == *key).take(1) {
             shown.message.state = state;
         }
+    }
+
+    /// Deleted for everyone, here or on the other side.
+    pub fn deleted(&mut self, key: &MessageKey) {
+        self.expired(key);
     }
 
     pub fn expired(&mut self, key: &MessageKey) {
@@ -212,7 +264,12 @@ impl Conversations {
         self.contacts.iter().map(row).collect()
     }
 
-    pub fn message_rows(&self, contact: &ContactView, now: Timestamp) -> Vec<MessageRow> {
+    pub fn message_rows(
+        &self,
+        contact: &ContactView,
+        now: Timestamp,
+        chosen: Option<MessageKey>,
+    ) -> Vec<MessageRow> {
         let Some(room) = self.rooms.get(&contact.room) else {
             return Vec::new();
         };
@@ -247,10 +304,17 @@ impl Conversations {
                 action,
                 pending: message.state == MessageState::Pending,
                 refused: message.state == MessageState::Refused,
+                deletable: deletable(message),
+                chosen: chosen == Some(message.key),
             }
         };
         room.messages.iter().map(row).collect()
     }
+}
+
+/// One of the own permanent messages, which the core can delete for everyone.
+fn deletable(message: &MessageView) -> bool {
+    message.mode == MessageMode::Permanent && message.state != MessageState::Received
 }
 
 /// Names a person could take for one another.

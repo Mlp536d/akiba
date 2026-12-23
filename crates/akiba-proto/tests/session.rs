@@ -1,3 +1,4 @@
+use akiba_proto::deletion::SignedDeletion;
 use akiba_proto::identity::Identity;
 use akiba_proto::message::{
     Body, MessageId, MessageKey, MessageMode, RoomId, SignedMessage, Timestamp,
@@ -89,6 +90,14 @@ fn payloads_roundtrip_within_8_kib() {
         DmPayload::Message(message("é".repeat(2048))),
         DmPayload::Delivered(key),
         DmPayload::Refused { key, clock: true },
+        DmPayload::Full(key),
+        DmPayload::Delete(SignedDeletion::sign(
+            &identity(2),
+            RoomId([4; 32]),
+            key,
+            Timestamp(5),
+        )),
+        DmPayload::Deleted(key),
     ] {
         let bytes = encode_payload(&payload);
         assert!(bytes.len() <= MAX_PAYLOAD_BYTES);

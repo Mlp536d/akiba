@@ -272,7 +272,7 @@ proptest! { #[test] fn deletion_decode_never_panics(..) }
 - Textes : `Erase this conversation?` / `Your copy is erased on this computer. {name} keeps theirs.` ; `Delete for everyone` / `Akiba removes it on both sides. A modified app could keep it.` ; `{name} has no room left for your permanent messages.` ; `This conversation reached 200 MB. Erase it to receive permanent messages again.`
 - `/clear` ouvre la question d'effacement. Effacer retire aussi les messages en attente, la question le dit s'il y en a.
 
-- [ ] **Étape 1 : tests**
+- [x] **Étape 1 : tests**
 
 ```rust
 #[tokio::test] async fn a_full_quota_is_told_to_both_and_messages_arrive_after_an_erase()
@@ -285,10 +285,20 @@ proptest! { #[test] fn deletion_decode_never_panics(..) }
 #[test] fn erase_and_delete_ask_first_and_say_what_stays()
 ```
 
-- [ ] **Étape 2 : lancer** `cargo test -q --locked -p akiba-core`. Attendu : échecs.
-- [ ] **Étape 3 : implémenter.** Remplacer les limites correspondantes de `docs/securite.md`.
-- [ ] **Étape 4 : vérifier** `akiba-proto`, `akiba-core`, `akiba-ui`, clippy, fmt.
-- [ ] **Étape 5 : commit** `git commit -m "feat: contact storage limit, erase, delete for everyone, older messages"`
+- [x] **Étape 2 : lancer** `cargo test -q --locked -p akiba-core`. Attendu : échecs.
+- [x] **Étape 3 : implémenter.** Remplacer les limites correspondantes de `docs/securite.md`.
+- [x] **Étape 4 : vérifier** `akiba-proto`, `akiba-core`, `akiba-ui`, clippy, fmt.
+- [x] **Étape 5 : commit** `git commit -m "feat: contact storage limit, erase, delete for everyone, older messages"`
+- **Écarts à l'exécution (23/12/2026)** :
+  - La limite d'un contact se règle : `Env::quota` (la session) et `OpenProfile::set_contact_quota` (pour les tests, `Quota::CONTACT` sinon). Remplir 200 Mo dans un test prendrait trop longtemps.
+  - « Réessaie à la suivante » : après un effacement, si la session en cours a refusé un message faute de place, le runtime la ferme. Les deux côtés rappellent comme après toute session perdue, et les messages en attente repartent.
+  - `DmPayload::Full(clé)` répond aussi à une suppression gardée avant son message et refusée faute de place. Les suppressions comptent dans le rythme d'envoi et dans la limite de débit de celui qui les reçoit.
+  - `Outbox::next` prend un booléen `permanent`. Suppressions en attente : `push_deletion`, `deletions`, `deletion_acked`, 1 000 au plus par contact (`MAX_DELETIONS`). `forget(contact)` retire les messages en attente, pas les suppressions : elles visent la copie du contact.
+  - Supprimer pour tous : la suppression est mise en attente avant d'être appliquée ici, pour qu'un arrêt entre les deux ne la perde pas. Seuls nos messages permanents : sinon `UserError::CannotDelete`.
+  - Erreurs : `QuotaReached` donne `UserError::ConversationFull`, `InvalidDeletion` donne `UserError::CannotDelete`. Nouvelle erreur `TooManyDeletions`.
+  - `RemoveContact { erase: true }` efface avant de retirer le contact : si l'application s'arrête au milieu, le contact reste et l'effacement se termine au démarrage suivant. Retirer un contact envoie `Event::Expired` pour chacun de ses éphémères oubliés.
+  - Interface : un message se choisit par un clic sur son heure ou son nom, par les flèches, ou par l'action par défaut de sa ligne ; « Delete for everyone » s'affiche alors sous la liste (touche Suppr aussi), puis la question. Boutons « Erase » (en tête), « Erase the conversation » / « Keep the conversation », « Delete it » / « Keep the message », « Remove {name} and erase the messages », « Show older messages ». `message.slint` n'a pas eu à changer.
+  - `a_contact_cannot_delete_my_message` est un test de session (`tests/session.rs`) : il faut forger la suppression. Tests en plus : `only_my_own_messages_can_be_deleted_here`, `removing_a_contact_can_erase_the_conversation`, `an_interrupted_erase_ends_at_the_next_start` (runtime), `a_deletion_waits_until_the_contact_acknowledges_it` (session), `a_full_conversation_says_what_to_do`, `older_messages_are_shown_on_demand` (interface), et les nouvelles variantes dans `payloads_roundtrip_within_8_kib`.
 
 ### Task 6: Pseudos trompeurs
 

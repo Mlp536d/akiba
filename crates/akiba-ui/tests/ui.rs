@@ -1234,6 +1234,8 @@ fn commands_are_parsed() {
         ("/ME waves", Action("waves".into())),
         ("/eph", SetMode(MessageMode::Ephemeral)),
         ("/perm", SetMode(MessageMode::Permanent)),
+        ("/clear", Clear),
+        ("/CLEAR", Clear),
         ("/nick sam", Nick("sam".into())),
         ("/nick  sam ", Nick("sam".into())),
         ("/join #x", NotAvailableYet("/join".into())),
@@ -1690,7 +1692,7 @@ fn renaming_and_removing_a_contact() {
     main.app.click("Remove contact");
     main.app.click("Remove lina-w");
     match main.commands().as_slice() {
-        [Command::RemoveContact(id)] => assert_eq!(*id, main.people[0].id),
+        [Command::RemoveContact { id, erase: false }] => assert_eq!(*id, main.people[0].id),
         other => panic!("{other:?}"),
     }
     main.event(Event::Contacts(Vec::new()));
@@ -1985,4 +1987,197 @@ fn a_shown_message_never_changes_its_text() {
     }));
     main.shows(&["mine, not delivered"]);
     main.hides("not mine");
+}
+
+// Erase, delete for everyone, older messages (plan 3, task 5).
+
+impl Main {
+    /// The row of the message with this text.
+    fn row(&self, text: &str) -> ElementHandle {
+        let end = format!(": {text}");
+        let elements = self.app.windows.app.root_element().query_descendants();
+        let rows = elements.match_predicate(move |e| {
+            e.accessible_role() == Some(AccessibleRole::ListItem)
+                && e.accessible_label().is_some_and(|l| l.ends_with(&end))
+        });
+        rows.find_first()
+            .unwrap_or_else(|| panic!("no message {text:?} in:\n{}", self.app.text()))
+    }
+
+    fn choose(&self, text: &str) {
+        self.row(text).invoke_accessible_default_action();
+        wait(0);
+    }
+}
+
+fn text(text: &str) -> Body {
+    Body::Text(text.into())
+}
+
+#[test]
+fn erase_and_delete_ask_first_and_say_what_stays() {
+    const ERASE: &str = "Erase this conversation?";
+    const STAYS: &str = "Your copy is erased on this computer. lina keeps theirs.";
+    const PENDING: &str = "Messages still pending are erased too: they will not be sent.";
+    const DELETE: &str = "Akiba removes it on both sides. A modified app could keep it.";
+    let main = Main::with(&["lina"]);
+    let room = main.people[0].room;
+    main.app.click("lina, contact, offline");
+    main.message(
+        0,
+        MessageMode::Permanent,
+        MessageState::Delivered,
+        text("kept by both"),
+    );
+    main.received(0, "hello");
+
+    main.app.click("Erase the conversation on this computer");
+    main.shows(&[ERASE, STAYS]);
+    main.hides(PENDING);
+    assert!(main.commands().is_empty(), "erased without being sure");
+    assert_eq!(focused(&main.app), "Keep the conversation");
+    main.app.click("Keep the conversation");
+    main.hides(ERASE);
+    main.message(
+        0,
+        MessageMode::Permanent,
+        MessageState::Pending,
+        text("not sent yet"),
+    );
+    main.say("/clear");
+    main.shows(&[ERASE, STAYS, PENDING]);
+    assert!(main.commands().is_empty());
+    main.app.click("Erase the conversation");
+    match main.commands().as_slice() {
+        [Command::EraseConversation(r)] => assert_eq!(*r, room),
+        other => panic!("{other:?}"),
+    }
+    main.event(Event::Erased(room));
+    main.hides(ERASE);
+    for gone in ["kept by both", "not sent yet", "hello"] {
+        main.hides(gone);
+    }
+
+    let mine = main.message(
+        0,
+        MessageMode::Permanent,
+        MessageState::Delivered,
+        text("regret"),
+    );
+    main.received(0, "theirs");
+    main.message(
+        0,
+        MessageMode::Ephemeral,
+        MessageState::Delivered,
+        text("brief"),
+    );
+    // Only the own permanent messages.
+    for other in ["theirs", "brief"] {
+        main.choose(other);
+        main.hides("Delete for everyone");
+    }
+    main.choose("regret");
+    main.app.click("Delete for everyone");
+    main.shows(&[DELETE]);
+    assert!(main.commands().is_empty(), "deleted without being sure");
+    main.app.click("Keep the message");
+    main.hides(DELETE);
+    main.shows(&["regret"]);
+    main.choose("regret");
+    main.app.click("Delete for everyone");
+    main.app.click("Delete it");
+    match main.commands().as_slice() {
+        [Command::DeleteMessage { room: r, key }] => assert_eq!((*r, *key), (room, mine)),
+        other => panic!("{other:?}"),
+    }
+    main.event(Event::Deleted { room, key: mine });
+    main.hides("regret");
+    main.hides(DELETE);
+
+    // Removing can erase as well.
+    main.app.click("Remove contact");
+    main.shows(&["The permanent messages stay on this computer, encrypted."]);
+    main.app.click("Remove lina and erase the messages");
+    match main.commands().as_slice() {
+        [Command::RemoveContact { id, erase: true }] => assert_eq!(*id, main.people[0].id),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_full_conversation_says_what_to_do() {
+    const HERE: &str =
+        "This conversation reached 200 MB. Erase it to receive permanent messages again.";
+    const THERE: &str = "lina has no room left for your permanent messages.";
+    let main = Main::with(&["lina"]);
+    let room = main.people[0].room;
+    main.app.click("lina, contact, offline");
+    main.event(Event::StorageFull {
+        room,
+        theirs: false,
+    });
+    main.shows(&[HERE]);
+    main.event(Event::StorageFull { room, theirs: true });
+    main.shows(&[THERE]);
+    main.event(Event::Erased(room));
+    main.hides(HERE);
+    let key = main.message(
+        0,
+        MessageMode::Permanent,
+        MessageState::Pending,
+        text("at last"),
+    );
+    main.event(Event::Delivered(key));
+    main.hides(THERE);
+}
+
+#[test]
+fn older_messages_are_shown_on_demand() {
+    const OLDER: &str = "Older permanent messages are kept on this computer, but not shown yet.";
+    let main = Main::with(&["lina"]);
+    let person = &main.people[0];
+    let room = person.room;
+    main.app.click("lina, contact, offline");
+    main.message(
+        0,
+        MessageMode::Permanent,
+        MessageState::Received,
+        text("recent"),
+    );
+    main.event(Event::OlderMessages(room));
+    main.shows(&[OLDER]);
+    main.app.click("Show older messages");
+    match main.commands().as_slice() {
+        [Command::ReadOlder { room: r }] => assert_eq!(*r, room),
+        other => panic!("{other:?}"),
+    }
+    let old = MessageView {
+        key: MessageKey {
+            author: person.id,
+            id: MessageId::random(),
+        },
+        room,
+        author: person.id,
+        sent_at: Timestamp(START - 1000),
+        mode: MessageMode::Permanent,
+        body: text("long ago"),
+        state: MessageState::Received,
+    };
+    main.event(Event::History {
+        room,
+        messages: vec![old],
+        more: false,
+    });
+    main.hides(OLDER);
+    main.hides("Show older messages");
+    let rows: Vec<String> = main
+        .app
+        .windows
+        .app
+        .global::<akiba_ui::TalkView>()
+        .get_messages()
+        .iter()
+        .map(|r| r.text.to_string())
+        .collect();
+    assert_eq!(rows, ["long ago", "recent"]);
 }

@@ -169,7 +169,25 @@ fn wire_main(app: &AppWindow, main: &Rc<RefCell<MainScreen>>) {
         }
     });
     talk.on_rename(take(weak(), MainScreen::rename));
-    talk.on_remove(act(weak(), MainScreen::remove));
+    let (window, removed) = (weak(), main.clone());
+    talk.on_remove(move |erase| {
+        if let Some(app) = window.upgrade() {
+            let mut main = removed.borrow_mut();
+            main.remove(erase);
+            main.refresh(&app);
+        }
+    });
+    talk.on_erase(act(weak(), MainScreen::erase));
+    let (window, chosen) = (weak(), main.clone());
+    talk.on_choose(move |index| {
+        if let Some(app) = window.upgrade() {
+            let mut main = chosen.borrow_mut();
+            main.choose(index);
+            main.refresh(&app);
+        }
+    });
+    talk.on_delete_chosen(act(weak(), MainScreen::delete_chosen));
+    talk.on_read_older(act(weak(), MainScreen::read_older));
 
     let phrase = app.global::<PhraseView>();
     phrase.on_open_panel(act(weak(), MainScreen::open_phrase));

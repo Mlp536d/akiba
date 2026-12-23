@@ -6,7 +6,7 @@ use akiba_core::events::{Command, Event, PhraseText};
 use akiba_core::phrase::Phrase;
 use akiba_messages::clock::Clock;
 use akiba_proto::identity::{Nick, PublicIdentity};
-use akiba_proto::message::{Body, MAX_TEXT_BYTES, MessageMode, RoomId};
+use akiba_proto::message::{Body, MAX_TEXT_BYTES, MessageKey, MessageMode, RoomId};
 use akiba_tor::Reachability;
 use akiba_tor::problems::TorProblems;
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
@@ -29,6 +29,11 @@ pub struct MainScreen {
     phrase_open: bool,
     /// The conversation on screen, whose draft the window holds.
     shown: Option<(PublicIdentity, RoomId)>,
+    /// The message chosen there, if it can be deleted for everyone. Kept by key: the
+    /// rows move when messages expire.
+    chosen: Option<MessageKey>,
+    /// `/clear` was typed: the window asks.
+    ask_erase: bool,
     contacts: Rc<VecModel<ContactRow>>,
     messages: Rc<VecModel<MessageRow>>,
 }
@@ -54,6 +59,8 @@ impl MainScreen {
             phrase: PhrasePanel::default(),
             phrase_open: false,
             shown: None,
+            chosen: None,
+            ask_erase: false,
             contacts,
             messages,
         }
@@ -97,6 +104,20 @@ impl MainScreen {
             Event::Delivered(key) => self.talk.delivered(&key),
             Event::Refused(key) => self.talk.refused(&key),
             Event::OlderMessages(room) => self.talk.room(room).older = true,
+            Event::History {
+                room,
+                messages,
+                more,
+            } => self.talk.add_older(room, messages, more),
+            Event::Erased(room) => self.talk.erase(room),
+            Event::Deleted { key, .. } => self.talk.deleted(&key),
+            Event::StorageFull { room, theirs } => {
+                let room = self.talk.room(room);
+                match theirs {
+                    true => room.full_there = true,
+                    false => room.full_here = true,
+                }
+            }
             Event::Expired(key) => self.talk.expired(&key),
             Event::Error(error) => self.phrase.failed(&error),
             // Of the Tor screen: see `bridge`.
@@ -161,6 +182,7 @@ impl MainScreen {
                 self.command([Command::SetNick(nick)]);
             }
             ParsedInput::SetMode(mode) => self.talk.room(room).mode = mode,
+            ParsedInput::Clear => self.ask_erase = true,
             ParsedInput::NotAvailableYet(name) => {
                 return Err(format!("{name} is not available yet."));
             }
@@ -193,9 +215,36 @@ impl MainScreen {
         Ok(())
     }
 
-    pub fn remove(&mut self) {
+    pub fn remove(&mut self, erase: bool) {
         if let Some((id, _)) = self.shown {
-            self.command([Command::RemoveContact(id)]);
+            self.command([Command::RemoveContact { id, erase }]);
+        }
+    }
+
+    /// Asked first by the window.
+    pub fn erase(&mut self) {
+        if let Some((_, room)) = self.shown {
+            self.command([Command::EraseConversation(room)]);
+        }
+    }
+
+    /// The message at this place in the conversation on screen.
+    pub fn choose(&mut self, index: i32) {
+        self.chosen = self
+            .shown
+            .and_then(|(_, room)| self.talk.deletable_at(&room, index));
+    }
+
+    /// Asked first by the window.
+    pub fn delete_chosen(&mut self) {
+        if let (Some((_, room)), Some(key)) = (self.shown, self.chosen.take()) {
+            self.command([Command::DeleteMessage { room, key }]);
+        }
+    }
+
+    pub fn read_older(&mut self) {
+        if let Some((_, room)) = self.shown {
+            self.command([Command::ReadOlder { room }]);
         }
     }
 
@@ -263,9 +312,15 @@ impl MainScreen {
         }
 
         let rows = match self.shown.and_then(|(id, _)| self.talk.contact(&id)) {
-            Some(contact) => self.talk.message_rows(contact, now),
+            Some(contact) => self.talk.message_rows(contact, now, self.chosen),
             None => Vec::new(),
         };
+        // Gone since: expired, deleted or erased.
+        if !rows.iter().any(|row| row.chosen) {
+            self.chosen = None;
+        }
+        ui.global::<TalkView>()
+            .set_chosen_deletable(self.chosen.is_some());
         let waiting = rows.iter().any(|row| row.pending);
         ui.global::<TalkView>().set_waiting(waiting);
         update(&self.messages, rows);
@@ -287,12 +342,33 @@ impl MainScreen {
             view.set_asking(Asking::Nothing);
             view.set_opened(view.get_opened().wrapping_add(1));
             self.shown = open;
+            self.chosen = None;
         }
+        if std::mem::take(&mut self.ask_erase) && open.is_some() {
+            view.set_asking(Asking::Erase);
+        }
+        let mut full = Vec::new();
         if let Some((_, room)) = open {
             self.talk.read(room);
+            let shown = self.talk.room(room);
+            let (here, there) = (shown.full_here, shown.full_there);
+            if here {
+                full.push(
+                    "This conversation reached 200 MB. Erase it to receive permanent messages again."
+                        .to_owned(),
+                );
+            }
+            if there {
+                let name = self.talk.current().map(|c| self.talk.label(c));
+                let name = name.unwrap_or_default();
+                full.push(format!(
+                    "{name} has no room left for your permanent messages."
+                ));
+            }
             view.set_older(self.talk.room(room).older);
             view.set_permanent(self.talk.room(room).mode == MessageMode::Permanent);
         }
+        view.set_full(full.join(" ").into());
         view.set_open(open.is_some());
         view.set_alone(self.talk.is_empty());
         if let Some(contact) = self.talk.current() {

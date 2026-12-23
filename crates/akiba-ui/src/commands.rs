@@ -17,6 +17,8 @@ pub enum ParsedInput {
     },
     Nick(String),
     SetMode(MessageMode),
+    /// `/clear`: asks whether to erase the conversation.
+    Clear,
     /// A command of the rooms, still to come.
     NotAvailableYet(String),
     Unknown(String),
@@ -31,6 +33,7 @@ impl fmt::Debug for ParsedInput {
             ParsedInput::Msg { text, .. } => write!(f, "Msg(.., {} bytes)", text.len()),
             ParsedInput::Nick(_) => f.write_str("Nick(..)"),
             ParsedInput::SetMode(mode) => write!(f, "SetMode({mode:?})"),
+            ParsedInput::Clear => f.write_str("Clear"),
             ParsedInput::NotAvailableYet(name) => write!(f, "NotAvailableYet({name})"),
             ParsedInput::Unknown(_) => f.write_str("Unknown(..)"),
         }
@@ -56,6 +59,7 @@ pub fn parse(input: &str) -> ParsedInput {
         "/nick" => ParsedInput::Nick(rest),
         "/eph" => ParsedInput::SetMode(MessageMode::Ephemeral),
         "/perm" => ParsedInput::SetMode(MessageMode::Permanent),
+        "/clear" => ParsedInput::Clear,
         room @ ("/list" | "/join" | "/create" | "/part" | "/invite" | "/op" | "/deop" | "/kick"
         | "/ban" | "/unban" | "/topic" | "/owner" | "/ignore" | "/unignore") => {
             ParsedInput::NotAvailableYet(room.to_owned())

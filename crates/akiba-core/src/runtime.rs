@@ -12,10 +12,11 @@ use std::time::Duration;
 
 use akiba_messages::clock::Clock;
 use akiba_messages::ephemeral::EphemeralStore;
-use akiba_messages::permanent::{PermanentLog, StoredEntry};
+use akiba_messages::permanent::{PermanentLog, Quota, StoredEntry};
 use akiba_mls::MlsError;
 use akiba_mls::dm::DmGroup;
 use akiba_proto::SESSION_VERSIONS;
+use akiba_proto::deletion::SignedDeletion;
 use akiba_proto::identity::{Nick, PublicIdentity};
 use akiba_proto::message::{Body, MessageKey, MessageMode, RoomId, SignedMessage, Timestamp};
 use akiba_proto::phrase::{AbortReason, PhraseMsg};
@@ -85,7 +86,7 @@ const MAX_CALLS: usize = 4;
 const MAX_CALLERS: usize = 64;
 const MAX_PHRASE_CALLERS: usize = 4;
 const SERVICE_RETRY: Duration = Duration::from_secs(60);
-/// Permanent messages shown per contact at the start.
+/// Permanent messages shown per contact at the start, and per page after.
 const HISTORY: usize = 200;
 /// Events the interface has not taken: past it, the network waits.
 const MAX_WAITING_EVENTS: usize = 1024;
@@ -118,7 +119,11 @@ impl Runtime {
     /// directory, whose Tor files the transport cleans.
     pub fn open(dir: &Path, password: &str) -> Result<OpenProfile, UserError> {
         let (store, profile) = Profile::unlock(dir, password)?;
-        Ok(OpenProfile { store, profile })
+        Ok(OpenProfile {
+            store,
+            profile,
+            contact_quota: Quota::CONTACT,
+        })
     }
 }
 
@@ -127,9 +132,16 @@ impl Runtime {
 pub struct OpenProfile {
     store: EncryptedStore,
     profile: Profile,
+    contact_quota: Quota,
 }
 
 impl OpenProfile {
+    /// For tests: the space for the permanent messages of each contact, otherwise
+    /// [`Quota::CONTACT`]. 200 MB take long to fill.
+    pub fn set_contact_quota(&mut self, quota: Quota) {
+        self.contact_quota = quota;
+    }
+
     /// How to start the transport; `None` when the person was never asked, and then
     /// nothing may start before they answer. On error, ask the person: never connect
     /// directly.
@@ -161,8 +173,13 @@ impl OpenProfile {
         let connection = self.connection()?;
         let bridges = connection.as_ref().and_then(settings::Connection::bridges);
         let bridges = bridges.map(BridgeConfig::kind);
-        let OpenProfile { store, profile } = self;
+        let OpenProfile {
+            store,
+            profile,
+            contact_quota,
+        } = self;
         let book = ContactBook::load(&store)?;
+        finish_erases(&store, &book, clock.wall())?;
         let keys = OnionKeys::load_or_create(&store)?;
         let own = keys.service.address();
         let probe = keys.probe.public();
@@ -189,6 +206,8 @@ impl OpenProfile {
                 ephemeral: EphemeralStore::new(clock.clone()),
                 outbox: Outbox::new(),
                 clock,
+                quota: contact_quota,
+                oldest: HashMap::new(),
             },
             transport,
             phrase_kdf,
@@ -281,6 +300,26 @@ fn connect_error_kind(error: &ConnectError) -> &'static str {
     }
 }
 
+/// Erases started and not finished, the application closed in the middle.
+fn finish_erases(
+    store: &EncryptedStore,
+    book: &ContactBook,
+    now: Timestamp,
+) -> Result<(), UserError> {
+    let log = PermanentLog::new(store);
+    let mut erased = false;
+    for contact in book.iter() {
+        if log.pending_erase(&contact.room)?.is_some() {
+            log.erase(&contact.room, now)?;
+            erased = true;
+        }
+    }
+    if erased {
+        store.request_compaction()?;
+    }
+    Ok(())
+}
+
 /// The profile and what is kept in memory beside it.
 struct Local<C: Clock + Clone> {
     profile: Profile,
@@ -289,6 +328,30 @@ struct Local<C: Clock + Clone> {
     ephemeral: EphemeralStore<C>,
     outbox: Outbox,
     clock: C,
+    quota: Quota,
+    /// Sequence of the oldest permanent entry shown, per room.
+    oldest: HashMap<RoomId, u64>,
+}
+
+fn seq(entry: &StoredEntry) -> u64 {
+    match entry {
+        StoredEntry::Message { seq, .. } | StoredEntry::Deleted { seq, .. } => *seq,
+    }
+}
+
+fn state(
+    me: &PublicIdentity,
+    waiting: &HashSet<MessageKey>,
+    message: &SignedMessage,
+) -> MessageState {
+    let key = message.key();
+    if key.author != *me {
+        MessageState::Received
+    } else if waiting.contains(&key) {
+        MessageState::Pending
+    } else {
+        MessageState::Delivered
+    }
 }
 
 impl<C: Clock + Clone> Local<C> {
@@ -304,8 +367,59 @@ impl<C: Clock + Clone> Local<C> {
             ephemeral: &mut self.ephemeral,
             outbox: &mut self.outbox,
             clock: &self.clock,
+            quota: self.quota,
         };
         (&self.book, env)
+    }
+
+    /// The own messages waiting for `contact`.
+    fn waiting(
+        &mut self,
+        contact: &PublicIdentity,
+        room: &RoomId,
+    ) -> Result<HashSet<MessageKey>, UserError> {
+        let me = self.me();
+        let waiting = self.outbox.next(
+            &self.store,
+            &self.clock,
+            (&me, contact, room),
+            &HashSet::new(),
+            usize::MAX,
+            true,
+        )?;
+        Ok(waiting.iter().map(SignedMessage::key).collect())
+    }
+
+    /// The messages of `entries`, deletions left out; the oldest is noted.
+    fn logged(
+        &mut self,
+        contact: &PublicIdentity,
+        room: RoomId,
+        entries: &[StoredEntry],
+    ) -> Result<Vec<MessageView>, UserError> {
+        if let Some(first) = entries.first() {
+            self.oldest.insert(room, seq(first));
+        }
+        let (me, waiting) = (self.me(), self.waiting(contact, &room)?);
+        let messages = entries.iter().filter_map(|entry| match entry {
+            StoredEntry::Message { message, .. } => {
+                Some(view(message, state(&me, &waiting, message)))
+            }
+            StoredEntry::Deleted { .. } => None,
+        });
+        Ok(messages.collect())
+    }
+
+    /// The page before the oldest permanent entry shown, and whether older ones are
+    /// left.
+    fn older(
+        &mut self,
+        contact: &PublicIdentity,
+        room: RoomId,
+    ) -> Result<(Vec<MessageView>, bool), UserError> {
+        let before = self.oldest.get(&room).copied();
+        let (entries, more) = PermanentLog::new(&self.store).read_before(&room, before, HISTORY)?;
+        Ok((self.logged(contact, room, &entries)?, more))
     }
 
     /// The conversation as stored: the end of the log, then the ephemeral messages.
@@ -317,41 +431,13 @@ impl<C: Clock + Clone> Local<C> {
         let Some(room) = self.book.get(contact).map(|c| c.room) else {
             return Ok((Vec::new(), None));
         };
-        let me = self.me();
-        let waiting: HashSet<MessageKey> = self
-            .outbox
-            .next(
-                &self.store,
-                &self.clock,
-                (&me, contact, &room),
-                &HashSet::new(),
-                usize::MAX,
-            )?
-            .iter()
-            .map(SignedMessage::key)
-            .collect();
-        let state = |message: &SignedMessage| {
-            let key = message.key();
-            if key.author != me {
-                MessageState::Received
-            } else if waiting.contains(&key) {
-                MessageState::Pending
-            } else {
-                MessageState::Delivered
-            }
-        };
-        let logged = PermanentLog::new(&self.store).read_last(&room, HISTORY + 1)?;
-        let older = logged.len().saturating_sub(HISTORY);
-        let logged = logged[older..].iter().filter_map(|entry| match entry {
-            StoredEntry::Message { message, .. } => Some(message),
-            StoredEntry::Deleted { .. } => None,
-        });
-        let ephemeral = self.ephemeral.messages(&room);
-        let messages = logged
-            .chain(ephemeral)
-            .map(|message| view(message, state(message)))
-            .collect();
-        Ok((messages, (older > 0).then_some(room)))
+        self.oldest.remove(&room);
+        let (entries, more) = PermanentLog::new(&self.store).read_before(&room, None, HISTORY)?;
+        let mut messages = self.logged(contact, room, &entries)?;
+        let (me, waiting) = (self.me(), self.waiting(contact, &room)?);
+        let ephemeral = self.ephemeral.messages(&room).into_iter();
+        messages.extend(ephemeral.map(|message| view(message, state(&me, &waiting, message))));
+        Ok((messages, more.then_some(room)))
     }
 }
 
@@ -582,7 +668,21 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
                 }
                 self.show_contacts();
             }
-            Command::RemoveContact(id) => self.remove_contact(&id)?,
+            Command::RemoveContact { id, erase } => self.remove_contact(&id, erase)?,
+            Command::EraseConversation(room) => {
+                let contact = self.contact_of(&room)?;
+                self.erase_conversation(&contact)?;
+            }
+            Command::DeleteMessage { room, key } => self.delete_message(room, key)?,
+            Command::ReadOlder { room } => {
+                let contact = self.contact_of(&room)?;
+                let (messages, more) = self.local.older(&contact, room)?;
+                self.out.push_back(Event::History {
+                    room,
+                    messages,
+                    more,
+                });
+            }
             Command::UseBridges(bridges) => {
                 let connection = settings::Connection::from_bridges(bridges);
                 let bridges = connection.bridges();
@@ -1020,6 +1120,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
 
     fn carry_out(&mut self, contact: &PublicIdentity, out: Vec<SessionOut>) {
         let mut over = false;
+        let room = self.local.book.get(contact).map(|c| c.room);
         for out in out {
             match out {
                 SessionOut::Send(frame) => {
@@ -1041,6 +1142,14 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
                     }
                 }
                 SessionOut::ClockDiffers => self.show_clock_differs(contact),
+                SessionOut::Deleted { key } => {
+                    self.out
+                        .extend(room.map(|room| Event::Deleted { room, key }));
+                }
+                SessionOut::StorageFull { theirs } => {
+                    let full = room.map(|room| Event::StorageFull { room, theirs });
+                    self.out.extend(full);
+                }
                 SessionOut::GroupRecreated => info!("conversation keys recreated"),
                 SessionOut::Close(reason) => {
                     info!(?reason, "session closed");
@@ -1276,9 +1385,14 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         self.contact_view(&id).ok_or(UserError::Internal)
     }
 
-    fn remove_contact(&mut self, id: &PublicIdentity) -> Result<(), UserError> {
+    fn remove_contact(&mut self, id: &PublicIdentity, erase: bool) -> Result<(), UserError> {
         let contact = self.local.book.get(id).ok_or(UserError::UnknownContact)?;
-        let onion = contact.onion;
+        let (onion, room) = (contact.onion, contact.room);
+        // While the contact is known: an erase cut short is finished at the next start.
+        if erase {
+            self.erase_conversation(id)?;
+        }
+        self.forget_ephemeral(&room, true);
         self.forget_connections(id);
         // One already confirmed here would bring the contact back.
         self.cancel_exchanges(|e| e.peer == Some(*id));
@@ -1287,6 +1401,82 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         self.forget_client_key(&onion);
         self.sync_access();
         self.show_contacts();
+        Ok(())
+    }
+
+    /// The contact whose conversation is `room`.
+    fn contact_of(&self, room: &RoomId) -> Result<PublicIdentity, UserError> {
+        let mut contacts = self.local.book.iter();
+        let contact = contacts.find(|c| c.room == *room);
+        contact.map(|c| c.identity).ok_or(UserError::UnknownContact)
+    }
+
+    /// Forgets the ephemeral messages of `room` kept in memory; `announce`: as expired.
+    fn forget_ephemeral(&mut self, room: &RoomId, announce: bool) {
+        for key in self.local.ephemeral.remove_room(room) {
+            if self.shown.remove(&key) && announce {
+                self.out.push_back(Event::Expired(key));
+            }
+        }
+    }
+
+    // Erase and delete.
+
+    /// Erases this computer's copy of the conversation, and what waits for the contact.
+    /// Deletions still leave: they are for the contact's copy.
+    fn erase_conversation(&mut self, contact: &PublicIdentity) -> Result<(), UserError> {
+        let room = self
+            .local
+            .book
+            .get(contact)
+            .ok_or(UserError::UnknownContact)?
+            .room;
+        let local = &mut self.local;
+        // The log first: a waiting message whose entry is gone is never sent.
+        PermanentLog::new(&local.store).erase(&room, local.clock.wall())?;
+        local.store.request_compaction()?;
+        local.outbox.forget(&local.store, contact)?;
+        local.oldest.remove(&room);
+        self.forget_ephemeral(&room, false);
+        self.out.push_back(Event::Erased(room));
+        // Space again: the contact's permanent messages wait for the next session.
+        if self
+            .sessions
+            .get(contact)
+            .is_some_and(|s| s.session.full_here())
+        {
+            self.hang_up(contact);
+        }
+        Ok(())
+    }
+
+    fn delete_message(&mut self, room: RoomId, key: MessageKey) -> Result<(), UserError> {
+        let contact = self.contact_of(&room)?;
+        let local = &mut self.local;
+        if key.author != local.me() {
+            return Err(UserError::CannotDelete);
+        }
+        let log = PermanentLog::new(&local.store);
+        match log.get(&room, &key)? {
+            Some(StoredEntry::Message { .. }) => {}
+            Some(StoredEntry::Deleted { .. }) => {
+                self.out.push_back(Event::Deleted { room, key });
+                return Ok(());
+            }
+            None => return Err(UserError::CannotDelete),
+        }
+        let at = local.clock.wall();
+        let deletion = SignedDeletion::sign(&local.profile.identity, room, key, at);
+        // Queued first: after a crash between the two, it still leaves.
+        if !local
+            .outbox
+            .push_deletion(&local.store, &contact, &deletion)?
+        {
+            return Err(UserError::TooManyDeletions);
+        }
+        log.delete_for_everyone(&deletion)?;
+        self.out.push_back(Event::Deleted { room, key });
+        self.with_session(&contact, |session, env| session.flush(env));
         Ok(())
     }
 

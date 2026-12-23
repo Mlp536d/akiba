@@ -11,8 +11,9 @@ use akiba_core::session::{
 };
 use akiba_messages::clock::{Clock, ManualClock};
 use akiba_messages::ephemeral::EphemeralStore;
-use akiba_messages::permanent::{PermanentLog, StoredEntry};
+use akiba_messages::permanent::{PermanentLog, Quota, StoredEntry};
 use akiba_mls::dm::DmGroup;
+use akiba_proto::deletion::SignedDeletion;
 use akiba_proto::identity::{Identity, Nick, PublicIdentity};
 use akiba_proto::message::{Body, MessageKey, MessageMode, RoomId, SignedMessage, Timestamp};
 use akiba_proto::session::{DmPayload, SessionBody, SessionFrame, encode_payload};
@@ -89,6 +90,7 @@ impl Person {
             ephemeral: &mut self.ephemeral,
             outbox: &mut self.outbox,
             clock: &self.clock,
+            quota: Quota::CONTACT,
         }
     }
 
@@ -131,6 +133,7 @@ impl Person {
             ephemeral: &mut self.ephemeral,
             outbox: &mut self.outbox,
             clock: &self.clock,
+            quota: Quota::CONTACT,
         };
         DmSession::new(&mut env, contact, group)
     }
@@ -1020,4 +1023,124 @@ fn debug_shows_no_key_or_content() {
     for frame in &link.wires[0] {
         assert!(format!("{:?}", frame.body).len() < 40);
     }
+}
+
+// Deletions (plan 3, task 5).
+
+/// Sends `payload` from kenji to lina's open session, sealed in kenji's group.
+fn inject_payload(payload: &DmPayload, kenji: &mut Person, lina: &mut Person, link: &mut Link) {
+    let room = RoomId::direct(&kenji.id.public(), &lina.id.public());
+    let mut group = DmGroup::load(&kenji.store, &room.0).unwrap().unwrap();
+    let mls = group.seal(&kenji.id, &encode_payload(payload)).unwrap();
+    // The next one must not reuse its key.
+    kenji.store.update(|txn| group.save(txn)).unwrap();
+    link.wires[0].push_back(SessionFrame::new(SessionBody::Mls(mls)));
+    link.settle(&mut [kenji, lina]);
+}
+
+#[test]
+fn a_contact_cannot_delete_my_message() {
+    let (mut kenji, mut lina, clock) = pair();
+    let (kenji_id, lina_id) = (kenji.id.public(), lina.id.public());
+    let room = RoomId::direct(&kenji_id, &lina_id);
+    let mine = lina.queue(&kenji_id, MessageMode::Permanent, "lina's own");
+    let mut link = Link::open(&mut kenji, &mut lina);
+    link.settle(&mut [&mut kenji, &mut lina]);
+    assert_eq!(link.delivered(1), [mine]);
+    // The session is closed here: kenji's group goes on without it.
+    let noor = Person::new(&clock);
+    let at = clock.wall();
+    let theirs = MessageKey {
+        author: kenji_id,
+        id: akiba_proto::message::MessageId([3; 16]),
+    };
+    let forged = [
+        // kenji deletes lina's message.
+        SignedDeletion::sign(&kenji.id, room, mine, at),
+        // Someone else deletes it.
+        SignedDeletion::sign(&noor.id, room, mine, at),
+        // kenji's own message, of another room.
+        SignedDeletion::sign(&kenji.id, RoomId([5; 32]), theirs, at),
+    ];
+    let mut tampered = SignedDeletion::sign(&kenji.id, room, theirs, at);
+    tampered.at = Timestamp(at.0 + 1);
+    for deletion in forged.into_iter().chain([tampered]) {
+        let mut link = Link::open(&mut kenji, &mut lina);
+        link.settle(&mut [&mut kenji, &mut lina]);
+        inject_payload(
+            &DmPayload::Delete(deletion),
+            &mut kenji,
+            &mut lina,
+            &mut link,
+        );
+        let deleted = |e: &SessionOut| matches!(e, SessionOut::Deleted { .. });
+        assert!(!link.events[1].iter().any(deleted));
+        assert!(link.closed(1).is_none());
+        let entry = PermanentLog::new(&lina.store).get(&room, &mine).unwrap();
+        assert!(matches!(entry, Some(StoredEntry::Message { .. })));
+        let elsewhere = PermanentLog::new(&lina.store)
+            .read(&RoomId([5; 32]), 0, 10)
+            .unwrap();
+        assert!(elsewhere.is_empty());
+        assert!(
+            PermanentLog::new(&lina.store)
+                .get(&room, &theirs)
+                .unwrap()
+                .is_none()
+        );
+    }
+    // kenji's own message: deleted, and acknowledged.
+    let own = kenji.message(&lina_id, MessageMode::Permanent, "kenji's");
+    let key = own.key();
+    PermanentLog::new(&lina.store).append(&own).unwrap();
+    let mut link = Link::open(&mut kenji, &mut lina);
+    link.settle(&mut [&mut kenji, &mut lina]);
+    let deletion = SignedDeletion::sign(&kenji.id, room, key, at);
+    inject_payload(
+        &DmPayload::Delete(deletion),
+        &mut kenji,
+        &mut lina,
+        &mut link,
+    );
+    let deleted = |e: &SessionOut| matches!(e, SessionOut::Deleted { key: k } if *k == key);
+    assert!(link.events[1].iter().any(deleted));
+}
+
+#[test]
+fn a_deletion_waits_until_the_contact_acknowledges_it() {
+    let (mut kenji, mut lina, clock) = pair();
+    let (kenji_id, lina_id) = (kenji.id.public(), lina.id.public());
+    let room = RoomId::direct(&kenji_id, &lina_id);
+    let key = kenji.queue(&lina_id, MessageMode::Permanent, "regret");
+    let mut link = Link::open(&mut kenji, &mut lina);
+    link.settle(&mut [&mut kenji, &mut lina]);
+    assert_eq!(link.delivered(0), [key]);
+    drop(link);
+    let deletion = SignedDeletion::sign(&kenji.id, room, key, clock.wall());
+    PermanentLog::new(&kenji.store)
+        .delete_for_everyone(&deletion)
+        .unwrap();
+    kenji
+        .outbox
+        .push_deletion(&kenji.store, &lina_id, &deletion)
+        .unwrap();
+    // Kept across a restart, until lina says she has it.
+    let mut kenji = kenji.restart();
+    assert_eq!(
+        kenji.outbox.deletions(&kenji.store, &lina_id).unwrap(),
+        [deletion]
+    );
+    let mut link = Link::open(&mut kenji, &mut lina);
+    link.settle(&mut [&mut kenji, &mut lina]);
+    let deleted = |e: &SessionOut| matches!(e, SessionOut::Deleted { key: k } if *k == key);
+    assert!(link.events[1].iter().any(deleted));
+    assert!(
+        kenji
+            .outbox
+            .deletions(&kenji.store, &lina_id)
+            .unwrap()
+            .is_empty()
+    );
+    let entry = PermanentLog::new(&lina.store).get(&room, &key).unwrap();
+    assert!(matches!(entry, Some(StoredEntry::Deleted { .. })));
 }

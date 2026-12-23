@@ -7,6 +7,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+use crate::deletion::SignedDeletion;
 use crate::identity::PublicIdentity;
 use crate::message::{MessageKey, SignedMessage, sig_bytes};
 use crate::phrase::MAX_KEY_PACKAGE_BYTES;
@@ -135,6 +136,13 @@ pub enum DmPayload {
         key: MessageKey,
         clock: bool,
     },
+    /// No space is left on the other side for this permanent message of the sender,
+    /// or for this deletion of one: it waits for the next session.
+    Full(MessageKey),
+    /// A deletion of one of the sender's own permanent messages.
+    Delete(SignedDeletion),
+    /// The deletion of this message is applied on the other side.
+    Deleted(MessageKey),
 }
 
 /// The buffer holds the text in clear: full capacity at once, wiped on drop.

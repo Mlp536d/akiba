@@ -30,6 +30,10 @@ export struct MessageRow {
     pending: bool,
     // It will not arrive.
     refused: bool,
+    // One of the own permanent messages: it can be deleted for everyone.
+    deletable: bool,
+    // The message chosen, by the mouse or the arrows.
+    chosen: bool,
 }
 
 export enum Asking {
@@ -38,6 +42,10 @@ export enum Asking {
     name,
     // Whether to really remove the contact.
     removal,
+    // Whether to really erase the conversation.
+    erase,
+    // Whether to really delete the chosen message for everyone.
+    deletion,
 }
 
 export global TalkView {
@@ -58,6 +66,10 @@ export global TalkView {
     in property <bool> older;
     // One of them is not delivered yet.
     in property <bool> waiting;
+    // No space left for permanent messages, here or on the other side: what to do.
+    in property <string> full;
+    // The chosen message can be deleted for everyone.
+    in property <bool> chosen-deletable;
     in property <bool> permanent;
     in-out property <string> draft;
     in-out property <Asking> asking;
@@ -68,7 +80,13 @@ export global TalkView {
     callback submit(string);
     // False: refused, with a notice.
     callback rename(string) -> bool;
-    callback remove();
+    // True: the conversation is erased as well.
+    callback remove(bool);
+    callback erase();
+    // The message at this place.
+    callback choose(int);
+    callback delete-chosen();
+    callback read-older();
 }
 
 // One contact: presence, name, new messages. The dot is also what marks a contact.
@@ -238,6 +256,7 @@ component MessageItem inherits VerticalLayout {
     in property <MessageRow> message;
     in property <bool> current;
     in property <length> font-size;
+    callback chosen;
 
     if root.message.day != "": Text {
         text: root.message.day;
@@ -248,8 +267,9 @@ component MessageItem inherits VerticalLayout {
         vertical-alignment: center;
     }
     Rectangle {
-        background: root.current ? Theme.current-bg : transparent;
+        background: root.current || root.message.chosen ? Theme.current-bg : transparent;
         accessible-role: list-item;
+        accessible-action-default => { root.chosen(); }
         accessible-label: (root.message.action ? "" : root.message.nick + ", ") + root.message.time + ", " + (root.message.permanent ? "permanent" : "ephemeral, " + root.message.left + " left") + ": " + (root.message.action ? "* " : "") + root.message.text + (root.message.pending ? ", pending" : "") + (root.message.refused ? ", not delivered" : "");
         HorizontalLayout {
             padding-left: 12px;
@@ -257,32 +277,36 @@ component MessageItem inherits VerticalLayout {
             padding-top: 2px;
             padding-bottom: 2px;
             spacing: 6px;
-            // On the first line, whatever the length of the text.
+            // On the first line, whatever the length of the text. A click there chooses
+            // the message: on the text, it selects.
             VerticalLayout {
                 alignment: start;
-                HorizontalLayout {
-                    // Of a line in JetBrains Mono: the name sits level with the text.
-                    height: root.font-size * 1.32;
-                    spacing: 6px;
-                    Margin { message: root.message; }
-                    Text {
-                        width: 44px;
-                        text: root.message.time;
-                        font-size: 12px;
-                        color: Theme.muted;
-                        vertical-alignment: center;
-                        accessible-role: none;
-                    }
-                    Text {
-                        width: 74px;
-                        text: root.message.action ? "*" : root.message.nick;
-                        font-size: root.font-size;
-                        font-weight: 600;
-                        color: Theme.fg;
-                        horizontal-alignment: right;
-                        vertical-alignment: center;
-                        overflow: elide;
-                        accessible-role: none;
+                TouchArea {
+                    clicked => { root.chosen(); }
+                    HorizontalLayout {
+                        // Of a line in JetBrains Mono: the name sits level with the text.
+                        height: root.font-size * 1.32;
+                        spacing: 6px;
+                        Margin { message: root.message; }
+                        Text {
+                            width: 44px;
+                            text: root.message.time;
+                            font-size: 12px;
+                            color: Theme.muted;
+                            vertical-alignment: center;
+                            accessible-role: none;
+                        }
+                        Text {
+                            width: 74px;
+                            text: root.message.action ? "*" : root.message.nick;
+                            font-size: root.font-size;
+                            font-weight: 600;
+                            color: Theme.fg;
+                            horizontal-alignment: right;
+                            vertical-alignment: center;
+                            overflow: elide;
+                            accessible-role: none;
+                        }
                     }
                 }
             }
@@ -361,6 +385,11 @@ export component ConversationScreen inherits VerticalLayout {
             clicked => { TalkView.asking = Asking.name; }
         }
         Btn {
+            text: "Erase";
+            label: "Erase the conversation on this computer";
+            clicked => { TalkView.asking = Asking.erase; }
+        }
+        Btn {
             text: "Remove contact";
             clicked => { TalkView.asking = Asking.removal; }
         }
@@ -419,10 +448,84 @@ export component ConversationScreen inherits VerticalLayout {
                 text: "Remove " + TalkView.label;
                 framed: true;
                 pad-y: 4px;
-                clicked => { TalkView.remove(); }
+                clicked => { TalkView.remove(false); }
+            }
+            Btn {
+                text: "Remove " + TalkView.label + " and erase the messages";
+                framed: true;
+                pad-y: 4px;
+                clicked => { TalkView.remove(true); }
             }
             keep := Btn {
                 text: "Keep " + TalkView.label;
+                framed: true;
+                pad-y: 4px;
+                init => { self.focus(); }
+                clicked => {
+                    TalkView.asking = Asking.nothing;
+                    composer.focus();
+                }
+            }
+        }
+    }
+    if TalkView.asking == Asking.erase: VerticalLayout {
+        padding: 12px;
+        padding-top: 4px;
+        spacing: 8px;
+        Paragraph {
+            text: "Erase this conversation? Your copy is erased on this computer. " + TalkView.label + " keeps theirs." + (TalkView.waiting ? " Messages still pending are erased too: they will not be sent." : "");
+            color: Theme.amber;
+            accessible-live-region: assertive;
+        }
+        HorizontalLayout {
+            alignment: start;
+            spacing: 8px;
+            Btn {
+                text: "Erase the conversation";
+                framed: true;
+                pad-y: 4px;
+                clicked => {
+                    TalkView.asking = Asking.nothing;
+                    TalkView.erase();
+                    composer.focus();
+                }
+            }
+            Btn {
+                text: "Keep the conversation";
+                framed: true;
+                pad-y: 4px;
+                init => { self.focus(); }
+                clicked => {
+                    TalkView.asking = Asking.nothing;
+                    composer.focus();
+                }
+            }
+        }
+    }
+    if TalkView.asking == Asking.deletion: VerticalLayout {
+        padding: 12px;
+        padding-top: 4px;
+        spacing: 8px;
+        Paragraph {
+            text: "Delete this message for everyone? Akiba removes it on both sides. A modified app could keep it.";
+            color: Theme.amber;
+            accessible-live-region: assertive;
+        }
+        HorizontalLayout {
+            alignment: start;
+            spacing: 8px;
+            Btn {
+                text: "Delete it";
+                framed: true;
+                pad-y: 4px;
+                clicked => {
+                    TalkView.asking = Asking.nothing;
+                    TalkView.delete-chosen();
+                    composer.focus();
+                }
+            }
+            Btn {
+                text: "Keep the message";
                 framed: true;
                 pad-y: 4px;
                 init => { self.focus(); }
@@ -439,14 +542,32 @@ export component ConversationScreen inherits VerticalLayout {
         background: Theme.line;
     }
 
-    if TalkView.older: VerticalLayout {
+    if TalkView.full != "": VerticalLayout {
         vertical-stretch: 0;
         padding-left: 12px;
         padding-right: 12px;
         padding-top: 6px;
         Paragraph {
+            text: TalkView.full;
+            color: Theme.amber;
+            font-size: 12px;
+            accessible-live-region: polite;
+        }
+    }
+    if TalkView.older: HorizontalLayout {
+        vertical-stretch: 0;
+        padding-left: 12px;
+        padding-right: 12px;
+        padding-top: 6px;
+        spacing: 8px;
+        Paragraph {
+            horizontal-stretch: 1;
             text: "Older permanent messages are kept on this computer, but not shown yet.";
             font-size: 12px;
+        }
+        Btn {
+            text: "Show older messages";
+            clicked => { TalkView.read-older(); }
         }
     }
 
@@ -461,6 +582,7 @@ export component ConversationScreen inherits VerticalLayout {
             self.current = clamp(index, 0, max(0, root.count - 1));
             if root.count > 0 {
                 list.ensure-row-visible(self.current, ScrollBehavior.instant);
+                TalkView.choose(self.current);
             }
             root.at-end = self.current >= root.count - 1;
         }
@@ -480,6 +602,8 @@ export component ConversationScreen inherits VerticalLayout {
                 self.go(0);
             } else if event.text == Key.End {
                 self.go(root.count - 1);
+            } else if event.text == Key.Delete && TalkView.chosen-deletable {
+                TalkView.asking = Asking.deletion;
             } else {
                 return reject;
             }
@@ -498,6 +622,7 @@ export component ConversationScreen inherits VerticalLayout {
                     message: message;
                     font-size: root.font-size;
                     current: list-focus.has-focus && list-focus.current == i;
+                    chosen => { TalkView.choose(i); }
                 }
             }
         }
@@ -508,6 +633,18 @@ export component ConversationScreen inherits VerticalLayout {
         }
     }
 
+    if TalkView.chosen-deletable && TalkView.asking != Asking.deletion: HorizontalLayout {
+        vertical-stretch: 0;
+        padding-left: 12px;
+        padding-right: 12px;
+        padding-bottom: 6px;
+        alignment: start;
+        Btn {
+            text: "Delete for everyone";
+            accessible-description: "The chosen message, also on the other side";
+            clicked => { TalkView.asking = Asking.deletion; }
+        }
+    }
     if TalkView.waiting: VerticalLayout {
         vertical-stretch: 0;
         padding-left: 12px;

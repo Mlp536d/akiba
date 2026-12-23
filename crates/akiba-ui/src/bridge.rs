@@ -86,6 +86,10 @@ fn apply(event: &Event, ui: &AppWindow) {
         | Event::Delivered(_)
         | Event::Refused(_)
         | Event::OlderMessages(_)
+        | Event::History { .. }
+        | Event::Erased(_)
+        | Event::Deleted { .. }
+        | Event::StorageFull { .. }
         | Event::Expired(_) => {}
     }
 }

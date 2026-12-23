@@ -1,6 +1,7 @@
 //! Messages waiting for a contact to acknowledge them. Ephemeral ones stay in
 //! memory and expire; of permanent ones only the identifiers are kept here,
-//! sealed, the messages being in the permanent log.
+//! sealed, the messages being in the permanent log. Deletions of own permanent
+//! messages wait here too, sealed, until the contact applies them.
 
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
@@ -8,12 +9,17 @@ use std::time::Duration;
 use akiba_messages::clock::Clock;
 use akiba_messages::ephemeral::EPHEMERAL_TTL;
 use akiba_messages::permanent::{PermanentError, PermanentLog, Quota, StoredEntry, append_in};
+use akiba_proto::deletion::SignedDeletion;
 use akiba_proto::identity::PublicIdentity;
 use akiba_proto::message::{MessageId, MessageKey, MessageMode, RoomId, SignedMessage};
 use akiba_store::record::Table;
 use akiba_store::store::{EncryptedStore, StoreError};
 
 const VERSION: u8 = 1;
+/// After the contact's identity: the record of the deletions waiting for it.
+const DELETIONS: &[u8] = b"deletions";
+/// Deletions waiting for one contact: about 190 bytes each.
+pub const MAX_DELETIONS: usize = 1000;
 
 struct Waiting {
     message: SignedMessage,
@@ -46,6 +52,27 @@ fn encode_ids(ids: &[MessageId]) -> Vec<u8> {
     let mut record = vec![VERSION];
     ids.iter().for_each(|id| record.extend_from_slice(&id.0));
     record
+}
+
+fn deletions_key(contact: &PublicIdentity) -> Vec<u8> {
+    [&contact.to_bytes()[..], DELETIONS].concat()
+}
+
+fn parse_deletions(record: Option<&[u8]>) -> Result<Vec<SignedDeletion>, PermanentError> {
+    let Some(record) = record else {
+        return Ok(Vec::new());
+    };
+    let Some((&VERSION, rest)) = record.split_first() else {
+        return Err(PermanentError::Damaged);
+    };
+    postcard::from_bytes(rest).map_err(|_| PermanentError::Damaged)
+}
+
+fn encode_deletions(deletions: &[SignedDeletion]) -> Result<Vec<u8>, PermanentError> {
+    let mut record = vec![VERSION];
+    let rest = postcard::to_allocvec(deletions).map_err(|_| PermanentError::Damaged)?;
+    record.extend_from_slice(&rest);
+    Ok(record)
 }
 
 impl Outbox {
@@ -100,7 +127,7 @@ impl Outbox {
     }
 
     /// At most `limit` messages of `me` waiting for `contact` and not in `skip`,
-    /// oldest first within each mode.
+    /// oldest first within each mode; permanent ones only if `permanent`.
     pub fn next(
         &mut self,
         store: &EncryptedStore,
@@ -108,6 +135,7 @@ impl Outbox {
         (me, contact, room): (&PublicIdentity, &PublicIdentity, &RoomId),
         skip: &HashSet<MessageKey>,
         limit: usize,
+        permanent: bool,
     ) -> Result<Vec<SignedMessage>, PermanentError> {
         self.purge_expired(clock);
         let mut out: Vec<SignedMessage> = self
@@ -120,6 +148,9 @@ impl Outbox {
             .take(limit)
             .cloned()
             .collect();
+        if !permanent {
+            return Ok(out);
+        }
         let record = store.get(Table::Outbox, &contact.to_bytes())?;
         for id in parse_ids(record.as_ref().map(|r| r.as_slice()))? {
             if out.len() >= limit {
@@ -189,7 +220,89 @@ impl Outbox {
         })
     }
 
-    /// Whether nothing waits for `contact`, expired messages included until
+    /// Forgets every message waiting for `contact`, of both modes. Deletions stay:
+    /// they are for the contact's copy.
+    pub fn forget(
+        &mut self,
+        store: &EncryptedStore,
+        contact: &PublicIdentity,
+    ) -> Result<(), PermanentError> {
+        self.ephemeral.remove(contact);
+        let key = contact.to_bytes();
+        if store.get(Table::Outbox, &key)?.is_some() {
+            store.delete(Table::Outbox, &key)?;
+        }
+        Ok(())
+    }
+
+    /// Queues the deletion of an own permanent message. Returns `false`, and queues
+    /// nothing, when [`MAX_DELETIONS`] wait already.
+    pub fn push_deletion(
+        &mut self,
+        store: &EncryptedStore,
+        contact: &PublicIdentity,
+        deletion: &SignedDeletion,
+    ) -> Result<bool, PermanentError> {
+        let key = deletions_key(contact);
+        store.update(|txn| {
+            let record = txn.get(Table::Outbox, &key)?;
+            let mut deletions = parse_deletions(record.as_ref().map(|r| r.as_slice()))?;
+            if deletions.iter().any(|d| d.target == deletion.target) {
+                return Ok(true);
+            }
+            if deletions.len() >= MAX_DELETIONS {
+                return Ok(false);
+            }
+            deletions.push(deletion.clone());
+            txn.put(Table::Outbox, &key, &encode_deletions(&deletions)?)?;
+            Ok(true)
+        })
+    }
+
+    /// The deletions waiting for `contact`, oldest first.
+    pub fn deletions(
+        &self,
+        store: &EncryptedStore,
+        contact: &PublicIdentity,
+    ) -> Result<Vec<SignedDeletion>, PermanentError> {
+        let record = store.get(Table::Outbox, &deletions_key(contact))?;
+        parse_deletions(record.as_ref().map(|r| r.as_slice()))
+    }
+
+    /// Removes the deletion of `target`, applied by the contact; returns whether it
+    /// was waiting. Writes nothing otherwise, as [`Outbox::delivered`].
+    pub fn deletion_acked(
+        &mut self,
+        store: &EncryptedStore,
+        contact: &PublicIdentity,
+        target: &MessageKey,
+    ) -> Result<bool, PermanentError> {
+        if !self
+            .deletions(store, contact)?
+            .iter()
+            .any(|d| d.target == *target)
+        {
+            return Ok(false);
+        }
+        let key = deletions_key(contact);
+        store.update(|txn| {
+            let record = txn.get(Table::Outbox, &key)?;
+            let mut deletions = parse_deletions(record.as_ref().map(|r| r.as_slice()))?;
+            let before = deletions.len();
+            deletions.retain(|d| d.target != *target);
+            if deletions.len() == before {
+                return Ok(false);
+            }
+            if deletions.is_empty() {
+                txn.delete(Table::Outbox, &key)?;
+            } else {
+                txn.put(Table::Outbox, &key, &encode_deletions(&deletions)?)?;
+            }
+            Ok(true)
+        })
+    }
+
+    /// Whether nothing waits for `contact`, deletions included, expired messages until
     /// `purge_expired`.
     pub fn is_empty(
         &self,
@@ -197,7 +310,8 @@ impl Outbox {
         contact: &PublicIdentity,
     ) -> Result<bool, StoreError> {
         Ok(!self.ephemeral.contains_key(contact)
-            && store.get(Table::Outbox, &contact.to_bytes())?.is_none())
+            && store.get(Table::Outbox, &contact.to_bytes())?.is_none()
+            && store.get(Table::Outbox, &deletions_key(contact))?.is_none())
     }
 }
 

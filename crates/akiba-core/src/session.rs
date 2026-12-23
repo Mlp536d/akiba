@@ -11,11 +11,12 @@ use std::time::Duration;
 
 use akiba_messages::clock::Clock;
 use akiba_messages::ephemeral::{EphemeralError, EphemeralStore, InsertOutcome};
-use akiba_messages::permanent::{AppendOutcome, PermanentError, PermanentLog};
+use akiba_messages::permanent::{AppendOutcome, PermanentError, PermanentLog, Quota};
 use akiba_mls::MlsError;
 use akiba_mls::checks::DmPair;
 use akiba_mls::dm::{DmGroup, IncomingCommit, Opened, PendingJoin};
 use akiba_mls::epoch::{EpochAction, EpochCoordinator, SyncState, renewal_due};
+use akiba_proto::deletion::SignedDeletion;
 use akiba_proto::identity::{Identity, PublicIdentity};
 use akiba_proto::message::{MessageKey, MessageMode, RoomId, SignedMessage, Timestamp};
 use akiba_proto::session::{DmPayload, SessionBody, SessionFrame, decode_payload, encode_payload};
@@ -285,6 +286,8 @@ pub struct Env<'a, C: Clock + Clone> {
     pub ephemeral: &'a mut EphemeralStore<C>,
     pub outbox: &'a mut Outbox,
     pub clock: &'a C,
+    /// Space for the contact's permanent messages: [`Quota::CONTACT`].
+    pub quota: Quota,
 }
 
 // Kept unboxed: handled one at a time.
@@ -304,6 +307,15 @@ pub enum SessionOut {
     },
     /// An ephemeral message was refused: it is dated too far ahead of this clock.
     ClockDiffers,
+    /// The contact deleted one of its permanent messages here.
+    Deleted {
+        key: MessageKey,
+    },
+    /// Once per session and side: no space is left for the contact's permanent
+    /// messages here, or (`theirs`) for this side's ones there.
+    StorageFull {
+        theirs: bool,
+    },
     /// The two sides had diverged: the conversation goes on in a new group.
     GroupRecreated,
     /// The last output: send what precedes, then close the connection.
@@ -388,6 +400,12 @@ pub struct DmSession {
     early_since: Duration,
     /// Sent in this session, and those not acknowledged yet.
     sent: HashSet<MessageKey>,
+    /// Targets of the deletions sent in this session.
+    sent_deletions: HashSet<MessageKey>,
+    /// The contact's permanent messages were refused for space here; the own ones
+    /// there, which then wait for the next session.
+    full_here: bool,
+    full_there: bool,
     in_flight: HashMap<MessageKey, Duration>,
     sending: Rate,
     messages: Rate,
@@ -436,6 +454,9 @@ impl DmSession {
             early: VecDeque::new(),
             early_since: Duration::ZERO,
             sent: HashSet::new(),
+            sent_deletions: HashSet::new(),
+            full_here: false,
+            full_there: false,
             in_flight: HashMap::new(),
             sending: Rate::default(),
             messages: Rate::default(),
@@ -448,6 +469,12 @@ impl DmSession {
             pending: mine.pending,
         };
         Ok((session, vec![SessionOut::Send(SessionFrame::new(sync))]))
+    }
+
+    /// Whether a permanent message of the contact was refused for space in this
+    /// session: after an erase, the next session takes them again.
+    pub fn full_here(&self) -> bool {
+        self.full_here
     }
 
     /// The group, for the session that replaces this one. After an error, load it
@@ -782,6 +809,30 @@ impl DmSession {
                         }
                         Ok(())
                     }
+                    // Only stops the own permanent messages until the next session.
+                    DmPayload::Full(key) => {
+                        if key.author == self.pair.me {
+                            self.in_flight.remove(&key);
+                            if !std::mem::replace(&mut self.full_there, true) {
+                                out.push(SessionOut::StorageFull { theirs: true });
+                            }
+                        }
+                        Ok(())
+                    }
+                    DmPayload::Delete(deletion) => {
+                        if !self.messages.hit(now, RATE_LIMIT) {
+                            return Err(Stop::Close(CloseReason::RateLimited));
+                        }
+                        self.receive_deletion(env, deletion, out)
+                    }
+                    DmPayload::Deleted(key) => {
+                        self.in_flight.remove(&key);
+                        if key.author == self.pair.me {
+                            env.outbox
+                                .deletion_acked(env.store, &self.pair.peer, &key)?;
+                        }
+                        Ok(())
+                    }
                 }
             }
         }
@@ -816,16 +867,58 @@ impl DmSession {
                     return self.seal(env, &DmPayload::Refused { key, clock }, out);
                 }
             },
-            MessageMode::Permanent => match PermanentLog::new(env.store).append(&message) {
-                Ok(outcome) => matches!(outcome, AppendOutcome::Appended(_)),
-                Err(PermanentError::Equivocation) => return Ok(()),
-                Err(e) => return Err(e.into()),
-            },
+            MessageMode::Permanent => {
+                match PermanentLog::new(env.store).append_with(&message, &env.quota) {
+                    Ok(outcome) => matches!(outcome, AppendOutcome::Appended(_)),
+                    Err(PermanentError::Equivocation) => return Ok(()),
+                    Err(PermanentError::QuotaReached { .. }) => return self.full(env, key, out),
+                    Err(e) => return Err(e.into()),
+                }
+            }
         };
         if new {
             out.push(SessionOut::Deliver(message));
         }
         self.seal(env, &DmPayload::Delivered(key), out)
+    }
+
+    /// Applies a deletion of one of the contact's own messages, then acknowledges it.
+    /// Any other is dropped without an answer, like a message that is not its own.
+    fn receive_deletion<C: Clock + Clone>(
+        &mut self,
+        env: &mut Env<'_, C>,
+        deletion: SignedDeletion,
+        out: &mut Vec<SessionOut>,
+    ) -> Step {
+        let key = deletion.target;
+        if deletion.by != self.pair.peer
+            || key.author != self.pair.peer
+            || deletion.room != self.room
+        {
+            return Ok(());
+        }
+        match PermanentLog::new(env.store).delete_with(&deletion, &env.quota) {
+            Ok(true) => out.push(SessionOut::Deleted { key }),
+            Ok(false) => {}
+            Err(PermanentError::InvalidDeletion) => return Ok(()),
+            // Kept ahead of its message, it takes space: it waits like a message.
+            Err(PermanentError::QuotaReached { .. }) => return self.full(env, key, out),
+            Err(e) => return Err(e.into()),
+        }
+        self.seal(env, &DmPayload::Deleted(key), out)
+    }
+
+    /// No space here for `key`: told to the contact each time, to the person once.
+    fn full<C: Clock + Clone>(
+        &mut self,
+        env: &Env<'_, C>,
+        key: MessageKey,
+        out: &mut Vec<SessionOut>,
+    ) -> Step {
+        if !std::mem::replace(&mut self.full_here, true) {
+            out.push(SessionOut::StorageFull { theirs: false });
+        }
+        self.seal(env, &DmPayload::Full(key), out)
     }
 
     fn seal<C: Clock + Clone>(
@@ -855,10 +948,29 @@ impl DmSession {
         if free == 0 {
             return Ok(());
         }
+        let deletions = env.outbox.deletions(env.store, &self.pair.peer)?;
+        let deletions = deletions
+            .into_iter()
+            .filter(|d| !self.sent_deletions.contains(&d.target))
+            .take(free)
+            .collect::<Vec<_>>();
+        let mut free = free;
+        for deletion in deletions {
+            let key = deletion.target;
+            self.seal(env, &DmPayload::Delete(deletion), out)?;
+            self.sending.hit(now, SEND_LIMIT);
+            self.sent_deletions.insert(key);
+            self.in_flight.insert(key, now);
+            free -= 1;
+        }
+        if free == 0 {
+            return Ok(());
+        }
         let route = (&self.pair.me, &self.pair.peer, &self.room);
+        let permanent = !self.full_there;
         let waiting = env
             .outbox
-            .next(env.store, env.clock, route, &self.sent, free)?;
+            .next(env.store, env.clock, route, &self.sent, free, permanent)?;
         for message in waiting {
             let key = message.key();
             self.seal(env, &DmPayload::Message(message), out)?;

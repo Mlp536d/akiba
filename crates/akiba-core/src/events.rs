@@ -69,7 +69,26 @@ pub enum Command {
     },
     SetNick(Nick),
     RenameContact(PublicIdentity, Nick),
-    RemoveContact(PublicIdentity),
+    /// Also forgets the ephemeral messages kept in memory; `erase`: and erases the
+    /// conversation, as [`Command::EraseConversation`].
+    RemoveContact {
+        id: PublicIdentity,
+        erase: bool,
+    },
+    /// Erases the copy of this computer, waiting messages included. The contact keeps
+    /// theirs. Answered by [`Event::Erased`].
+    EraseConversation(RoomId),
+    /// Deletes one of the own permanent messages, here and then on the contact's side.
+    /// Answered by [`Event::Deleted`].
+    DeleteMessage {
+        room: RoomId,
+        key: MessageKey,
+    },
+    /// The page of permanent messages before the oldest shown. Answered by
+    /// [`Event::History`].
+    ReadOlder {
+        room: RoomId,
+    },
     /// From now on and at the next starts; `None` for a direct connection. Answered
     /// by [`Event::Bridges`].
     UseBridges(Option<BridgeConfig>),
@@ -167,6 +186,26 @@ pub enum Event {
     Refused(MessageKey),
     /// This room has older permanent messages than the ones shown.
     OlderMessages(RoomId),
+    /// Older permanent messages, oldest first, at most 200; `more`: there are older
+    /// ones still.
+    History {
+        room: RoomId,
+        messages: Vec<MessageView>,
+        more: bool,
+    },
+    /// Nothing is left of this conversation on this computer.
+    Erased(RoomId),
+    /// This permanent message is deleted: by its author, here or on the other side.
+    Deleted {
+        room: RoomId,
+        key: MessageKey,
+    },
+    /// No space left for permanent messages: the contact's here, or (`theirs`) the own
+    /// ones on the contact's side. They wait; ephemeral messages still pass.
+    StorageFull {
+        room: RoomId,
+        theirs: bool,
+    },
     /// An ephemeral message reached the end of its life.
     Expired(MessageKey),
     Error(UserError),
@@ -209,6 +248,13 @@ pub enum UserError {
     MessageTooLong,
     #[error("too many ephemeral messages are kept already")]
     TooManyMessages,
+    /// Only own permanent messages, in a conversation with a contact.
+    #[error("only your own permanent messages can be deleted")]
+    CannotDelete,
+    #[error("too many deletions wait for this contact already")]
+    TooManyDeletions,
+    #[error("this conversation reached 200 MB: erase it to receive permanent messages again")]
+    ConversationFull,
     /// Said once per contact, on both sides: messages are dated too far ahead.
     #[error(
         "the clocks of this computer and of {name} differ by more than 5 minutes: ephemeral messages are lost; check the date and time"
@@ -261,10 +307,9 @@ impl From<PermanentError> for UserError {
             PermanentError::Damaged => UserError::ProfileDamaged,
             PermanentError::Store(e) => e.into(),
             PermanentError::Invalid(e) => e.into(),
-            PermanentError::NotPermanent
-            | PermanentError::Equivocation
-            | PermanentError::QuotaReached { .. }
-            | PermanentError::InvalidDeletion => UserError::Internal,
+            PermanentError::QuotaReached { .. } => UserError::ConversationFull,
+            PermanentError::InvalidDeletion => UserError::CannotDelete,
+            PermanentError::NotPermanent | PermanentError::Equivocation => UserError::Internal,
         }
     }
 }
