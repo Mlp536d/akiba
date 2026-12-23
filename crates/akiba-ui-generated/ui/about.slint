@@ -1,0 +1,60 @@
+import { AboutSlint } from "std-widgets.slint";
+import { Btn } from "button.slint";
+import { AkibaWindow, Theme } from "theme.slint";
+
+component Credit inherits Text {
+    color: Theme.fg;
+    wrap: word-wrap;
+}
+
+// Credits that the licences ask for: Slint (AboutSlint, reachable from the top of the
+// application), the EFF word list (CC BY 4.0) and the fonts. Addresses are plain text:
+// opening one would leave Tor.
+export component AboutWindow inherits AkibaWindow {
+    title: "About Akiba";
+    width: 480px;
+    height: 460px;
+    callback close-requested();
+    forward-focus: close;
+
+    FocusScope {
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                root.close-requested();
+                return accept;
+            }
+            return reject;
+        }
+
+        VerticalLayout {
+            padding: 16px;
+            spacing: 10px;
+            Text {
+                text: "Akiba";
+                font-family: Theme.title-font;
+                font-size: 36px;
+                color: Theme.amber;
+            }
+            Credit { text: "Title font: BM Biscuit, by BitmapMania / cooz."; }
+            Credit { text: "Text font: JetBrains Mono, copyright 2020 The JetBrains Mono Project Authors, SIL Open Font License 1.1 (openfontlicense.org)."; }
+            Credit { text: "Contact phrases: EFF's Long Wordlist, by Joseph Bonneau, Electronic Frontier Foundation, CC BY 4.0 (creativecommons.org/licenses/by/4.0)."; }
+            Rectangle {
+                vertical-stretch: 1;
+                AboutSlint { }
+                // A click on AboutSlint opens https://slint.dev in the browser, outside Tor.
+                // This area takes the click instead.
+                TouchArea { }
+            }
+            HorizontalLayout {
+                alignment: end;
+                close := Btn {
+                    text: "Close";
+                    framed: true;
+                    clicked => { root.close-requested(); }
+                }
+            }
+        }
+    }
+}

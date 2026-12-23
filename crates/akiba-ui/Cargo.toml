@@ -1,0 +1,22 @@
+[package]
+name = "akiba-ui"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+description = "Akiba's desktop application: handwritten interface code, above the Slint types"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "akiba"
+path = "src/main.rs"
+
+[dependencies]
+akiba-ui-generated = { version = "0.1.0", path = "../akiba-ui-generated" }
+slint = { version = "1.19.1", default-features = false, features = ["compat-1-2", "std"] }
+
+[dev-dependencies]
+akiba-ui-generated = { path = "../akiba-ui-generated", features = ["test-hooks"] }
+# Slint's own testing backend: its version must match slint's exactly.
+i-slint-backend-testing = { version = "=1.19.1", features = ["renderer-software"] }

@@ -10,7 +10,7 @@
 
 - Cadrage : `docs/cadrage.md`, `docs/securite.md`.
 - **Conception validée** le 18/12/2026 : `docs/superpowers/specs/2026-12-18-akiba-conception.md`. Elle l'emporte sur le cadrage en cas d'écart.
-- Décisions : ADR 0001 à 0012 dans `docs/decisions/`.
+- Décisions : ADR 0001 à 0013 dans `docs/decisions/`.
 - **Code en cours** : phases 0 (spikes) et 1 (socle) terminées, phase 2 (contacts et conversations privées) en cours sur la branche `phase-2-contacts`.
 - Plans d'implémentation : `docs/superpowers/plans/` (feuille de route, puis un plan par phase).
 - Tâche exacte où reprendre : `git log --oneline -10` et le journal local `.superpowers/sdd/<plan>/progress.md` (non versionné : tâches finies, tâches reportées, décisions, points à reprendre). Les cases du plan ne sont pas cochées, ne pas s'y fier.
@@ -31,6 +31,8 @@
 - `crates/akiba-mls` : groupes MLS à deux (X-Wing), vérification de tout ce qui est reçu.
 - `crates/akiba-tor` : seul crate réseau. Trait de transport, réseau en mémoire pour les tests.
 - `crates/akiba-core` : échange de contacts et conversations, au-dessus des précédents.
+- `crates/akiba-ui-generated` : fichiers `.slint` et code généré par Slint, rien d'autre (ADR 0013).
+- `crates/akiba-ui` : code d'interface écrit à la main, binaire `akiba`.
 - `crates/akiba-policy` : règles du dépôt vérifiées par des tests.
 - `fuzz/` : cibles cargo-fuzz, projet séparé (nightly).
 
@@ -85,7 +87,7 @@ But : garder un contexte court, car tout l'historique est relu à chaque appel.
 5. **Interface** (Slint, ADR 0007) : rien n'est chargé depuis le réseau, polices embarquées, texte des messages toujours affiché brut, images affichées uniquement après ré-encodage par le cœur.
 6. **Données reçues** : toutes non fiables. Tailles bornées, parsing strict, fuzzing des parseurs. Signature, preuve de travail, limite de débit et liste des bannis vérifiées avant tout relais.
 7. **Médias** : ré-encodage obligatoire, diffusion par annonce puis téléchargement à la demande (ADR 0006). Les types non gérés sont refusés.
-8. **`unsafe`** : interdit sans ADR.
+8. **`unsafe`** : interdit sans ADR. Seule exception : le code généré par Slint, dans `akiba-ui-generated` (ADR 0013).
 9. **Dépendances** : pas de nouvelle dépendance sans `cargo deny`, `cargo audit` et une justification.
 
 ## Conventions
