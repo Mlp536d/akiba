@@ -539,7 +539,7 @@ proptest! { #[test] fn room_state_decode_never_panics(..) }
 - [x] **Étape 3 : implémenter.**
 - [x] **Étape 4 : vérifier** la crate, clippy, fmt.
 - [x] **Étape 5 : commit** `git commit -m "feat(mls): commit window and ranking for rooms"`
-- [ ] **Étape 6 : `/security-review`.**
+- [x] **Étape 6 : `/security-review`.**
 
 **Écarts à l'exécution (23/12/2026)**
 
