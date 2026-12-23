@@ -14,6 +14,7 @@ pub mod checks;
 pub mod dm;
 pub mod epoch;
 mod guard;
+pub mod hpke;
 mod provider;
 pub mod room;
 pub mod room_checks;

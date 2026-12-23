@@ -72,3 +72,10 @@ path = "fuzz_targets/room_state.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "room_frame"
+path = "fuzz_targets/room_frame.rs"
+test = false
+doc = false
+bench = false

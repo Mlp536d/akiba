@@ -6,6 +6,7 @@ pub mod identity;
 pub mod message;
 pub mod phrase;
 pub mod room;
+pub mod room_link;
 pub mod session;
 pub mod wire;
 

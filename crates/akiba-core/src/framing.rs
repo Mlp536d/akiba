@@ -1,5 +1,6 @@
 //! Length-prefixed frames on a stream, and the encryption of the phrase
-//! exchange: one key per direction, every frame bound to its position.
+//! exchange and of a room link: one key per direction, every frame bound to its
+//! position.
 
 use std::fmt;
 
@@ -86,7 +87,7 @@ pub enum FrameCryptoError {
     TooLarge,
 }
 
-/// The two frame keys of one side of a phrase exchange.
+/// The two frame keys of one side of a phrase exchange, or of a room link.
 pub struct FrameKeys {
     outgoing: Zeroizing<[u8; 32]>,
     incoming: Zeroizing<[u8; 32]>,
@@ -94,15 +95,17 @@ pub struct FrameKeys {
 
 impl FrameKeys {
     pub fn issuer(handshake_key: &[u8; 32]) -> FrameKeys {
-        FrameKeys::derive(handshake_key, ISSUER_TO_JOINER, JOINER_TO_ISSUER)
+        FrameKeys::from_secret(handshake_key, ISSUER_TO_JOINER, JOINER_TO_ISSUER)
     }
 
     pub fn joiner(handshake_key: &[u8; 32]) -> FrameKeys {
-        FrameKeys::derive(handshake_key, JOINER_TO_ISSUER, ISSUER_TO_JOINER)
+        FrameKeys::from_secret(handshake_key, JOINER_TO_ISSUER, ISSUER_TO_JOINER)
     }
 
-    fn derive(handshake_key: &[u8; 32], outgoing: &[u8], incoming: &[u8]) -> FrameKeys {
-        let hkdf = Hkdf::<Sha256>::new(None, handshake_key);
+    /// Both keys of one side, from a secret the two sides share: one label per
+    /// direction.
+    pub(crate) fn from_secret(secret: &[u8; 32], outgoing: &[u8], incoming: &[u8]) -> FrameKeys {
+        let hkdf = Hkdf::<Sha256>::new(None, secret);
         FrameKeys {
             outgoing: expand(&hkdf, outgoing),
             incoming: expand(&hkdf, incoming),

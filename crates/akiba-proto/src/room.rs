@@ -505,7 +505,7 @@ impl RoomState {
         Ok(state)
     }
 
-    fn is_valid(&self) -> bool {
+    pub(crate) fn is_valid(&self) -> bool {
         let sorted_members = self
             .members
             .windows(2)

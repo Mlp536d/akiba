@@ -213,7 +213,7 @@ impl CommitCert {
 
     /// A moderator's place within [`MAX_MODERATORS`]; an external commit ranked
     /// as a plain member, with no departure.
-    fn is_bounded(&self) -> bool {
+    pub(crate) fn is_bounded(&self) -> bool {
         let place = match self.rank {
             Rank::Moderator(i) => i < MAX_MODERATORS,
             Rank::Owner | Rank::Member => true,
