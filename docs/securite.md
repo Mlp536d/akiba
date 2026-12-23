@@ -61,7 +61,7 @@ L'interface native (Slint, ADR 0007) supprime la surface « webview » de la ver
 - **Privé**, durable, avec « restricted discovery » : seuls les contacts et les co-membres des salons privés peuvent le joindre. Un contact supprimé peut encore l'atteindre pendant quelques minutes, ou plus s'il a gardé l'ancien descripteur : la session le refuse après l'avoir authentifié (ADR 0002).
 - **Temporaire**, une heure au plus, le temps d'une phrase.
 - Vanguards « lite » pour les utilisateurs, « full » pour les nœuds d'amorçage.
-- **Limite connue** : sans pont déjà enregistré dans le profil, l'application essaie d'abord Tor directement, et ne propose les ponts qu'ensuite. Le réseau local ou le fournisseur d'accès peut donc voir cet essai.
+- **Premier lancement** : avant toute connexion, l'application demande comment joindre Tor, directement ou par un pont, et garde la réponse, chiffrée, dans le profil. Rien ne part sur le réseau avant cette réponse. Un profil créé avant cette question la reçoit une fois. Une réponse illisible n'est jamais prise pour « direct ».
 
 ### Devenir contact
 

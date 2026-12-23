@@ -6,6 +6,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use akiba_core::Connection;
 use akiba_core::events::{Command, UserError};
 use akiba_core::runtime::{OpenProfile, Runtime, RuntimeHandle};
 use akiba_messages::clock::SystemClock;
@@ -27,7 +28,8 @@ pub enum Request {
         password: Zeroizing<String>,
     },
     Unlock(Zeroizing<String>),
-    UseBridges(Option<BridgeConfig>),
+    /// How to reach Tor: the first answer, another try, or a change once connected.
+    Connect(Connection),
     /// For the core, once it runs.
     Core(Command),
 }
@@ -38,7 +40,7 @@ impl fmt::Debug for Request {
         match self {
             Request::Create { nick, .. } => write!(f, "Create({nick}, ..)"),
             Request::Unlock(_) => f.write_str("Unlock(..)"),
-            Request::UseBridges(config) => write!(f, "UseBridges({config:?})"),
+            Request::Connect(connection) => write!(f, "Connect({connection:?})"),
             Request::Core(command) => write!(f, "Core({command:?})"),
         }
     }
@@ -82,8 +84,12 @@ pub async fn run(
     let Some(profile) = open_profile(&dir, &mut requests, &show).await else {
         return;
     };
+    let Some(connection) = ask_connection(&profile, &mut requests, &show).await else {
+        return;
+    };
     show(Update::Ask(Screen::Tor));
-    let Some(transport) = start_tor(&dir, &profile, &tor, &mut requests, &show).await else {
+    let started = start_tor(&dir, &profile, connection, &tor, &mut requests, &show);
+    let Some(transport) = started.await else {
         return;
     };
     match profile.start(transport, SystemClock::new()) {
@@ -134,7 +140,7 @@ async fn open_profile(
                 .await
             }
             Request::Unlock(password) => slowly(move || Runtime::open(&dir, &password)).await,
-            Request::UseBridges(_) | Request::Core(_) => continue,
+            Request::Connect(_) | Request::Core(_) => continue,
         };
         match opened {
             Ok(profile) => return Some(profile),
@@ -143,28 +149,52 @@ async fn open_profile(
     }
 }
 
-/// With the bridges of the profile. If that fails, only the person decides of
-/// another way, a direct connection above all.
+/// Asked once, at the first start of a profile, before anything reaches the network:
+/// even a first try of a direct connection can show that Tor is used.
+async fn ask_connection(
+    profile: &OpenProfile,
+    requests: &mut Requests,
+    show: &impl Fn(Update),
+) -> Option<Result<Connection, UserError>> {
+    match profile.connection() {
+        Ok(Some(connection)) => return Some(Ok(connection)),
+        // Unreadable: the Tor screen says so, and asks.
+        Err(e) => return Some(Err(e)),
+        Ok(None) => {}
+    }
+    show(Update::Ask(Screen::Connection));
+    loop {
+        if let Request::Connect(chosen) = requests.recv().await? {
+            match profile.set_connection(&chosen) {
+                Ok(()) => return Some(Ok(chosen)),
+                Err(e) => show(Update::Failed(e)),
+            }
+        }
+    }
+}
+
+/// With the choice of the profile. If that fails, only the person decides of another
+/// way, a direct connection above all.
 async fn start_tor<S: StartTor>(
     dir: &Path,
     profile: &OpenProfile,
+    mut connection: Result<Connection, UserError>,
     tor: &S,
     requests: &mut Requests,
     show: &impl Fn(Update),
 ) -> Option<S::Transport> {
-    let mut bridges = profile.bridges();
     loop {
-        let started = match &bridges {
-            Ok(bridges) => tor.start(dir, bridges.as_ref()).await.map_err(Into::into),
+        let started = match &connection {
+            Ok(chosen) => tor.start(dir, chosen.bridges()).await.map_err(Into::into),
             Err(e) => Err(e.clone()),
         };
         match started {
             Ok(transport) => return Some(transport),
             Err(e) => show(Update::TorFailed(e)),
         }
-        bridges = loop {
-            if let Request::UseBridges(chosen) = requests.recv().await? {
-                break profile.set_bridges(chosen.as_ref()).map(|()| chosen);
+        connection = loop {
+            if let Request::Connect(chosen) = requests.recv().await? {
+                break profile.set_connection(&chosen).map(|()| chosen);
             }
         };
     }
@@ -179,7 +209,9 @@ async fn follow(mut core: RuntimeHandle, mut requests: Requests, show: impl Fn(U
             },
             request = requests.recv() => {
                 let command = match request {
-                    Some(Request::UseBridges(bridges)) => Command::UseBridges(bridges),
+                    Some(Request::Connect(connection)) => {
+                        Command::UseBridges(connection.bridges().cloned())
+                    }
                     // The profile is open already.
                     Some(Request::Core(command)) => command,
                     Some(Request::Create { .. } | Request::Unlock(_)) => continue,

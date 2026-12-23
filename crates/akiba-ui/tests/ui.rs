@@ -2,6 +2,7 @@
 
 use std::{cell::RefCell, rc::Rc, time::Duration};
 
+use akiba_core::Connection;
 use akiba_core::events::{
     Command, ContactView, Event, ExchangeId, ExchangeOutcome, MessageState, MessageView, UserError,
 };
@@ -651,7 +652,7 @@ fn pasted_bridges_are_checked_then_used() {
     paste(OBFS4);
     let expected = BridgeConfig::pasted(BridgeKind::Obfs4, OBFS4).unwrap();
     match app.asked().as_slice() {
-        [Request::UseBridges(Some(config))] => assert_eq!(*config, expected),
+        [Request::Connect(Connection::Bridges(config))] => assert_eq!(*config, expected),
         other => panic!("{other:?}"),
     }
     // In use: the offer goes away, and comes back if nothing moves.
@@ -663,7 +664,7 @@ fn pasted_bridges_are_checked_then_used() {
     app.click("Connect without bridges");
     assert!(matches!(
         app.asked().as_slice(),
-        [Request::UseBridges(None)]
+        [Request::Connect(Connection::Direct)]
     ));
 }
 
@@ -700,6 +701,52 @@ fn the_keyboard_reaches_every_bridge_choice() {
     assert!(app.text().contains("Line 1 is not a bridge"));
 }
 
+const EXPLAINED: &str =
+    "Your internet provider can see that you use Tor, not what you do with it. A bridge hides it.";
+
+#[test]
+fn the_connection_screen_works_with_the_keyboard() {
+    let app = App::on(Screen::Connection);
+    let text = app.text();
+    for label in ["How should Akiba reach Tor?", EXPLAINED, "Tor: off"] {
+        assert!(text.contains(label), "{label} missing from:\n{text}");
+    }
+    // No answer by chance: no button has the focus.
+    app.key(Key::Return);
+    app.keys(" ");
+    assert!(app.asked().is_empty());
+    assert!(!app.text().contains("Paste bridges"));
+    // About, in the side column, then the first answer.
+    app.key(Key::Tab);
+    app.key(Key::Tab);
+    app.key(Key::Return);
+    assert!(matches!(
+        app.asked().as_slice(),
+        [Request::Connect(Connection::Direct)]
+    ));
+
+    let app = App::on(Screen::Connection);
+    for _ in 0..3 {
+        app.key(Key::Tab);
+    }
+    app.key(Key::Return);
+    assert!(app.asked().is_empty());
+    // The first kind has the focus, then the field.
+    for _ in 0..3 {
+        app.key(Key::Tab);
+    }
+    app.keys(OBFS4);
+    app.key(Key::Tab);
+    app.key(Key::Return);
+    let expected = BridgeConfig::pasted(BridgeKind::Obfs4, OBFS4).unwrap();
+    match app.asked().as_slice() {
+        [Request::Connect(Connection::Bridges(config))] => assert_eq!(*config, expected),
+        other => panic!("{other:?}"),
+    }
+    // Only bridges, from there.
+    assert!(!app.text().contains("Connect without bridges"));
+}
+
 #[test]
 fn the_main_screen_comes_once_connected() {
     let app = App::on(Screen::Tor);
@@ -723,11 +770,20 @@ fn progress_before_the_profile_is_open_changes_no_screen() {
 
 #[test]
 fn every_screen_fits_the_smallest_window() {
-    for screen in [Screen::Create, Screen::Unlock, Screen::Tor] {
+    for screen in [
+        Screen::Create,
+        Screen::Unlock,
+        Screen::Connection,
+        Screen::Tor,
+    ] {
         let app = App::on(screen);
         let window = app.windows.app.window();
         window.set_size(LogicalSize::new(640.0, 480.0));
-        if screen == Screen::Tor {
+        if screen == Screen::Connection {
+            app.click("Use a bridge");
+            app.click("Snowflake");
+            app.show(Update::Failed(UserError::Storage));
+        } else if screen == Screen::Tor {
             app.show(Update::Event(Event::Bridges(Some(BridgeKind::Snowflake))));
             app.show(Update::TorFailed(UserError::ProfileDamaged));
             app.click("Snowflake");

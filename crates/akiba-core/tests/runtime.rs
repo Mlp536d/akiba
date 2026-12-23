@@ -6,6 +6,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+use akiba_core::Connection;
 use akiba_core::contacts::{Contact, ContactBook, MAX_CONTACTS, OnionKeys};
 use akiba_core::events::{
     Command, ContactView, Event, ExchangeId, ExchangeOutcome, MessageState, MessageView,
@@ -1363,8 +1364,9 @@ async fn chosen_bridges_are_used_at_once_and_at_the_next_start() {
         assert_eq!(transport.bridges(), config);
     }
     let home = node.quit().await;
-    let kept = Runtime::open(&dir, PASSWORD).unwrap().bridges();
-    assert_eq!(kept, Ok(Some(bridges(BridgeKind::Obfs4))));
+    let kept = Runtime::open(&dir, PASSWORD).unwrap().connection();
+    let obfs4 = Connection::Bridges(bridges(BridgeKind::Obfs4));
+    assert_eq!(kept, Ok(Some(obfs4)));
     let mut node = home.start(clock);
     let shown = node.wait("bridges", bridges_shown).await;
     assert_eq!(shown, Some(BridgeKind::Obfs4));
@@ -1387,7 +1389,9 @@ async fn refused_bridges_change_nothing() {
         UserError::Bridge(BridgeError::LyrebirdMissing(_))
     ));
     let _home = node.quit().await;
-    assert_eq!(Runtime::open(&dir, PASSWORD).unwrap().bridges(), Ok(None));
+    // Never asked, and still not answered.
+    let kept = Runtime::open(&dir, PASSWORD).unwrap().connection();
+    assert_eq!(kept, Ok(None));
 }
 
 #[test]
@@ -1409,7 +1413,9 @@ fn bridges_that_cannot_be_read_are_never_taken_for_none() {
             .put(Table::Settings, b"bridges", stored.as_bytes())
             .unwrap();
         drop(store);
-        let read = Runtime::open(home.dir.path(), PASSWORD).unwrap().bridges();
+        let read = Runtime::open(home.dir.path(), PASSWORD)
+            .unwrap()
+            .connection();
         assert_eq!(read, Err(error), "{stored:?}");
     }
 }
@@ -1417,10 +1423,13 @@ fn bridges_that_cannot_be_read_are_never_taken_for_none() {
 #[test]
 fn bridges_can_be_chosen_before_tor_starts() {
     let home = Home::new(MemNetwork::new().transport(), "kenji");
-    let config = Some(bridges(BridgeKind::Snowflake));
     let open = || Runtime::open(home.dir.path(), PASSWORD).unwrap();
-    open().set_bridges(config.as_ref()).unwrap();
-    assert_eq!(open().bridges(), Ok(config));
-    open().set_bridges(None).unwrap();
-    assert_eq!(open().bridges(), Ok(None));
+    assert_eq!(open().connection(), Ok(None));
+    for chosen in [
+        Connection::Bridges(bridges(BridgeKind::Snowflake)),
+        Connection::Direct,
+    ] {
+        open().set_connection(&chosen).unwrap();
+        assert_eq!(open().connection(), Ok(Some(chosen)));
+    }
 }

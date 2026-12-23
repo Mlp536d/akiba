@@ -6,7 +6,7 @@ import { PhrasePanel, PhraseView } from "phrase.slint";
 import { CreateProfileScreen, UnlockScreen } from "profile.slint";
 import { StatusBar } from "status.slint";
 import { AkibaWindow, Theme } from "theme.slint";
-import { BridgeOption, TorScreen } from "tor.slint";
+import { BridgeOption, ConnectionScreen, TorScreen } from "tor.slint";
 
 export { AboutWindow, BridgeOption, PhraseView, TalkView }
 
@@ -15,6 +15,8 @@ export enum Screen {
     none,
     create,
     unlock,
+    // Direct or bridge, asked once before the first connection to Tor.
+    connection,
     tor,
     // The conversations.
     main,
@@ -55,7 +57,7 @@ export component AppWindow inherits AkibaWindow {
     in property <string> service;
     in property <int> peers;
 
-    property <bool> unlocked: root.screen == Screen.tor || root.screen == Screen.main;
+    property <bool> unlocked: root.screen == Screen.connection || root.screen == Screen.tor || root.screen == Screen.main;
 
     // Breakpoints of the mock-up.
     out property <length> side-width: root.width < 900px ? 150px : root.width < 1280px ? 170px : root.width < 1680px ? 200px : 240px;
@@ -143,6 +145,16 @@ export component AppWindow inherits AkibaWindow {
                         busy: root.busy;
                         unlock(password) => { root.unlock(password) }
                     }
+                    if root.screen == Screen.connection: ConnectionScreen {
+                        x: 24px;
+                        y: 16px;
+                        width: content.column;
+                        notice: root.notice;
+                        options: root.bridge-options;
+                        use-builtin(kind) => { root.use-builtin-bridges(kind); }
+                        use-pasted(kind, text) => { root.use-pasted-bridges(kind, text); }
+                        use-none => { root.use-no-bridges(); }
+                    }
                     if root.screen == Screen.tor: TorScreen {
                         x: 24px;
                         y: 16px;
@@ -213,7 +225,7 @@ export component AppWindow inherits AkibaWindow {
             background: Theme.line;
         }
         StatusBar {
-            tor: !root.unlocked || root.tor-failed ? "off" : root.tor-percent == 100 ? "connected" : root.tor-percent + " %";
+            tor: !root.unlocked || root.tor-failed || root.screen == Screen.connection ? "off" : root.tor-percent == 100 ? "connected" : root.tor-percent + " %";
             service: root.service;
             peers: root.peers;
             unlocked: root.unlocked;

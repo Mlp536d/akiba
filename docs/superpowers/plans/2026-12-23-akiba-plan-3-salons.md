@@ -112,7 +112,7 @@ Nouvelles tables (`akiba_store::record::Table`) : `Rooms = 11`, `RoomChain = 12`
 - Textes de l'écran : titre `How should Akiba reach Tor?`, boutons `Connect directly` et `Use a bridge`, explication `Your internet provider can see that you use Tor, not what you do with it. A bridge hides it.` Aucun bouton présélectionné.
 - Un profil déjà créé n'a pas de réponse enregistrée : la question lui est posée une fois.
 
-- [ ] **Étape 1 : tests**
+- [x] **Étape 1 : tests**
 
 ```rust
 #[tokio::test] async fn nothing_starts_before_the_first_choice() // StartTor fake: 0 call until Request::Connect
@@ -123,10 +123,14 @@ Nouvelles tables (`akiba_store::record::Table`) : `Rooms = 11`, `RoomChain = 12`
 #[test] fn the_connection_screen_works_with_the_keyboard()
 ```
 
-- [ ] **Étape 2 : lancer** `cargo test -q --locked -p akiba-core settings; cargo test -q --locked -p akiba-ui --test flow`. Attendu : échec de compilation.
-- [ ] **Étape 3 : implémenter.** Retirer la « Limite connue » correspondante de `docs/securite.md`.
-- [ ] **Étape 4 : vérifier** les deux crates, `cargo clippy -q --all-targets --locked -- -D warnings`, `cargo fmt --check`.
-- [ ] **Étape 5 : commit** `git commit -m "feat(ui): ask before the first Tor connection"`
+- [x] **Étape 2 : lancer** `cargo test -q --locked -p akiba-core settings; cargo test -q --locked -p akiba-ui --test flow`. Attendu : échec de compilation.
+- [x] **Étape 3 : implémenter.** Retirer la « Limite connue » correspondante de `docs/securite.md`.
+- [x] **Étape 4 : vérifier** les deux crates, `cargo clippy -q --all-targets --locked -- -D warnings`, `cargo fmt --check`.
+- [x] **Étape 5 : commit** `git commit -m "feat(ui): ask before the first Tor connection"`
+- **Écarts à l'exécution (23/12/2026)** :
+  - `Request::Connect(Connection)` remplace `Request::UseBridges` partout (premier choix, nouvel essai, changement en marche) ; côté cœur, `Command::UseBridges` reste.
+  - La réponse vit dans l'enregistrement `bridges` du plan 2 : `direct`, ou les ponts comme avant. Un seul enregistrement, donc un changement d'un coup ; son absence veut dire « jamais demandé ».
+  - Tests en plus : `a_refused_first_choice_stays_unanswered`, `closing_before_the_choice_starts_nothing_and_asks_again`.
 
 ### Task 2: Protocole version 2, session morte remarquée
 

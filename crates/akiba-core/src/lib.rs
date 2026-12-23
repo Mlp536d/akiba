@@ -15,6 +15,8 @@ pub mod runtime;
 pub mod session;
 mod settings;
 
+pub use settings::Connection;
+
 use hkdf::Hkdf;
 use sha2::Sha256;
 use zeroize::Zeroizing;

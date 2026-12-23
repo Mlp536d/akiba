@@ -50,7 +50,7 @@ use crate::session::{
     Admission, AuthStep, ClientAuth, DmSession, Env, RATE_PERIOD, ServerAuth, SessionError,
     SessionOut, SessionRegistry,
 };
-use crate::settings::{change_bridges, load_bridges, save_bridges};
+use crate::settings::{self, change_connection, load_connection, save_connection};
 
 /// Drives the sessions, the deadlines and the calls.
 const TICK: Duration = Duration::from_secs(1);
@@ -124,14 +124,15 @@ pub struct OpenProfile {
 }
 
 impl OpenProfile {
-    /// The bridges to start the transport with. On error, ask the person: never
-    /// connect directly.
-    pub fn bridges(&self) -> Result<Option<BridgeConfig>, UserError> {
-        load_bridges(&self.store)
+    /// How to start the transport; `None` when the person was never asked, and then
+    /// nothing may start before they answer. On error, ask the person: never connect
+    /// directly.
+    pub fn connection(&self) -> Result<Option<settings::Connection>, UserError> {
+        load_connection(&self.store)
     }
 
-    pub fn set_bridges(&self, bridges: Option<&BridgeConfig>) -> Result<(), UserError> {
-        save_bridges(&self.store, bridges)
+    pub fn set_connection(&self, connection: &settings::Connection) -> Result<(), UserError> {
+        save_connection(&self.store, connection)
     }
 
     /// Goes online. To call within a Tokio runtime.
@@ -151,7 +152,9 @@ impl OpenProfile {
         phrase_kdf: KdfParams,
     ) -> Result<RuntimeHandle, UserError> {
         Handle::try_current().map_err(|_| UserError::Internal)?;
-        let bridges = self.bridges()?.map(|config| config.kind());
+        let connection = self.connection()?;
+        let bridges = connection.as_ref().and_then(settings::Connection::bridges);
+        let bridges = bridges.map(BridgeConfig::kind);
         let OpenProfile { store, profile } = self;
         let book = ContactBook::load(&store)?;
         let keys = OnionKeys::load_or_create(&store)?;
@@ -567,9 +570,10 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
             }
             Command::RemoveContact(id) => self.remove_contact(&id)?,
             Command::UseBridges(bridges) => {
-                let bridges = bridges.as_ref();
+                let connection = settings::Connection::from_bridges(bridges);
+                let bridges = connection.bridges();
                 let apply = || Ok(self.transport.set_bridges(bridges)?);
-                change_bridges(&self.local.store, bridges, apply)?;
+                change_connection(&self.local.store, &connection, apply)?;
                 self.out
                     .push_back(Event::Bridges(bridges.map(BridgeConfig::kind)));
             }

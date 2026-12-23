@@ -25,6 +25,7 @@ Chaque membre est joignable par un service onion, ce qui suppose de **l'héberge
 - **Ponts** : arti lance lyrebird (Go, livré avec l'app, à côté de l'exécutable) pour obfs4, Snowflake et WebTunnel, uniquement si l'utilisateur active les ponts.
   - Ponts intégrés à l'app ou collés par l'utilisateur. Pas de récupération automatique (Moat) dans le MVP.
   - Si lyrebird manque, l'app le dit clairement au lieu de laisser arti bloqué à 0 %. Au spike, sans lyrebird, arti ne s'est pas rabattu sur une connexion directe (un essai de 60 s, resté bloqué à 0 %) ; à revérifier avec lyrebird, en contrôlant que les connexions ne vont qu'aux adresses IP des ponts.
+  - **Demander d'abord** (décision du porteur, 23/12/2026) : au premier lancement, l'app demande « direct ou pont » avant toute connexion à Tor, et garde la réponse dans le profil. Avant, elle essayait d'abord Tor directement, ce que le fournisseur d'accès pouvait voir.
   - **Jamais de repli direct** : avec des ponts, l'app ne joint aucun relais directement, dès la première connexion. Si les ponts gardés dans le profil sont illisibles ou si lyrebird manque, elle le dit et attend un choix.
   - Les ponts se changent pendant que Tor tourne, sans fermer le profil. Une seule sorte à la fois : une ligne d'une autre sorte est refusée, sinon l'avertissement affiché serait faux.
   - Le choix est gardé chiffré dans le profil. Mais arti écrit en clair, dans `<profil>/tor/`, l'adresse des ponts utilisés, comme celle de ses gardes : la saisie du disque les montre.

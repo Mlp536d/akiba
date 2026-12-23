@@ -73,6 +73,49 @@ component BridgeChoice inherits VerticalLayout {
     }
 }
 
+// The first start of a profile: nothing reaches the network before the answer. No
+// button has the focus, so that no key answers by chance.
+export component ConnectionScreen inherits VerticalLayout {
+    in property <string> notice;
+    in property <[BridgeOption]> options;
+    callback use-builtin(int);
+    callback use-pasted(int, string);
+    callback use-none;
+
+    property <bool> bridge;
+
+    spacing: 12px;
+    alignment: start;
+
+    Heading { text: "How should Akiba reach Tor?"; }
+    Paragraph {
+        text: "Your internet provider can see that you use Tor, not what you do with it. A bridge hides it.";
+    }
+    HorizontalLayout {
+        alignment: start;
+        spacing: 8px;
+        Btn {
+            text: "Connect directly";
+            framed: true;
+            clicked => { root.use-none(); }
+        }
+        Btn {
+            text: "Use a bridge";
+            framed: true;
+            clicked => { root.bridge = true; }
+        }
+    }
+    Notice { text: root.notice; }
+    if root.bridge: BridgeChoice {
+        title: "Which bridge?";
+        options: root.options;
+        direct: false;
+        use-builtin(kind) => { root.use-builtin(kind); }
+        use-pasted(kind, text) => { root.use-pasted(kind, text); }
+        use-none => { root.use-none(); }
+    }
+}
+
 export component TorScreen inherits VerticalLayout {
     in property <int> percent;
     // Tor could not even start: see the notice.

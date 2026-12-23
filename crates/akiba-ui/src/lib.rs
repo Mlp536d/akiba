@@ -7,6 +7,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
 
+use akiba_core::Connection;
 use akiba_messages::clock::Clock;
 use akiba_proto::identity::Nick;
 use akiba_tor::problems::TorProblems;
@@ -266,7 +267,7 @@ fn wire_bridges(app: &AppWindow, ask: Rc<dyn Fn(Request)>) {
         match BridgeConfig::pasted(*kind, &text) {
             Ok(config) => {
                 app.set_notice("".into());
-                asked(Request::UseBridges(Some(config)));
+                asked(Request::Connect(Connection::Bridges(config)));
             }
             Err(e) => app.set_notice(bridge::sentence(&e.to_string()).into()),
         }
@@ -274,8 +275,8 @@ fn wire_bridges(app: &AppWindow, ask: Rc<dyn Fn(Request)>) {
     let asked = ask.clone();
     app.on_use_builtin_bridges(move |index| {
         if let Some(config) = kind(index).copied().and_then(BridgeConfig::builtin) {
-            asked(Request::UseBridges(Some(config)));
+            asked(Request::Connect(Connection::Bridges(config)));
         }
     });
-    app.on_use_no_bridges(move || ask(Request::UseBridges(None)));
+    app.on_use_no_bridges(move || ask(Request::Connect(Connection::Direct)));
 }
