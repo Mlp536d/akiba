@@ -32,6 +32,6 @@ Une adresse onion unique et durable permettrait à n'importe qui de suivre sa pr
 - Le nombre de clés autorisées par service privé est plafonné à 150 par l'application, clé de la sonde comprise : 149 contacts au plus. L'ajout suivant est refusé avant d'atteindre arti (`AuthorizedClients`). Au-delà, l'utilisateur ouvre un deuxième service privé.
 - Dans la bibliothèque arti-client 0.49.0, la « restricted discovery » reste derrière une fonctionnalité expérimentale : un test du transport vérifie, à chaque montée de version d'arti, la publication avec 150 clés et le refus d'un client sans clé.
 - L'application sait si son service privé est joignable en s'y connectant elle-même par Tor (sonde), jamais en lisant l'état d'arti : un essai isolé de 20 s, toutes les 15 s jusqu'au premier succès, puis toutes les 5 minutes. Après 3 échecs de suite, le service est déclaré injoignable et la sonde revient à 15 s.
-- L'échec silencieux d'arti (descripteur trop grand ou refusé) doit aussi être relevé dans son journal par la couche `problems` du transport arti (plan 2, tâche 12, à faire).
+- L'échec silencieux d'arti (descripteur trop grand ou refusé) doit aussi être relevé dans son journal par la couche `problems` du transport arti (`akiba_tor::problems`).
 - Un test vérifie que l'adresse publique change à chaque session.
 - Les nœuds d'amorçage du lobby utilisent un service public durable, avec les vanguards en mode « full ».

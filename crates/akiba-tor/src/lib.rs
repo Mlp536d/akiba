@@ -6,13 +6,16 @@
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
 )]
 
+mod arti;
 mod authz;
 mod keys;
 pub mod mem;
+pub mod problems;
 mod reach;
 mod retry;
 mod transport;
 
+pub use arti::{ArtiService, ArtiStream, ArtiTransport};
 pub use authz::{AuthorizedClients, AuthzError, ClientLabel, MAX_AUTHORIZED_CLIENTS};
 pub use keys::{
     AddressError, ClientAuthPublic, ClientAuthSecret, IsolationToken, OnionAddress, OnionIdentity,

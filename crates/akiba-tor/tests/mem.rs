@@ -3,6 +3,7 @@ use std::time::Duration;
 use akiba_tor::mem::MemNetwork;
 use akiba_tor::{
     ClientAuthSecret, ConnectError, IsolationToken, OnionIdentity, OnionService, Transport,
+    TransportError,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -78,14 +79,17 @@ async fn restricted_service_refuses_unauthorized_clients() {
             .await,
         Err(ConnectError::AuthRequired)
     ));
-    // Unrestricted: anyone.
-    service.set_authorized(None).unwrap();
-    assert!(
+    // A restricted service never opens to everyone.
+    assert!(matches!(
+        service.set_authorized(None),
+        Err(TransportError::Config(_))
+    ));
+    assert!(matches!(
         stranger
             .connect_once(&address, IsolationToken::fresh(), T)
-            .await
-            .is_ok()
-    );
+            .await,
+        Err(ConnectError::AuthRequired)
+    ));
 }
 
 #[tokio::test]

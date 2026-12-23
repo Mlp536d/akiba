@@ -79,7 +79,8 @@ pub trait OnionService: Send + 'static {
 
     fn address(&self) -> OnionAddress;
 
-    /// Replaces the authorized client keys of the running service.
+    /// Replaces the authorized client keys of the running service. One launched
+    /// restricted stays so, one launched open too: the other is an error.
     fn set_authorized(&self, keys: Option<&[ClientAuthPublic]>) -> Result<(), TransportError>;
 
     /// The next incoming stream; `None` once the service has stopped. Must be

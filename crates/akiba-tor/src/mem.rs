@@ -245,6 +245,11 @@ impl OnionService for MemService {
             .get_mut(&self.address)
             .filter(|entry| entry.id == self.id)
             .ok_or_else(|| TransportError::Launch("service stopped".into()))?;
+        if keys.is_some() != entry.authorized.is_some() {
+            return Err(TransportError::Config(
+                "a service stays open or restricted".into(),
+            ));
+        }
         entry.authorized = keys.map(<[_]>::to_vec);
         Ok(())
     }

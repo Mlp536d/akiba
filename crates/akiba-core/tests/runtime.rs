@@ -28,8 +28,8 @@ use akiba_store::record::Table;
 use akiba_store::store::EncryptedStore;
 use akiba_tor::mem::{MemNetwork, MemTransport};
 use akiba_tor::{
-    ClientAuthPublic, ClientAuthSecret, IsolationToken, OnionAddress, OnionService, Reachability,
-    Transport,
+    ArtiTransport, ClientAuthPublic, ClientAuthSecret, IsolationToken, OnionAddress, OnionService,
+    Reachability, Transport,
 };
 use tempfile::TempDir;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -513,18 +513,21 @@ async fn no_message_text_or_phrase_in_logs() {
     assert!(leaked.count() < 3);
 }
 
-/// Task 12 brings the transport; everything else is ready.
-#[tokio::test]
+/// `cargo test -p akiba-core --test runtime -- --ignored --nocapture`.
+#[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs the Tor network"]
 async fn two_runtimes_over_real_tor() {
-    fn transport() -> MemTransport {
-        unimplemented!("ArtiTransport comes with task 12")
-    }
+    let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
     let clock = akiba_messages::clock::SystemClock::new();
-    let mut kenji = Home::new(transport(), "kenji").start(clock);
-    let mut lina = Home::new(transport(), "lina").start(clock);
+    let start = std::time::Instant::now();
+    let [kenji, lina] = [&dirs[0], &dirs[1]].map(|dir| ArtiTransport::start(dir.path()));
+    let (kenji, lina) = (kenji.await.unwrap(), lina.await.unwrap());
+    let mut kenji = Home::new(kenji, "kenji").start(clock);
+    let mut lina = Home::new(lina, "lina").start(clock);
     befriend(&mut kenji, &mut lina).await;
+    println!("contacts after {:?}", start.elapsed());
     one_message_each_way(&mut kenji, &mut lina).await;
+    println!("messages after {:?}", start.elapsed());
 }
 
 // The phrase exchange.

@@ -1,0 +1,35 @@
+# Tests on the real Tor network, started by hand: they depend on the network's
+# mood, so they never block a change.
+name: Tor
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  tor:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Transport
+        run: cargo test --locked -p akiba-tor --test arti -- --ignored --test-threads 1 --nocapture
+      - name: Two runtimes
+        if: ${{ !cancelled() }}
+        run: cargo test --locked -p akiba-core --test runtime -- --ignored --test-threads 1 --nocapture
