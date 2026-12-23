@@ -19,4 +19,4 @@ pub use keys::{
 };
 pub use reach::{Reachability, ReachabilityProbe, probe_once};
 pub use retry::{RetryPolicy, connect_with_retry};
-pub use transport::{ConnectError, OnionService, Transport, TransportError};
+pub use transport::{BootstrapProgress, ConnectError, OnionService, Transport, TransportError};

@@ -314,3 +314,26 @@ fn permanent_log_reports_swapped_records_as_damaged() {
         Err(PermanentError::Damaged)
     ));
 }
+
+#[test]
+fn read_last_returns_the_end_of_the_log_in_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = EncryptedStore::create(dir.path(), b"correct horse", FAST).unwrap();
+    let log = PermanentLog::new(&store);
+    assert!(log.read_last(&ROOM, 2).unwrap().is_empty());
+    for text in ["one", "two", "three"] {
+        log.append(&say(1, ROOM, MessageMode::Permanent, text))
+            .unwrap();
+    }
+    let seqs = |limit| -> Vec<u64> {
+        let entries = log.read_last(&ROOM, limit).unwrap();
+        entries
+            .iter()
+            .map(|e| match e {
+                StoredEntry::Message { seq, .. } | StoredEntry::Deleted { seq, .. } => *seq,
+            })
+            .collect()
+    };
+    assert_eq!(seqs(2), [1, 2]);
+    assert_eq!(seqs(10), [0, 1, 2]);
+}

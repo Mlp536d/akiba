@@ -83,7 +83,7 @@ impl Phrase {
     }
 
     /// The words in lowercase, one space between them.
-    fn canonical(&self) -> Zeroizing<String> {
+    pub(crate) fn canonical(&self) -> Zeroizing<String> {
         // Full capacity at once: growing would leave unwiped copies behind.
         let mut text = Zeroizing::new(String::with_capacity(MAX_PHRASE_LEN));
         // Writing to a String cannot fail.

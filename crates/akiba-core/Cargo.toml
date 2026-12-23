@@ -21,10 +21,11 @@ postcard = { version = "1.2.0", default-features = false, features = ["alloc"] }
 serde = "1.0.230"
 sha2 = { version = "0.11.3", features = ["zeroize"] }
 thiserror = "2.0.21"
-tokio = { version = "1.54.2", features = ["io-util"] }
+tokio = { version = "1.54.2", features = ["io-util", "macros", "rt", "sync", "time"] }
+tracing = { version = "0.1.45", default-features = false, features = ["std"] }
 zeroize = "1.9.2"
 
 [dev-dependencies]
 akiba-mls = { path = "../akiba-mls", features = ["test-hooks"] }
 tempfile = "3.27.0"
-tokio = { version = "1.54.2", features = ["io-util", "macros", "rt"] }
+tokio = { version = "1.54.2", features = ["io-util", "macros", "rt", "sync", "test-util", "time"] }

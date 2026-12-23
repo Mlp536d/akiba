@@ -75,7 +75,7 @@ L'interface native (Slint, ADR 0007) supprime la surface « webview » de la ver
   4. engagement puis révélation : celui qui rejoint envoie d'abord l'empreinte de son nonce, de son KeyPackage et de son pseudo, et ne les révèle qu'après avoir reçu le nonce de l'autre. Quelqu'un qui connaît la phrase et s'intercale doit donc fixer ses valeurs avant de connaître les codes : une chance sur 100 millions par échange ;
   5. les deux écrans affichent un code de vérification de 8 chiffres à comparer. Il couvre les identités, les pseudos, les nonces et le KeyPackage, vérifié avant l'affichage ;
   6. **les deux personnes confirment.** Celle qui a émis la phrase crée alors le groupe MLS ; l'autre ne l'ouvre qu'après sa propre confirmation. Les adresses des services privés et les clés d'accès ne circulent que dans ce groupe. Si l'une refuse, aucun contact n'est créé ;
-  7. la phrase est à usage unique, expire (1 h) et peut être annulée. Un échange commencé la consomme, même s'il échoue : pas de nouvel essai avec la même phrase.
+  7. la phrase est à usage unique, expire (1 h) et peut être annulée. Un échange commencé la consomme, même s'il échoue : pas de nouvel essai avec la même phrase. Sans réponse, il s'arrête : une minute pour arriver aux codes, puis dix minutes pour les comparer.
 
   Le pseudo et l'empreinte de l'autre s'affichent avec le code : si la phrase a été transmise à une troisième personne, les codes concordent, et seul ce nom la trahit.
 

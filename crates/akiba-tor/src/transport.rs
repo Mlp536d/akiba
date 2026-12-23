@@ -4,6 +4,7 @@ use std::future::Future;
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::watch;
 
 use crate::keys::{
     ClientAuthPublic, ClientAuthSecret, IsolationToken, OnionAddress, OnionIdentity,
@@ -32,9 +33,21 @@ pub enum TransportError {
     Config(String),
 }
 
+/// How far the connection to the Tor network has come.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BootstrapProgress {
+    /// 100 once connected.
+    pub percent: u8,
+    /// Why it does not advance, when known.
+    pub blocked: Option<String>,
+}
+
 pub trait Transport: Send + Sync + 'static {
     type Stream: AsyncRead + AsyncWrite + Unpin + Send + 'static;
     type Service: OnionService<Stream = Self::Stream>;
+
+    /// The current progress, then every change.
+    fn progress(&self) -> watch::Receiver<BootstrapProgress>;
 
     /// One connection attempt in the isolation group `isolation`, cut at `timeout`.
     fn connect_once(
@@ -69,6 +82,7 @@ pub trait OnionService: Send + 'static {
     /// Replaces the authorized client keys of the running service.
     fn set_authorized(&self, keys: Option<&[ClientAuthPublic]>) -> Result<(), TransportError>;
 
-    /// The next incoming stream; `None` once the service has stopped.
+    /// The next incoming stream; `None` once the service has stopped. Must be
+    /// cancel-safe: dropping the future before it completes loses no stream.
     fn accept(&mut self) -> impl Future<Output = Option<Self::Stream>> + Send;
 }

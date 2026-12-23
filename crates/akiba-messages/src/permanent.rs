@@ -244,17 +244,31 @@ impl<'a> PermanentLog<'a> {
         self.store.update(|txn| append_in(txn, msg))
     }
 
+    /// The next sequence number of `room`: how many entries it has.
+    fn next(&self, room: &RoomId) -> Result<u64, PermanentError> {
+        match self.store.get(Table::RoomLogs, &room.0)? {
+            None => Ok(0),
+            Some(bytes) => parse_counter(&bytes),
+        }
+    }
+
+    /// The last `limit` entries, oldest first.
+    pub fn read_last(
+        &self,
+        room: &RoomId,
+        limit: usize,
+    ) -> Result<Vec<StoredEntry>, PermanentError> {
+        let from = self.next(room)?.saturating_sub(limit as u64);
+        self.read(room, from, limit)
+    }
+
     pub fn read(
         &self,
         room: &RoomId,
         from_seq: u64,
         limit: usize,
     ) -> Result<Vec<StoredEntry>, PermanentError> {
-        let next = match self.store.get(Table::RoomLogs, &room.0)? {
-            None => 0,
-            Some(bytes) => parse_counter(&bytes)?,
-        };
-        let end = from_seq.saturating_add(limit as u64).min(next);
+        let end = from_seq.saturating_add(limit as u64).min(self.next(room)?);
         let mut entries = Vec::new();
         for seq in from_seq..end {
             let value = self

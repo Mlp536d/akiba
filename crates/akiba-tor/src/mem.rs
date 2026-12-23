@@ -7,12 +7,12 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use tokio::io::DuplexStream;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use crate::keys::{
     ClientAuthPublic, ClientAuthSecret, IsolationToken, OnionAddress, OnionIdentity,
 };
-use crate::transport::{ConnectError, OnionService, Transport, TransportError};
+use crate::transport::{BootstrapProgress, ConnectError, OnionService, Transport, TransportError};
 
 /// Buffer of each in-memory stream.
 const STREAM_BUFFER: usize = 64 * 1024;
@@ -149,6 +149,15 @@ impl MemTransport {
 impl Transport for MemTransport {
     type Stream = DuplexStream;
     type Service = MemService;
+
+    /// Always connected.
+    fn progress(&self) -> watch::Receiver<BootstrapProgress> {
+        let connected = BootstrapProgress {
+            percent: 100,
+            blocked: None,
+        };
+        watch::channel(connected).1
+    }
 
     fn connect_once(
         &self,
