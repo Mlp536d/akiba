@@ -1,0 +1,35 @@
+import { Theme } from "theme.slint";
+
+component StatusText inherits Text {
+    font-size: 12px;
+    color: Theme.dim;
+}
+
+// The bar at the bottom of the window.
+export component StatusBar inherits Rectangle {
+    in property <string> tor;
+    // Whether contacts can reach this person, and why not.
+    in property <string> service;
+    // Open sessions.
+    in property <int> peers;
+    in property <bool> unlocked;
+
+    vertical-stretch: 0;
+    background: Theme.side-bg;
+    accessible-role: content-info;
+    accessible-label: "Status";
+    HorizontalLayout {
+        padding: 4px;
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 18px;
+        StatusText { text: "Tor: " + root.tor; }
+        if root.unlocked: StatusText {
+            text: "Onion service: " + root.service;
+            overflow: elide;
+        }
+        if root.unlocked: StatusText { text: "Peers: " + root.peers; }
+        StatusText { text: "Profile: " + (root.unlocked ? "unlocked" : "locked"); }
+        Rectangle { horizontal-stretch: 1; }
+    }
+}

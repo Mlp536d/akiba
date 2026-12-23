@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use akiba_core::events::{Event, UserError};
+use akiba_core::events::{Command, Event, UserError};
 use akiba_core::runtime::Runtime;
 use akiba_proto::identity::Nick;
 use akiba_tor::mem::{MemNetwork, MemTransport};
@@ -215,4 +215,18 @@ async fn saved_bridges_that_fail_never_become_a_direct_connection() {
     app.close().await;
     let kept = Runtime::open(home.path(), PASSWORD).unwrap().bridges();
     assert_eq!(kept, Ok(None));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn commands_reach_the_core() {
+    let home = tempfile::tempdir().unwrap();
+    Runtime::create_profile(home.path(), nick(), PASSWORD).unwrap();
+    let mut app = App::new(home.path());
+    app.expect_ask(Screen::Unlock).await;
+    app.unlock(PASSWORD);
+    app.connected().await;
+    app.ask(Request::Core(Command::SetNick(Nick::parse("sam").unwrap())));
+    let told = |u: &Update| matches!(u, Update::Event(Event::Nick(n)) if n.as_str() == "sam");
+    app.wait("nickname", told).await;
+    app.close().await;
 }

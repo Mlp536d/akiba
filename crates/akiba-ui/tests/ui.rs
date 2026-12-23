@@ -2,15 +2,28 @@
 
 use std::{cell::RefCell, rc::Rc, time::Duration};
 
-use akiba_core::events::{Event, UserError};
-use akiba_tor::{BootstrapProgress, BridgeConfig, BridgeError, BridgeKind};
-use akiba_ui::bridge::{self, Update};
+use akiba_core::events::{
+    Command, ContactView, Event, ExchangeId, ExchangeOutcome, MessageState, MessageView, UserError,
+};
+use akiba_core::handshake::InviteId;
+use akiba_core::phrase::VerificationCode;
+use akiba_messages::clock::{Clock, ManualClock};
+use akiba_proto::identity::{Identity, Nick, PublicIdentity};
+use akiba_proto::message::{Body, MessageId, MessageKey, MessageMode, RoomId, Timestamp};
+use akiba_proto::phrase::AbortReason;
+use akiba_tor::{BootstrapProgress, BridgeConfig, BridgeError, BridgeKind, Reachability};
+use akiba_ui::bridge::{Update, service_text};
+use akiba_ui::commands::{ParsedInput, parse};
 use akiba_ui::flow::Request;
-use akiba_ui::{AboutWindow, AppWindow, Screen, Windows};
+use akiba_ui::{AboutWindow, AppWindow, PhraseView, Screen, Windows};
 use akiba_ui_generated::{BareAbout, MonoProbe, TextProbe};
-use i_slint_backend_testing::{ElementHandle, ElementRoot, TestingBackend, TestingBackendOptions};
+use i_slint_backend_testing::{
+    AccessibleRole, ElementHandle, ElementRoot, TestingBackend, TestingBackendOptions,
+};
 use slint::platform::{Key, PointerEventButton, WindowEvent};
-use slint::{ComponentHandle, LogicalSize, SharedString};
+use slint::{ComponentHandle, LogicalSize, Model, SharedString};
+
+const START: u64 = 1_800_000_000_000;
 
 /// Installs the testing backend and returns the last URL the interface asked to open.
 fn init() -> Rc<RefCell<Option<SharedString>>> {
@@ -32,6 +45,7 @@ fn backend() -> TestingBackend {
 struct App {
     windows: Windows,
     asked: Rc<RefCell<Vec<Request>>>,
+    clock: ManualClock,
 }
 
 impl App {
@@ -40,14 +54,20 @@ impl App {
         let _ = slint::platform::set_platform(Box::new(backend()));
         let asked = Rc::<RefCell<Vec<Request>>>::default();
         let requests = asked.clone();
-        let windows = Windows::new(move |request| requests.borrow_mut().push(request)).unwrap();
-        bridge::show(&Update::Ask(screen), &windows.app);
+        let clock = ManualClock::new(Timestamp(START));
+        let ask = move |request| requests.borrow_mut().push(request);
+        let windows = Windows::new(ask, clock.clone(), None).unwrap();
+        windows.show(Update::Ask(screen));
         windows.app.show().unwrap();
-        App { windows, asked }
+        App {
+            windows,
+            asked,
+            clock,
+        }
     }
 
     fn show(&self, update: Update) {
-        bridge::show(&update, &self.windows.app);
+        self.windows.show(update);
         wait(0);
     }
 
@@ -214,7 +234,8 @@ fn about_click_never_opens_a_url() {
 #[test]
 fn about_opens_from_the_main_window_and_escape_closes_it() {
     init();
-    let windows = Windows::new(|_| {}).unwrap();
+    let clock = ManualClock::new(Timestamp(START));
+    let windows = Windows::new(|_| {}, clock, None).unwrap();
     windows.app.show().unwrap();
     assert!(!windows.about.window().is_visible());
     ElementHandle::find_by_accessible_label(&windows.app, "About")
@@ -236,6 +257,27 @@ fn message_text_is_drawn_raw() {
         let message = draw(&probe, MESSAGE, text).span();
         assert!(plain > 0, "{text}: nothing drawn");
         assert!(message.abs_diff(plain) <= 1, "{text}: {message} {plain}");
+    }
+}
+
+#[test]
+fn no_ligature_changes_what_a_message_says() {
+    init();
+    let probe = TextProbe::new().unwrap();
+    probe.show().unwrap();
+    // JetBrains Mono draws "!=" as one sign, "->" as an arrow.
+    for text in ["->", "!=", "</", "://", "=>", "www", "--"] {
+        for kind in [PLAIN, MESSAGE, PLAIN_ITALIC, ACTION] {
+            let whole = draw(&probe, kind, text);
+            let mut apart = vec![false; whole.lit.len()];
+            for (i, c) in text.chars().enumerate() {
+                let alone = format!("{}{c}", "\u{a0}".repeat(i));
+                for (all, lit) in apart.iter_mut().zip(draw(&probe, kind, &alone).lit) {
+                    *all |= lit;
+                }
+            }
+            assert!(whole.lit == apart, "{text:?}, kind {kind}");
+        }
     }
 }
 
@@ -715,4 +757,1063 @@ fn closing_the_main_window_closes_about_too() {
     window.dispatch_event(WindowEvent::CloseRequested);
     assert!(!window.is_visible());
     assert!(!app.windows.about.window().is_visible());
+}
+
+// The main screen.
+
+const HOUR: u64 = 60 * 60;
+
+/// Someone else, as the core describes them.
+struct Person {
+    id: PublicIdentity,
+    room: RoomId,
+}
+
+impl Person {
+    fn new(me: &PublicIdentity) -> Person {
+        let id = Identity::generate().public();
+        let room = RoomId::direct(me, &id);
+        Person { id, room }
+    }
+
+    fn view(&self, name: &str, online: bool) -> ContactView {
+        ContactView {
+            identity: self.id,
+            local_name: nick(name),
+            room: self.room,
+            fingerprint: self.id.fingerprint(),
+            online,
+        }
+    }
+
+    fn key(&self) -> String {
+        self.id.fingerprint().to_string()
+    }
+}
+
+fn nick(name: &str) -> Nick {
+    Nick::parse(name).unwrap()
+}
+
+/// kenji's window, connected, with these contacts.
+struct Main {
+    app: App,
+    me: PublicIdentity,
+    people: Vec<Person>,
+}
+
+impl Main {
+    fn with(names: &[&str]) -> Main {
+        let app = App::on(Screen::Tor);
+        app.windows
+            .app
+            .window()
+            .set_size(LogicalSize::new(1000.0, 600.0));
+        app.tor(100, None);
+        let me = Identity::generate().public();
+        let people: Vec<Person> = names.iter().map(|_| Person::new(&me)).collect();
+        let main = Main { app, me, people };
+        let named = main.people.iter().zip(names);
+        main.event(Event::Contacts(
+            named.map(|(p, name)| p.view(name, false)).collect(),
+        ));
+        main.event(Event::Nick(nick("kenji")));
+        main
+    }
+
+    fn event(&self, event: Event) {
+        self.app.show(Update::Event(event));
+    }
+
+    /// Time passes, for the clock and for the timers.
+    fn pass(&self, seconds: u64) {
+        self.app.clock.advance(Duration::from_secs(seconds));
+        wait(1);
+    }
+
+    fn message(
+        &self,
+        with: usize,
+        mode: MessageMode,
+        state: MessageState,
+        body: Body,
+    ) -> MessageKey {
+        let person = &self.people[with];
+        let author = match state {
+            MessageState::Received => person.id,
+            _ => self.me,
+        };
+        let key = MessageKey {
+            author,
+            id: MessageId::random(),
+        };
+        self.event(Event::Message(MessageView {
+            key,
+            room: person.room,
+            author,
+            sent_at: self.app.clock.wall(),
+            mode,
+            body,
+            state,
+        }));
+        key
+    }
+
+    fn received(&self, from: usize, text: &str) -> MessageKey {
+        let body = Body::Text(text.into());
+        self.message(from, MessageMode::Ephemeral, MessageState::Received, body)
+    }
+
+    /// Where the messages are written.
+    fn composer(&self) -> ElementHandle {
+        let elements = self.app.windows.app.root_element().query_descendants();
+        let fields = elements.match_predicate(|e| {
+            let label = e.accessible_label().unwrap_or_default();
+            label.starts_with("Message ") && e.accessible_value().is_some()
+        });
+        fields.find_first().expect("no conversation is open")
+    }
+
+    /// Types a line there, and sends it.
+    fn say(&self, line: &str) {
+        let field = self.composer();
+        field.set_accessible_value(line);
+        field.mock_single_click(PointerEventButton::Left);
+        self.app.key(Key::Return);
+    }
+
+    fn code(&self, id: u64, from: &Person, name: &str) {
+        self.event(Event::ExchangeCode {
+            id: ExchangeId(id),
+            code: VerificationCode(48_210_736),
+            peer: from.id,
+            nick: nick(name),
+        });
+    }
+
+    fn ended(&self, id: u64, outcome: ExchangeOutcome) {
+        let id = ExchangeId(id);
+        self.event(Event::ExchangeEnded { id, outcome });
+    }
+
+    fn commands(&self) -> Vec<Command> {
+        let command = |request| match request {
+            Request::Core(command) => command,
+            other => panic!("{other:?}"),
+        };
+        self.app.asked().into_iter().map(command).collect()
+    }
+
+    fn notice(&self) -> String {
+        self.app.windows.app.get_notice().to_string()
+    }
+
+    fn issue(&self) {
+        self.app.click("Add a contact");
+        self.app.click("Create a passphrase");
+        assert!(matches!(
+            self.commands().as_slice(),
+            [Command::CreatePhrase]
+        ));
+        self.event(Event::PhraseCreated {
+            id: InviteId(7),
+            phrase: PHRASE.to_owned().into(),
+            expires_at: Timestamp(self.app.clock.wall().0 + HOUR * 1000),
+        });
+    }
+
+    fn join(&self) {
+        self.app.click("Add a contact");
+        self.app
+            .find("Passphrase you received")
+            .set_accessible_value(PHRASE);
+        self.app.click("Connect");
+        match self.commands().as_slice() {
+            [Command::JoinWithPhrase(phrase)] => assert_eq!(phrase.as_str(), PHRASE),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[track_caller]
+    fn shows(&self, wanted: &[&str]) {
+        let text = self.app.text();
+        for label in wanted {
+            assert!(text.contains(label), "{label:?} missing from:\n{text}");
+        }
+    }
+
+    #[track_caller]
+    fn hides(&self, unwanted: &str) {
+        let text = self.app.text();
+        assert!(!text.contains(unwanted), "{unwanted:?} in:\n{text}");
+    }
+}
+
+// Words of the EFF list.
+const PHRASE: &str = "abacus unwind candle gravel tiger walnut";
+const CODE: &str = "4821 · 0736";
+
+#[test]
+fn issuer_flow_shows_phrase_countdown_and_code() {
+    let main = Main::with(&[]);
+    main.issue();
+    main.shows(&PHRASE.split(' ').collect::<Vec<_>>());
+    main.shows(&[
+        "Passphrase · single use · expires in 60:00",
+        "Give it in person or through another channel. Never post it in a room.",
+        "Copy",
+        "Cancel",
+    ]);
+    main.pass(48);
+    main.shows(&["expires in 59:12"]);
+
+    let sam = Person::new(&main.me);
+    main.code(3, &sam, "sam");
+    main.shows(&[
+        "Someone used this passphrase. Compare this code with them, out loud or on a call:",
+        CODE,
+        "sam",
+        &sam.key(),
+        "It doesn't match",
+    ]);
+    main.hides("tiger");
+    main.app.click("It matches, add them");
+    assert!(matches!(
+        main.commands().as_slice(),
+        [Command::ConfirmCode(ExchangeId(3))]
+    ));
+    main.shows(&["Waiting for sam to confirm..."]);
+    main.event(Event::Contacts(vec![sam.view("sam", false)]));
+    main.ended(3, ExchangeOutcome::Added(sam.view("sam", false)));
+    main.shows(&["sam is now one of your contacts."]);
+    main.app.click("Open the conversation");
+    main.shows(&["Message sam", &sam.key()]);
+}
+
+#[test]
+fn joiner_must_confirm_too() {
+    let main = Main::with(&[]);
+    main.join();
+    main.shows(&["Connecting through Tor..."]);
+    let lina = Person::new(&main.me);
+    main.code(1, &lina, "lina");
+    main.shows(&[CODE, "It matches", "It doesn't match", "lina", &lina.key()]);
+    main.hides("Waiting for");
+    assert!(main.commands().is_empty(), "nothing is confirmed alone");
+    main.app.click("It matches");
+    assert!(matches!(
+        main.commands().as_slice(),
+        [Command::ConfirmCode(ExchangeId(1))]
+    ));
+    main.shows(&["Waiting for lina to confirm..."]);
+    main.hides("is now one of your contacts");
+    main.ended(1, ExchangeOutcome::Added(lina.view("lina", true)));
+    main.shows(&["lina is now one of your contacts."]);
+}
+
+#[test]
+fn mismatch_shows_that_nobody_was_added() {
+    let main = Main::with(&[]);
+    main.issue();
+    main.code(3, &Person::new(&main.me), "sam");
+    main.app.click("It doesn't match");
+    assert!(matches!(
+        main.commands().as_slice(),
+        [Command::RejectCode(ExchangeId(3))]
+    ));
+    main.ended(3, ExchangeOutcome::Refused(AbortReason::CodeMismatch));
+    main.shows(&["The codes do not match: nobody was added."]);
+    main.hides(CODE);
+    main.hides("is now one of your contacts");
+}
+
+#[test]
+fn interrupted_exchange_offers_a_new_phrase() {
+    // Even before the codes: the phrase is spent all the same.
+    for compared in [false, true] {
+        for outcome in [
+            ExchangeOutcome::Interrupted,
+            ExchangeOutcome::Refused(AbortReason::Expired),
+        ] {
+            let main = Main::with(&[]);
+            main.issue();
+            if compared {
+                main.code(3, &Person::new(&main.me), "sam");
+                main.app.click("It matches, add them");
+                main.commands();
+            }
+            main.ended(3, outcome);
+            main.shows(&["nobody was added", "This passphrase cannot be used again."]);
+            main.hides("tiger");
+            main.app.click("Create a new passphrase");
+            assert!(matches!(
+                main.commands().as_slice(),
+                [Command::CreatePhrase]
+            ));
+        }
+    }
+}
+
+#[test]
+fn eph_and_perm_margins_differ_without_color() {
+    let main = Main::with(&["lina"]);
+    main.app.click("lina, contact, offline");
+    // Drawn in the margin: the same message in both modes.
+    let margin = |mode, words: &str| {
+        let body = Body::Text("nice".into());
+        let key = main.message(0, mode, MessageState::Received, body);
+        main.pass(1);
+        main.shows(&[words]);
+        let elements = main.app.windows.app.root_element().query_descendants();
+        let named = |e: &ElementHandle| e.accessible_label().is_some_and(|l| l.ends_with(words));
+        let row = elements.find_all().into_iter().find(named).unwrap();
+        let (at, size) = (row.absolute_position(), row.size());
+        let ink = Ink::of(main.app.windows.app.window());
+        let rows = at.y as usize..(at.y + size.height) as usize;
+        let columns = at.x as usize..at.x as usize + 86;
+        let drawn: Vec<Vec<bool>> = rows
+            .map(|y| {
+                columns
+                    .clone()
+                    .map(|x| ink.lit[y * ink.width + x])
+                    .collect()
+            })
+            .collect();
+        main.event(Event::Expired(key));
+        drawn
+    };
+    let eph = margin(MessageMode::Ephemeral, "ephemeral, 11h59 left: nice");
+    let perm = margin(MessageMode::Permanent, "permanent: nice");
+    // Black and white: PERM is in a frame, EPH is not.
+    let framed = |drawn: &[Vec<bool>]| {
+        let full = |line: &&Vec<bool>| {
+            let runs = line.split(|lit| !lit).map(<[bool]>::len);
+            runs.max().unwrap_or(0) > 25
+        };
+        drawn.iter().filter(full).count()
+    };
+    assert!(eph.iter().flatten().any(|lit| *lit), "no EPH margin");
+    assert_eq!(framed(&eph), 0);
+    assert!(framed(&perm) >= 2, "{}", framed(&perm));
+}
+
+const LIMIT: &str = "Delivered only when you are both online. Ephemeral messages are lost after 12 h or when you close Akiba.";
+
+#[test]
+fn pending_message_explains_the_delivery_limit() {
+    let main = Main::with(&["lina"]);
+    main.app.click("lina, contact, offline");
+    main.hides(LIMIT);
+    main.say("are you there?");
+    match main.commands().as_slice() {
+        [Command::Send { to, mode, body }] => {
+            assert_eq!(*to, main.people[0].id);
+            assert_eq!(*mode, MessageMode::Ephemeral);
+            assert_eq!(*body, Body::Text("are you there?".into()));
+        }
+        other => panic!("{other:?}"),
+    }
+    let body = Body::Text("are you there?".into());
+    let key = main.message(0, MessageMode::Ephemeral, MessageState::Pending, body);
+    main.shows(&["are you there?, pending", LIMIT]);
+    main.event(Event::Delivered(key));
+    main.hides("pending");
+    main.hides(LIMIT);
+}
+
+#[test]
+fn commands_are_parsed() {
+    use ParsedInput::*;
+    let msg = |to: &str, text: &str| Msg {
+        to: to.into(),
+        text: text.into(),
+    };
+    for (input, parsed) in [
+        ("hi all", Text("hi all".into())),
+        ("either/or", Text("either/or".into())),
+        (" /me waves", Text(" /me waves".into())),
+        ("/msg lina hi", msg("lina", "hi")),
+        (
+            "/msg  lina#a3f9  two  words ",
+            msg("lina#a3f9", "two  words"),
+        ),
+        ("/msg lina", msg("lina", "")),
+        ("/msg", msg("", "")),
+        ("/me waves", Action("waves".into())),
+        ("/me", Action("".into())),
+        ("/ME waves", Action("waves".into())),
+        ("/eph", SetMode(MessageMode::Ephemeral)),
+        ("/perm", SetMode(MessageMode::Permanent)),
+        ("/nick sam", Nick("sam".into())),
+        ("/nick  sam ", Nick("sam".into())),
+        ("/join #x", NotAvailableYet("/join".into())),
+        ("/meet", Unknown("/meet".into())),
+        ("/", Unknown("/".into())),
+    ] {
+        assert_eq!(parse(input), parsed, "{input:?}");
+    }
+    for command in [
+        "list", "join", "create", "part", "invite", "op", "deop", "kick", "ban", "unban", "topic",
+        "owner", "ignore", "unignore",
+    ] {
+        let input = format!("/{command} x");
+        assert_eq!(parse(&input), NotAvailableYet(format!("/{command}")));
+    }
+}
+
+#[test]
+fn status_bar_reachability_comes_from_the_probe() {
+    let main = Main::with(&["lina", "noor"]);
+    // Tor being connected says nothing of the service.
+    main.shows(&["Tor: connected", "Onion service: not reachable yet"]);
+    main.shows(&["Peers: 0", "Profile: unlocked"]);
+    let since = Duration::from_secs(1);
+    main.event(Event::Reachability(Reachability::Reachable { since }));
+    main.shows(&["Onion service: reachable"]);
+    main.event(Event::Reachability(Reachability::Unreachable { since }));
+    main.shows(&["Onion service: not reachable yet"]);
+    main.event(Event::ContactOnline {
+        id: main.people[1].id,
+        online: true,
+    });
+    main.shows(&["Peers: 1", "noor, contact, online"]);
+
+    // The reason, once arti's logs gave one.
+    let lost = Reachability::Unreachable { since };
+    assert_eq!(service_text(lost, false, 0), "not reachable yet");
+    assert_eq!(
+        service_text(lost, true, 0),
+        "not reachable, too many contacts"
+    );
+    assert_eq!(
+        service_text(Reachability::Unknown, false, 2),
+        "not reachable, refused by Tor relays"
+    );
+    // An old refusal does not matter once others get through.
+    let reached = Reachability::Reachable { since };
+    assert_eq!(service_text(reached, true, 2), "reachable");
+}
+
+#[test]
+fn duplicate_nicks_show_fingerprints() {
+    let main = Main::with(&["lina", "lina", "noor", "Sam", "sam"]);
+    let key = |i: usize| main.people[i].key();
+    main.shows(&[
+        &format!("lina#{}, contact", key(0)),
+        &format!("lina#{}, contact", key(1)),
+        "noor, contact",
+        // Alike is enough.
+        &format!("Sam#{}, contact", key(3)),
+        &format!("sam#{}, contact", key(4)),
+    ]);
+    // Taking this person's own nickname shows too.
+    main.event(Event::Nick(nick("noor")));
+    main.shows(&[&format!("noor#{}, contact", key(2))]);
+    main.app
+        .click(&format!("noor#{}, contact, offline", key(2)));
+    main.received(2, "hi");
+    main.shows(&[&format!("noor#{}, ", key(2))]);
+
+    // A command that could mean two people asks which one.
+    main.say("/msg lina hi");
+    assert!(main.commands().is_empty());
+    assert!(main.notice().contains(&format!("lina#{}", key(0))));
+    main.say(&format!("/msg lina#{} hi", &key(1)[..6]));
+    match main.commands().as_slice() {
+        [Command::Send { to, .. }] => assert_eq!(*to, main.people[1].id),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn current_conversation_is_exposed_as_selected() {
+    let main = Main::with(&["lina", "noor"]);
+    let selected = |label: &str| {
+        let row = main.app.find(label);
+        assert_eq!(row.accessible_item_selectable(), Some(true));
+        row.accessible_item_selected()
+    };
+    assert_eq!(selected("lina, contact, offline"), Some(false));
+    main.app.click("lina, contact, offline");
+    assert_eq!(selected("lina, contact, offline"), Some(true));
+    assert_eq!(selected("noor, contact, offline"), Some(false));
+    // It stays on the same person when the list changes.
+    let renamed = vec![
+        main.people[1].view("noor", false),
+        main.people[0].view("zoe", false),
+    ];
+    main.event(Event::Contacts(renamed));
+    assert_eq!(selected("zoe, contact, offline"), Some(true));
+    assert_eq!(selected("noor, contact, offline"), Some(false));
+}
+
+/// What the keyboard can reach on the main screen, by label.
+fn controls(app: &App) -> Vec<(String, ElementHandle)> {
+    let elements = app.windows.app.root_element().query_descendants();
+    let control = |e: ElementHandle| {
+        let label = e.accessible_label()?.to_string();
+        let reached = match e.accessible_role()? {
+            AccessibleRole::Button | AccessibleRole::TextInput => true,
+            AccessibleRole::ListItem => e.accessible_item_selectable() == Some(true),
+            AccessibleRole::List => label.starts_with("Messages with"),
+            _ => false,
+        };
+        reached.then_some((label, e))
+    };
+    let elements = elements.find_all();
+    elements.into_iter().filter_map(control).collect()
+}
+
+fn pixels(app: &App) -> slint::SharedPixelBuffer<slint::Rgba8Pixel> {
+    app.windows.app.window().take_snapshot().unwrap()
+}
+
+/// The controls that look different after `act`: moving the focus must be visible.
+fn changed(app: &App, act: impl FnOnce()) -> Vec<String> {
+    let before = pixels(app);
+    act();
+    let after = pixels(app);
+    let differs = |e: &ElementHandle| {
+        let (at, size) = (e.absolute_position(), e.size());
+        (at.y as usize..(at.y + size.height) as usize).any(|y| {
+            let row = |shot: &slint::SharedPixelBuffer<slint::Rgba8Pixel>| {
+                let start = y * shot.width() as usize;
+                let row = start + at.x as usize..start + (at.x + size.width) as usize;
+                shot.as_slice()[row].to_vec()
+            };
+            row(&before) != row(&after)
+        })
+    };
+    let all = controls(app).into_iter();
+    all.filter(|(_, e)| differs(e)).map(|(l, _)| l).collect()
+}
+
+/// The control that has the focus: the one that changes when it leaves, but not when the
+/// next one loses it in turn.
+fn focused(app: &App) -> String {
+    let left = changed(app, || app.key(Key::Tab));
+    let next = changed(app, || app.key(Key::Tab));
+    app.key(Key::Backtab);
+    app.key(Key::Backtab);
+    let mut one = left.into_iter().filter(|label| !next.contains(label));
+    let label = one.next().expect("nothing has the focus");
+    assert_eq!(one.next(), None);
+    label
+}
+
+#[test]
+fn keyboard_reaches_every_control_once() {
+    let main = Main::with(&["lina", "noor"]);
+    let smallest = LogicalSize::new(640.0, 480.0);
+    main.app.windows.app.window().set_size(smallest);
+    let every_control = |place: &str, wanted: &[&str]| {
+        let mut left: Vec<String> = controls(&main.app).into_iter().map(|c| c.0).collect();
+        for label in wanted {
+            let shown = left.iter().any(|l| l.starts_with(label));
+            assert!(shown, "{place}: no {label:?} in {left:?}");
+        }
+        main.app.key(Key::Tab);
+        let start = focused(&main.app);
+        let mut here = start.clone();
+        for _ in 0..left.len() {
+            let Some(i) = left.iter().position(|label| *label == here) else {
+                panic!("{place}: {here:?} twice, left: {left:?}");
+            };
+            left.remove(i);
+            let moved = changed(&main.app, || main.app.key(Key::Tab));
+            let next: Vec<_> = moved.into_iter().filter(|label| *label != here).collect();
+            assert_eq!(next.len(), 1, "{place}: from {here:?} to {next:?}");
+            here = next[0].clone();
+        }
+        assert!(left.is_empty(), "{place}: never reached: {left:?}");
+        assert_eq!(here, start, "{place}: not a loop");
+    };
+    every_control(
+        "no conversation",
+        &["lina", "noor", "Add a contact", "Bridges", "About"],
+    );
+    main.app.click("lina, contact, offline");
+    main.received(0, "hi");
+    assert_eq!(focused(&main.app), "Message lina", "ready to write");
+    every_control(
+        "conversation",
+        &[
+            "Rename",
+            "Remove contact",
+            "Messages with lina",
+            "Message mode",
+            "Message lina",
+        ],
+    );
+    main.app.click("Rename");
+    assert_eq!(focused(&main.app), "Name shown on this computer only");
+    every_control("renaming", &["Save", "Keep the old name"]);
+    main.app.click("Keep the old name");
+    main.app.click("Remove contact");
+    assert_eq!(focused(&main.app), "Keep lina");
+    every_control("removing", &["Remove lina", "Keep lina"]);
+    main.app.click("Keep lina");
+    main.app.click("Add a contact");
+    every_control("passphrase", &["Create a passphrase", "Connect", "Close"]);
+    main.app.click("Close");
+    main.issue();
+    every_control("issued", &["Copy", "Cancel"]);
+    main.code(3, &Person::new(&main.me), "sam");
+    // A key typed when the code comes confirms nothing.
+    main.app.key(Key::Return);
+    main.app.keys(" ");
+    assert!(main.commands().is_empty());
+    every_control("code", &["It matches, add them", "It doesn't match"]);
+
+    // The keyboard alone: from the field to a sent message.
+    main.app.click("lina, contact, offline");
+    main.commands();
+    main.app.keys("hi");
+    main.app.key(Key::Return);
+    assert!(matches!(main.commands().as_slice(), [Command::Send { .. }]));
+}
+
+// Beyond the plan's list.
+
+#[test]
+fn a_date_out_of_range_breaks_nothing() {
+    let main = Main::with(&["lina"]);
+    main.app.click("lina, contact, offline");
+    // A contact chooses the date of a permanent message.
+    for sent_at in [0, u64::MAX, i64::MAX as u64, 253_402_300_799_999, START] {
+        let author = main.people[0].id;
+        main.event(Event::Message(MessageView {
+            key: MessageKey {
+                author,
+                id: MessageId::random(),
+            },
+            room: main.people[0].room,
+            author,
+            sent_at: Timestamp(sent_at),
+            mode: MessageMode::Permanent,
+            body: Body::Text(format!("sent at {sent_at}")),
+            state: MessageState::Received,
+        }));
+        main.shows(&[&format!("permanent: sent at {sent_at}")]);
+    }
+    main.shows(&["unknown date", "--:--"]);
+}
+
+#[test]
+fn a_draft_never_goes_to_someone_else() {
+    let main = Main::with(&["lina", "noor"]);
+    main.app.click("lina, contact, offline");
+    main.app.keys("for lina only");
+    main.app.click("noor, contact, offline");
+    let draft = || main.composer().accessible_value().unwrap();
+    assert_eq!(draft(), "");
+    main.app.key(Key::Return);
+    assert!(main.commands().is_empty());
+    main.app.click("lina, contact, offline");
+    assert_eq!(draft(), "for lina only");
+    // Nor to the next conversation once this contact is gone.
+    main.event(Event::Contacts(vec![main.people[1].view("noor", false)]));
+    main.hides("Message lina");
+    main.app.click("noor, contact, offline");
+    assert_eq!(draft(), "");
+}
+
+#[test]
+fn refused_input_stays_and_says_why() {
+    let main = Main::with(&["lina"]);
+    main.app.click("lina, contact, offline");
+    let long = "é".repeat(2049);
+    for (line, why) in [
+        ("/join #x", "/join is not available yet."),
+        ("/foo", "There is no command /foo."),
+        ("/me", "/me"),
+        ("/msg lina", "/msg nickname text"),
+        ("/msg orin hi", "orin is not one of your contacts."),
+        ("/nick a b", "letters, digits, - and _"),
+        (&long, "The message is too long."),
+    ] {
+        main.say(line);
+        let notice = main.notice();
+        assert!(notice.contains(why), "{why:?} missing from {notice:?}");
+        assert!(main.commands().is_empty(), "{line}");
+        assert_eq!(main.composer().accessible_value().unwrap(), line);
+    }
+    main.say("   ");
+    assert!(main.commands().is_empty());
+    // Sent: the field and the error go away.
+    main.say("/me waves");
+    assert_eq!(main.notice(), "");
+    assert_eq!(main.composer().accessible_value().unwrap(), "");
+    match main.commands().as_slice() {
+        [Command::Send { body, .. }] => assert_eq!(*body, Body::Action("waves".into())),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn each_conversation_keeps_its_mode() {
+    let main = Main::with(&["lina", "noor"]);
+    main.app.click("lina, contact, offline");
+    main.shows(&["Message mode: ephemeral, 12 hours"]);
+    main.say("/perm");
+    main.shows(&["Message mode: permanent"]);
+    main.app.click("noor, contact, offline");
+    main.shows(&["Message mode: ephemeral, 12 hours"]);
+    // The mode of the conversation it goes to, which opens.
+    main.say("/msg lina hi");
+    match main.commands().as_slice() {
+        [Command::Send { to, mode, .. }] => {
+            assert_eq!(*to, main.people[0].id);
+            assert_eq!(*mode, MessageMode::Permanent);
+        }
+        other => panic!("{other:?}"),
+    }
+    main.shows(&["Message lina", "Message mode: permanent"]);
+    main.app.click("Message mode: permanent");
+    main.shows(&["Message mode: ephemeral, 12 hours"]);
+}
+
+#[test]
+fn only_what_comes_after_the_history_is_new() {
+    let main = Main::with(&[]);
+    let lina = Person::new(&main.me);
+    let app = App::on(Screen::Main);
+    let start = Main {
+        app,
+        me: main.me,
+        people: vec![lina],
+    };
+    let list = vec![start.people[0].view("lina", false)];
+    start.event(Event::Contacts(list));
+    start.received(0, "old");
+    start.event(Event::Nick(nick("kenji")));
+    start.hides("new");
+    let key = start.received(0, "fresh");
+    start.shows(&["lina, contact, offline, 1 new"]);
+    // The same message again is an update.
+    start.event(Event::Message(MessageView {
+        key,
+        room: start.people[0].room,
+        author: key.author,
+        sent_at: start.app.clock.wall(),
+        mode: MessageMode::Ephemeral,
+        body: Body::Text("fresh".into()),
+        state: MessageState::Received,
+    }));
+    start.shows(&["lina, contact, offline, 1 new"]);
+    start.app.click("lina, contact, offline, 1 new");
+    start.hides("1 new");
+    start.shows(&["old", "fresh"]);
+    assert_eq!(start.app.text().matches("fresh").count(), 1);
+}
+
+#[test]
+fn the_end_of_the_conversation_stays_on_screen() {
+    let main = Main::with(&["lina"]);
+    main.app.click("lina, contact, offline");
+    // How far a message is from the bottom of the list, if it is drawn.
+    let gap = |text: &str| {
+        wait(1);
+        let elements = main.app.windows.app.root_element().query_descendants();
+        let named = |e: &ElementHandle| e.accessible_label().is_some_and(|l| l.ends_with(text));
+        let row = elements.find_all().into_iter().find(named)?;
+        let list = main.app.find("Messages with lina");
+        let bottom = list.absolute_position().y + list.size().height;
+        Some(bottom - row.absolute_position().y - row.size().height)
+    };
+    let on_screen = |text: &str| gap(text).is_some_and(|gap| gap > -1.0);
+    for i in 0..60 {
+        main.received(0, &format!("number {i}, {}", "long ".repeat(i % 40)));
+    }
+    main.received(0, "the last");
+    assert!(on_screen(": the last"), "{:?}", gap(": the last"));
+    // Less room for the messages.
+    main.app.click("Remove contact");
+    assert!(on_screen(": the last"), "{:?}", gap(": the last"));
+    main.app.click("Keep lina");
+    let window = main.app.windows.app.window();
+    window.set_size(LogicalSize::new(700.0, 480.0));
+    assert!(on_screen(": the last"), "{:?}", gap(": the last"));
+    // The person reads what is above: nothing moves.
+    main.app.key(Key::Backtab);
+    main.app.key(Key::Backtab);
+    main.app.key(Key::Home);
+    let first = ": number 0, ";
+    assert!(gap(first).is_some(), "the keyboard does not go back up");
+    main.received(0, "even later");
+    assert!(gap(first).is_some());
+    assert!(!on_screen(": even later"));
+    main.app.key(Key::End);
+    assert!(on_screen(": even later"));
+}
+
+#[test]
+fn an_expired_message_leaves_the_screen() {
+    let main = Main::with(&["lina"]);
+    main.app.click("lina, contact, offline");
+    let key = main.received(0, "gone soon");
+    main.pass(11 * HOUR + 59 * 60);
+    main.shows(&["ephemeral, 0h01 left: gone soon"]);
+    main.event(Event::Expired(key));
+    main.hides("gone soon");
+}
+
+#[test]
+fn received_text_is_shown_as_it_is() {
+    let main = Main::with(&["lina"]);
+    main.app.click("lina, contact, offline");
+    let text = "<b>x</b> **y** [a](https://example.org) `z`";
+    main.received(0, text);
+    main.shows(&[text]);
+    let body = Body::Action("*waves* _now_".into());
+    main.message(0, MessageMode::Ephemeral, MessageState::Received, body);
+    main.shows(&["* lina *waves* _now_"]);
+}
+
+#[test]
+fn renaming_and_removing_a_contact() {
+    let main = Main::with(&["lina"]);
+    main.app.click("lina, contact, offline");
+    main.app.click("Rename");
+    let field = "Name shown on this computer only";
+    assert_eq!(main.app.find(field).accessible_value().unwrap(), "lina");
+    main.app.find(field).set_accessible_value("a b");
+    main.app.click("Save");
+    assert!(main.notice().contains("letters, digits, - and _"));
+    assert!(main.commands().is_empty());
+    main.app.find(field).set_accessible_value("lina-w");
+    main.app.click("Save");
+    match main.commands().as_slice() {
+        [Command::RenameContact(id, name)] => {
+            assert_eq!(*id, main.people[0].id);
+            assert_eq!(*name, nick("lina-w"));
+        }
+        other => panic!("{other:?}"),
+    }
+    main.hides(field);
+    main.event(Event::Contacts(vec![main.people[0].view("lina-w", false)]));
+
+    main.app.click("Remove contact");
+    main.shows(&["They will not be able to reach you any more."]);
+    assert!(main.commands().is_empty(), "removed without being sure");
+    main.app.click("Keep lina-w");
+    main.app.click("Remove contact");
+    main.app.click("Remove lina-w");
+    match main.commands().as_slice() {
+        [Command::RemoveContact(id)] => assert_eq!(*id, main.people[0].id),
+        other => panic!("{other:?}"),
+    }
+    main.event(Event::Contacts(Vec::new()));
+    main.hides("lina");
+}
+
+#[test]
+fn a_question_about_one_contact_is_not_kept_for_the_next() {
+    let main = Main::with(&["lina", "noor"]);
+    main.app.click("lina, contact, offline");
+    main.app.click("Remove contact");
+    main.app.click("noor, contact, offline");
+    main.hides("Remove noor");
+    main.app.click("Rename");
+    main.app.click("lina, contact, offline");
+    main.hides("Save");
+}
+
+#[test]
+fn a_phrase_that_reaches_nobody_can_be_corrected() {
+    let main = Main::with(&[]);
+    main.app.click("Add a contact");
+    let field = "Passphrase you received";
+    main.app
+        .find(field)
+        .set_accessible_value("abacus unwind candle gravel tigre walnut");
+    main.app.click("Connect");
+    assert_eq!(main.notice(), "Word 5 is not in the list.");
+    assert!(main.commands().is_empty());
+    main.app.click("Close");
+    main.join();
+    main.event(Event::Error(UserError::PhraseUnreachable));
+    assert!(main.notice().contains("Nobody answers with this phrase"));
+    assert_eq!(main.app.find(field).accessible_value().unwrap(), PHRASE);
+    // Given up while connecting.
+    main.app.click("Connect");
+    main.commands();
+    main.app.click("Cancel");
+    assert!(matches!(main.commands().as_slice(), [Command::CancelJoin]));
+    main.shows(&["Create a passphrase"]);
+}
+
+#[test]
+fn a_phrase_given_up_before_it_came_is_cancelled() {
+    let main = Main::with(&[]);
+    main.app.click("Add a contact");
+    main.app.click("Create a passphrase");
+    main.commands();
+    main.app.click("Cancel");
+    main.event(Event::PhraseCreated {
+        id: InviteId(9),
+        phrase: PHRASE.to_owned().into(),
+        expires_at: Timestamp(START + HOUR * 1000),
+    });
+    main.hides("tiger");
+    assert!(matches!(
+        main.commands().as_slice(),
+        [Command::CancelPhrase(InviteId(9))]
+    ));
+}
+
+#[test]
+fn a_phrase_waits_while_the_person_writes_elsewhere() {
+    let main = Main::with(&["lina"]);
+    main.issue();
+    main.app.click("lina, contact, offline");
+    main.hides("tiger");
+    assert!(main.commands().is_empty(), "the phrase was cancelled");
+    main.shows(&["Passphrase: 60:00"]);
+    // The code comes: it takes neither the screen nor the keys.
+    main.code(3, &Person::new(&main.me), "sam");
+    assert_eq!(focused(&main.app), "Message lina");
+    main.hides(CODE);
+    main.app.click("Compare the code");
+    main.shows(&[CODE]);
+}
+
+#[test]
+fn an_expired_phrase_offers_a_new_one() {
+    let main = Main::with(&[]);
+    main.issue();
+    main.pass(HOUR);
+    main.hides("tiger");
+    main.shows(&["This passphrase has expired.", "Create a new passphrase"]);
+    // Nothing is left of it, neither in the window nor once it is closed.
+    let view = main.app.windows.app.global::<PhraseView>();
+    assert_eq!(view.get_phrase(), "");
+    assert_eq!(view.get_words().row_count(), 0);
+    assert!(matches!(
+        main.commands().as_slice(),
+        [Command::CancelPhrase(InviteId(7))]
+    ));
+    main.app.click("Close");
+    main.pass(2);
+    main.hides("Nobody was added");
+    main.app.click("Add a contact");
+    main.shows(&["Create a passphrase"]);
+}
+
+#[test]
+fn copy_puts_the_phrase_in_the_clipboard() {
+    let main = Main::with(&[]);
+    main.issue();
+    main.app.click("Copy");
+    main.app.click("Cancel");
+    main.commands();
+    main.app.click("Create a passphrase");
+    main.commands();
+    main.app.click("Cancel");
+    main.app.click("Passphrase you received");
+    let paste = WindowEvent::KeyPressed {
+        text: Key::Control.into(),
+    };
+    main.app.windows.app.window().dispatch_event(paste);
+    main.app.keys("v");
+    let field = main.app.find("Passphrase you received");
+    assert_eq!(field.accessible_value().unwrap(), PHRASE);
+}
+
+#[test]
+fn an_error_of_the_core_stays_until_it_is_dismissed() {
+    let main = Main::with(&["lina"]);
+    main.app.click("lina, contact, offline");
+    main.event(Event::Error(UserError::TooManyMessages));
+    main.shows(&["Too many ephemeral messages are kept already."]);
+    main.received(0, "hi");
+    main.shows(&["Too many ephemeral messages are kept already."]);
+    main.app.click("Dismiss");
+    main.hides("Too many");
+}
+
+#[test]
+fn conversations_and_bridges_are_both_reachable_at_any_time() {
+    // Before Tor connects: the history can be read.
+    let app = App::on(Screen::Tor);
+    app.tor(40, None);
+    app.click("Read your conversations");
+    assert_eq!(app.windows.app.get_screen(), Screen::Main);
+    assert!(app.text().contains("Tor: 40 %"));
+    // Once connected: the bridges can be changed.
+    app.tor(100, None);
+    app.click("Bridges");
+    assert_eq!(app.windows.app.get_screen(), Screen::Tor);
+    let text = app.text();
+    assert!(text.contains("Connected to Tor"), "{text}");
+    assert!(text.contains("Paste bridges"), "{text}");
+    assert!(!text.contains("seems blocked"), "{text}");
+    // The same progress again does not take the screen away.
+    app.tor(100, None);
+    assert_eq!(app.windows.app.get_screen(), Screen::Tor);
+    app.show(Update::Event(Event::Bridges(Some(BridgeKind::Obfs4))));
+    app.tor(30, None);
+    app.tor(100, None);
+    assert_eq!(app.windows.app.get_screen(), Screen::Main);
+}
+
+#[test]
+fn conversations_are_not_offered_before_the_core_runs() {
+    let app = App::on(Screen::Tor);
+    app.show(Update::TorFailed(UserError::OnionService));
+    assert!(!app.text().contains("Read your conversations"));
+}
+
+#[test]
+fn the_main_screen_fits_every_width() {
+    let long = "m".repeat(24);
+    let main = Main::with(&[&long, &long, "lina"]);
+    let window = main.app.windows.app.window();
+    let first = format!("{long}#{}, contact, offline", main.people[0].key());
+    let fits = |place: &str| {
+        for (width, height) in [
+            (640.0, 480.0),
+            (1000.0, 600.0),
+            (1300.0, 700.0),
+            (1700.0, 900.0),
+        ] {
+            window.set_size(LogicalSize::new(width, height));
+            wait(0);
+            let elements = main.app.windows.app.root_element().query_descendants();
+            for element in elements.find_all() {
+                let Some(label) = element.accessible_label().filter(|l| !l.is_empty()) else {
+                    continue;
+                };
+                let (at, size) = (element.absolute_position(), element.size());
+                assert!(
+                    at.x >= 0.0
+                        && at.x + size.width <= width + 0.5
+                        && at.y + size.height <= height + 0.5,
+                    "{place}, {width}: {label:?} at {at:?}, {size:?}"
+                );
+            }
+        }
+        window.set_size(LogicalSize::new(640.0, 480.0));
+        wait(0);
+    };
+    fits("nothing open");
+    main.app.click(&first);
+    main.received(0, &"long ".repeat(60));
+    main.event(Event::Error(UserError::ProfileDamaged));
+    fits("conversation");
+    main.app.click("Rename");
+    fits("renaming");
+    main.app.click("Remove contact");
+    fits("removing");
+    main.app.click("Add a contact");
+    fits("passphrase");
+    main.app.click("Close");
+    main.issue();
+    fits("issued");
+    main.code(3, &Person::new(&main.me), &long);
+    fits("code");
+    main.app.click("It matches, add them");
+    fits("waiting");
+    main.ended(3, ExchangeOutcome::Refused(AbortReason::CodeMismatch));
+    fits("failed");
 }

@@ -2,8 +2,10 @@
 //! properties of the interface.
 
 use akiba_core::events::{Event, UserError};
-use akiba_tor::{BridgeError, BridgeKind};
+use akiba_proto::identity::NickError;
+use akiba_tor::{BridgeError, BridgeKind, Reachability};
 
+use crate::main_screen::MainScreen;
 use crate::{AppWindow, Screen};
 
 /// What the application tells the interface to show.
@@ -22,20 +24,21 @@ pub enum Update {
     Event(Event),
 }
 
-pub fn show(update: &Update, ui: &AppWindow) {
+/// The texts of messages must reach the components of `message.slint` as they are.
+pub(crate) fn show(update: Update, ui: &AppWindow, main: &mut MainScreen) {
     match update {
         Update::Ask(screen) => {
             ui.set_busy(false);
             ui.set_notice("".into());
-            ui.set_screen(*screen);
+            ui.set_screen(screen);
         }
         Update::Failed(error) => {
             ui.set_busy(false);
-            ui.set_notice(text(error).into());
+            ui.set_notice(text(&error).into());
         }
         Update::TorFailed(error) => {
             ui.set_tor_failed(true);
-            ui.set_notice(tor_text(error).into());
+            ui.set_notice(tor_text(&error).into());
         }
         Update::Stopped(error) => {
             let why = error.as_ref().map(text).unwrap_or_default();
@@ -43,21 +46,24 @@ pub fn show(update: &Update, ui: &AppWindow) {
             ui.set_notice(stopped.trim_start().into());
             ui.set_screen(Screen::None);
         }
-        Update::Event(event) => apply(event, ui),
+        Update::Event(event) => {
+            apply(&event, ui);
+            main.apply(event);
+        }
     }
 }
 
-/// The texts of messages must reach the components of `message.slint` as they are.
-pub fn apply(event: &Event, ui: &AppWindow) {
+fn apply(event: &Event, ui: &AppWindow) {
     match event {
         Event::TorProgress(progress) => {
+            let connecting = ui.get_tor_percent() < 100;
             ui.set_tor_percent(progress.percent.into());
             // arti's own words stay out: they can hold an address.
             if progress.blocked.is_some() {
                 ui.set_bridges_offered(true);
             }
-            if progress.percent == 100 && ui.get_screen() == Screen::Tor {
-                ui.set_notice("".into());
+            // Not when the person came back to this screen once connected.
+            if connecting && progress.percent == 100 && ui.get_screen() == Screen::Tor {
                 ui.set_screen(Screen::Main);
             }
         }
@@ -68,12 +74,13 @@ pub fn apply(event: &Event, ui: &AppWindow) {
             ui.set_notice("".into());
         }
         Event::Error(error) => ui.set_notice(text(error).into()),
-        // For the main screen, still to come.
+        // Of the main screen.
         Event::Reachability(_)
         | Event::PhraseCreated { .. }
         | Event::ExchangeCode { .. }
         | Event::ExchangeEnded { .. }
         | Event::Contacts(_)
+        | Event::Nick(_)
         | Event::ContactOnline { .. }
         | Event::Message(_)
         | Event::Delivered(_)
@@ -101,6 +108,31 @@ pub(crate) fn sentence(text: &str) -> String {
     let mut chars = text.chars();
     let first = chars.next().map(|c| c.to_uppercase().to_string());
     format!("{}{}.", first.unwrap_or_default(), chars.as_str())
+}
+
+pub(crate) fn nick_error(error: NickError) -> &'static str {
+    match error {
+        NickError::Empty => "Choose a nickname.",
+        NickError::TooLong => "The nickname is too long: 24 characters at most.",
+        NickError::ForbiddenChar(_) => "In a nickname, only letters, digits, - and _ are allowed.",
+    }
+}
+
+/// Only the probe knows whether contacts can reach the service. The rest comes from
+/// arti's logs: why they cannot.
+pub fn service_text(state: Reachability, too_large: bool, refusals: u32) -> &'static str {
+    match state {
+        Reachability::Reachable { .. } => "reachable",
+        Reachability::Unknown | Reachability::Unreachable { .. } => {
+            if too_large {
+                "not reachable, too many contacts"
+            } else if refusals > 0 {
+                "not reachable, refused by Tor relays"
+            } else {
+                "not reachable yet"
+            }
+        }
+    }
 }
 
 pub fn bridge_name(kind: BridgeKind) -> &'static str {

@@ -22,6 +22,8 @@ akiba-ui-generated = { version = "0.1.0", path = "../akiba-ui-generated" }
 slint = { version = "1.19.1", default-features = false, features = ["compat-1-2", "std"] }
 tokio = { version = "1.54.2", features = ["macros", "rt-multi-thread", "sync", "time"] }
 zeroize = "1.9.2"
+# Local time of the messages. Not chrono, unmaintained: contacts choose the dates.
+time = { version = "0.3.55", default-features = false, features = ["local-offset"] }
 
 [dev-dependencies]
 akiba-ui-generated = { path = "../akiba-ui-generated", features = ["test-hooks"] }

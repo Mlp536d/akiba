@@ -1,0 +1,536 @@
+// The left column and the conversation, from docs/maquettes/maquette-4-fenetre-adaptative.html.
+
+import { ListView, ScrollView } from "std-widgets.slint";
+import { Btn } from "button.slint";
+import { Field, Paragraph } from "form.slint";
+import { ActionText, MessageText } from "message.slint";
+import { PhraseStep, PhraseView } from "phrase.slint";
+import { Theme } from "theme.slint";
+
+export struct ContactRow {
+    name: string,
+    // "#a3f9c2e1" when the name alone could mislead, or empty.
+    key: string,
+    online: bool,
+    unread: int,
+    selected: bool,
+}
+
+export struct MessageRow {
+    // Set on the first message of a day, unless it is today.
+    day: string,
+    // "11h59", for an ephemeral message.
+    left: string,
+    permanent: bool,
+    time: string,
+    nick: string,
+    text: string,
+    // "lina waves"
+    action: bool,
+    pending: bool,
+}
+
+export enum Asking {
+    nothing,
+    // Another local name for the contact.
+    name,
+    // Whether to really remove the contact.
+    removal,
+}
+
+export global TalkView {
+    in property <[ContactRow]> contacts;
+    // No contact yet.
+    in property <bool> alone: true;
+
+    // The conversation on screen.
+    in property <bool> open;
+    // Changes with the conversation on screen.
+    in-out property <int> opened;
+    in property <string> name;
+    in property <string> label;
+    in property <string> key;
+    in property <bool> online;
+    in property <[MessageRow]> messages;
+    // One of them is not delivered.
+    in property <bool> waiting;
+    in property <bool> permanent;
+    in-out property <string> draft;
+    in-out property <Asking> asking;
+
+    callback open-contact(int);
+    callback toggle-mode();
+    // The draft goes away, unless a notice says what is wrong with it.
+    callback submit(string);
+    // False: refused, with a notice.
+    callback rename(string) -> bool;
+    callback remove();
+}
+
+// One contact: presence, name, new messages. The dot is also what marks a contact.
+component ContactItem inherits Rectangle {
+    in property <ContactRow> contact;
+    callback clicked;
+    callback reached;
+
+    accessible-role: list-item;
+    accessible-label: root.contact.name + root.contact.key + ", contact, " + (root.contact.online ? "online" : "offline") + (root.contact.unread > 0 ? ", " + root.contact.unread + " new" : "");
+    accessible-item-selectable: true;
+    accessible-item-selected: root.contact.selected;
+    accessible-action-default => { root.clicked(); }
+
+    background: root.contact.selected ? Theme.current-bg : transparent;
+
+    property <color> tint: root.contact.selected ? Theme.amber : Theme.fg;
+
+    VerticalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        padding-top: 2px;
+        padding-bottom: 2px;
+        HorizontalLayout {
+            spacing: 6px;
+            Text {
+                text: root.contact.online ? "●" : "○";
+                color: root.tint;
+                accessible-role: none;
+            }
+            Text {
+                text: root.contact.name;
+                color: root.tint;
+                horizontal-stretch: 1;
+                overflow: elide;
+                accessible-role: none;
+            }
+            if root.contact.unread > 0: Text {
+                text: root.contact.unread + " new";
+                color: Theme.fg;
+                font-size: 12px;
+                font-weight: 700;
+                vertical-alignment: center;
+                accessible-role: none;
+            }
+        }
+        // On its own line: it must never be cut.
+        if root.contact.key != "": Text {
+            text: "  " + root.contact.key;
+            color: root.contact.selected ? Theme.amber : Theme.muted;
+            font-size: 12px;
+            accessible-role: none;
+        }
+    }
+    Rectangle {
+        border-width: focus.has-focus ? 1px : 0px;
+        border-color: Theme.amber;
+    }
+    TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+    focus := FocusScope {
+        // See Btn.
+        focus-on-click: false;
+        focus-gained(reason) => { root.reached(); }
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == " " {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+}
+
+// Under the title: the sections, then what adds to them.
+export component SideColumn inherits VerticalLayout {
+    Text {
+        text: "DIRECT";
+        x: 12px;
+        height: 24px;
+        font-size: 11px;
+        letter-spacing: 0.7px;
+        color: Theme.muted;
+        vertical-alignment: center;
+        accessible-label: "Direct";
+    }
+    // No taller than the contacts, so that what follows stays under them.
+    list := ScrollView {
+        vertical-stretch: 0;
+        min-height: min(rows.preferred-height, 60px);
+        preferred-height: rows.preferred-height;
+        max-height: rows.preferred-height;
+        content-width: self.visible-width;
+        content-height: rows.preferred-height;
+        horizontal-scrollbar-policy: always-off;
+        accessible-role: AccessibleRole.list;
+        accessible-label: "Direct conversations";
+        rows := VerticalLayout {
+            width: list.visible-width;
+            alignment: start;
+            for contact[i] in TalkView.contacts: ContactItem {
+                contact: contact;
+                clicked => { TalkView.open-contact(i); }
+                // Tab can go further than what is on screen.
+                reached => {
+                    if self.y + list.content-y < 0px {
+                        list.content-y = -self.y;
+                    } else if self.y + self.height + list.content-y > list.visible-height {
+                        list.content-y = list.visible-height - self.y - self.height;
+                    }
+                }
+            }
+        }
+    }
+    HorizontalLayout {
+        padding-left: 6px;
+        padding-top: 8px;
+        alignment: start;
+        Btn {
+            // A passphrase goes on while the person writes elsewhere.
+            text: PhraseView.open || PhraseView.step == PhraseStep.start ? "Add a contact" : PhraseView.step == PhraseStep.issued ? "Passphrase: " + PhraseView.time-left : PhraseView.step == PhraseStep.compare ? "Compare the code" : PhraseView.step == PhraseStep.added ? "Contact added" : PhraseView.step == PhraseStep.failed ? "Nobody was added" : "Passphrase...";
+            underlined: true;
+            strong: self.text != "Add a contact";
+            accessible-live-region: PhraseView.step == PhraseStep.compare ? polite : off;
+            clicked => { PhraseView.open-panel(); }
+        }
+    }
+    Rectangle { vertical-stretch: 1; }
+}
+
+component Margin inherits HorizontalLayout {
+    in property <MessageRow> message;
+    width: 74px;
+    alignment: start;
+    if !root.message.permanent: Text {
+        text: "EPH " + root.message.left;
+        font-size: 11px;
+        color: Theme.dim;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+    if root.message.permanent: VerticalLayout {
+        alignment: center;
+        Rectangle {
+            border-width: 1.5px;
+            border-color: Theme.amber;
+            HorizontalLayout {
+                padding: 1.5px;
+                padding-left: 4px;
+                padding-right: 4px;
+                Text {
+                    text: "PERM";
+                    font-size: 10px;
+                    font-weight: 700;
+                    letter-spacing: 0.5px;
+                    color: Theme.amber;
+                    accessible-role: none;
+                }
+            }
+        }
+    }
+}
+
+component MessageItem inherits VerticalLayout {
+    in property <MessageRow> message;
+    in property <bool> current;
+    in property <length> font-size;
+
+    if root.message.day != "": Text {
+        text: root.message.day;
+        height: 24px;
+        font-size: 11px;
+        color: Theme.muted;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    Rectangle {
+        background: root.current ? Theme.current-bg : transparent;
+        accessible-role: list-item;
+        accessible-label: (root.message.action ? "" : root.message.nick + ", ") + root.message.time + ", " + (root.message.permanent ? "permanent" : "ephemeral, " + root.message.left + " left") + ": " + (root.message.action ? "* " : "") + root.message.text + (root.message.pending ? ", pending" : "");
+        HorizontalLayout {
+            padding-left: 12px;
+            padding-right: 16px;
+            padding-top: 2px;
+            padding-bottom: 2px;
+            spacing: 6px;
+            // On the first line, whatever the length of the text.
+            VerticalLayout {
+                alignment: start;
+                HorizontalLayout {
+                    // Of a line in JetBrains Mono: the name sits level with the text.
+                    height: root.font-size * 1.32;
+                    spacing: 6px;
+                    Margin { message: root.message; }
+                    Text {
+                        width: 44px;
+                        text: root.message.time;
+                        font-size: 12px;
+                        color: Theme.muted;
+                        vertical-alignment: center;
+                        accessible-role: none;
+                    }
+                    Text {
+                        width: 74px;
+                        text: root.message.action ? "*" : root.message.nick;
+                        font-size: root.font-size;
+                        font-weight: 600;
+                        color: Theme.fg;
+                        horizontal-alignment: right;
+                        vertical-alignment: center;
+                        overflow: elide;
+                        accessible-role: none;
+                    }
+                }
+            }
+            if !root.message.action: MessageText {
+                horizontal-stretch: 1;
+                text: root.message.text;
+                font-size: root.font-size;
+            }
+            if root.message.action: ActionText {
+                horizontal-stretch: 1;
+                text: root.message.text;
+                font-size: root.font-size;
+                color: Theme.dim;
+            }
+            if root.message.pending: Text {
+                text: "pending";
+                font-size: 11px;
+                font-italic: true;
+                color: Theme.dim;
+                accessible-role: none;
+            }
+        }
+    }
+}
+
+export component ConversationScreen inherits VerticalLayout {
+    in property <length> font-size: 13px;
+
+    property <int> opened: TalkView.opened;
+    property <int> count: TalkView.messages.length;
+    // The end of the conversation stays on screen, unless the person went back up.
+    property <bool> at-end: true;
+
+    function show-end() {
+        if root.at-end && root.count > 0 {
+            list.ensure-row-visible(root.count - 1, ScrollBehavior.instant);
+        }
+    }
+    function begin() {
+        root.at-end = true;
+        list-focus.current = -1;
+        composer.focus();
+        root.show-end();
+    }
+    init => { root.begin(); }
+    changed opened => { root.begin(); }
+    changed count => { root.show-end(); }
+    // The heights are only known once drawn, and a question above takes some of the room.
+    property <length> room: list.visible-height;
+    property <length> length: list.content-height;
+    changed room => { root.show-end(); }
+    changed length => { root.show-end(); }
+
+    HorizontalLayout {
+        vertical-stretch: 0;
+        padding-left: 12px;
+        padding-right: 6px;
+        padding-top: 4px;
+        padding-bottom: 4px;
+        spacing: 8px;
+        Text {
+            text: TalkView.name;
+            font-weight: 700;
+            color: Theme.fg;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        Text {
+            text: TalkView.key + " · " + (TalkView.online ? "online" : "offline");
+            color: Theme.dim;
+            vertical-alignment: center;
+        }
+        Rectangle { horizontal-stretch: 1; }
+        Btn {
+            text: "Rename";
+            clicked => { TalkView.asking = Asking.name; }
+        }
+        Btn {
+            text: "Remove contact";
+            clicked => { TalkView.asking = Asking.removal; }
+        }
+    }
+    if TalkView.asking == Asking.name: HorizontalLayout {
+        padding: 12px;
+        padding-top: 4px;
+        spacing: 8px;
+        new-name := Field {
+            horizontal-stretch: 1;
+            label: "Name shown on this computer only";
+            text: TalkView.name;
+            init => { self.focus(); }
+            accepted => { save.clicked(); }
+        }
+        VerticalLayout {
+            alignment: end;
+            HorizontalLayout {
+                spacing: 8px;
+                save := Btn {
+                    text: "Save";
+                    framed: true;
+                    pad-y: 4px;
+                    clicked => {
+                        if TalkView.rename(new-name.text) {
+                            TalkView.asking = Asking.nothing;
+                            composer.focus();
+                        }
+                    }
+                }
+                Btn {
+                    text: "Keep the old name";
+                    framed: true;
+                    pad-y: 4px;
+                    clicked => {
+                        TalkView.asking = Asking.nothing;
+                        composer.focus();
+                    }
+                }
+            }
+        }
+    }
+    if TalkView.asking == Asking.removal: VerticalLayout {
+        padding: 12px;
+        padding-top: 4px;
+        spacing: 8px;
+        Paragraph {
+            text: "Remove " + TalkView.label + " from your contacts? They will not be able to reach you any more. The permanent messages stay on this computer, encrypted.";
+            color: Theme.amber;
+            accessible-live-region: assertive;
+        }
+        HorizontalLayout {
+            alignment: start;
+            spacing: 8px;
+            Btn {
+                text: "Remove " + TalkView.label;
+                framed: true;
+                pad-y: 4px;
+                clicked => { TalkView.remove(); }
+            }
+            keep := Btn {
+                text: "Keep " + TalkView.label;
+                framed: true;
+                pad-y: 4px;
+                init => { self.focus(); }
+                clicked => {
+                    TalkView.asking = Asking.nothing;
+                    composer.focus();
+                }
+            }
+        }
+    }
+    Rectangle {
+        vertical-stretch: 0;
+        height: 1px;
+        background: Theme.line;
+    }
+
+    // Tab reaches the messages, the arrows go from one to the next, which screen readers
+    // read.
+    list-focus := FocusScope {
+        in-out property <int> current: -1;
+        vertical-stretch: 1;
+        focus-on-click: false;
+        accessible-role: none;
+        function go(index: int) {
+            self.current = clamp(index, 0, max(0, root.count - 1));
+            if root.count > 0 {
+                list.ensure-row-visible(self.current, ScrollBehavior.instant);
+            }
+            root.at-end = self.current >= root.count - 1;
+        }
+        focus-gained(reason) => {
+            self.go(self.current < 0 ? root.count - 1 : self.current);
+        }
+        key-pressed(event) => {
+            if event.text == Key.UpArrow {
+                self.go(self.current - 1);
+            } else if event.text == Key.DownArrow {
+                self.go(self.current + 1);
+            } else if event.text == Key.PageUp {
+                self.go(self.current - 10);
+            } else if event.text == Key.PageDown {
+                self.go(self.current + 10);
+            } else if event.text == Key.Home {
+                self.go(0);
+            } else if event.text == Key.End {
+                self.go(root.count - 1);
+            } else {
+                return reject;
+            }
+            return accept;
+        }
+        VerticalLayout {
+            list := ListView {
+                accessible-label: "Messages with " + TalkView.label;
+                accessible-delegate-focus: list-focus.current;
+                accessible-item-count: root.count;
+                horizontal-scrollbar-policy: always-off;
+                scrolled => {
+                    root.at-end = self.content-y + self.content-height <= self.visible-height + 4px;
+                }
+                for message[i] in TalkView.messages: MessageItem {
+                    message: message;
+                    font-size: root.font-size;
+                    current: list-focus.has-focus && list-focus.current == i;
+                }
+            }
+        }
+        // Also when there is no message to highlight.
+        Rectangle {
+            border-width: list-focus.has-focus ? 1px : 0px;
+            border-color: Theme.amber;
+        }
+    }
+
+    if TalkView.waiting: VerticalLayout {
+        vertical-stretch: 0;
+        padding-left: 12px;
+        padding-right: 12px;
+        padding-bottom: 6px;
+        Paragraph {
+            text: "Delivered only when you are both online. Ephemeral messages are lost after 12 h or when you close Akiba.";
+            font-size: 12px;
+        }
+    }
+    Rectangle {
+        vertical-stretch: 0;
+        height: 1px;
+        background: Theme.line;
+    }
+    HorizontalLayout {
+        vertical-stretch: 0;
+        padding: 8px;
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 8px;
+        Btn {
+            text: TalkView.permanent ? "Permanent ▾" : "Ephemeral · 12h ▾";
+            label: "Message mode: " + (TalkView.permanent ? "permanent" : "ephemeral, 12 hours");
+            accessible-description: "Switches between ephemeral and permanent";
+            accessible-live-region: polite;
+            framed: true;
+            strong: true;
+            bold: false;
+            clicked => { TalkView.toggle-mode(); }
+        }
+        composer := Field {
+            horizontal-stretch: 1;
+            bare: true;
+            label: "Message " + TalkView.label;
+            placeholder: "Message " + TalkView.label + " · Enter to send · " + (TalkView.permanent ? "/eph for 12 h only" : "/perm to keep");
+            text <=> TalkView.draft;
+            accepted => { TalkView.submit(self.text); }
+        }
+    }
+}

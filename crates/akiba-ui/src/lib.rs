@@ -3,34 +3,55 @@
 //! The windows are described in `akiba-ui-generated`, the only crate that relaxes that
 //! lint, for the code Slint generates (ADR 0013).
 
+use std::cell::RefCell;
 use std::rc::Rc;
+use std::time::Duration;
 
-use akiba_proto::identity::{Nick, NickError};
+use akiba_messages::clock::Clock;
+use akiba_proto::identity::Nick;
+use akiba_tor::problems::TorProblems;
 use akiba_tor::{BridgeConfig, BridgeKind, bridges};
-pub use akiba_ui_generated::{AboutWindow, AppWindow, BridgeOption, Screen};
+pub use akiba_ui_generated::{
+    AboutWindow, AppWindow, Asking, BridgeOption, ContactRow, MessageRow, PhraseStep, PhraseView,
+    Screen, TalkView,
+};
 use slint::{
-    CloseRequestResponse, ComponentHandle, ModelRc, PlatformError, SharedString, VecModel,
+    CloseRequestResponse, ComponentHandle, ModelRc, PlatformError, SharedString, Timer, TimerMode,
+    VecModel,
 };
 use zeroize::Zeroizing;
 
 pub mod bridge;
+pub mod commands;
+mod conversations;
 pub mod flow;
+mod main_screen;
 mod password;
+mod phrase_panel;
 pub mod profile_dir;
 
+use bridge::Update;
 use flow::Request;
+use main_screen::MainScreen;
 use password::Strength;
 
 /// The application's windows, wired to each other. They start hidden.
 pub struct Windows {
     pub app: AppWindow,
     pub about: AboutWindow,
+    main: Rc<RefCell<MainScreen>>,
+    /// Counts down on the main screen.
+    _seconds: Timer,
 }
 
 impl Windows {
-    /// Creates the windows; `ask` gets what the person asks for. Call it on the thread
-    /// that runs the event loop.
-    pub fn new(ask: impl Fn(Request) + 'static) -> Result<Self, PlatformError> {
+    /// Creates the windows; `ask` gets what the person asks for, `problems` is what arti's
+    /// logs say. Call it on the thread that runs the event loop.
+    pub fn new(
+        ask: impl Fn(Request) + 'static,
+        clock: impl Clock + 'static,
+        problems: Option<TorProblems>,
+    ) -> Result<Self, PlatformError> {
         let app = AppWindow::new()?;
         let about = AboutWindow::new()?;
 
@@ -56,14 +77,111 @@ impl Windows {
             CloseRequestResponse::HideWindow
         });
 
-        let ask = Rc::new(ask);
+        let ask: Rc<dyn Fn(Request)> = Rc::new(ask);
         wire_profile(&app, ask.clone());
-        wire_bridges(&app, ask);
-        Ok(Self { app, about })
+        wire_bridges(&app, ask.clone());
+        let main = MainScreen::new(&app, ask, Box::new(clock), problems);
+        let main = Rc::new(RefCell::new(main));
+        wire_main(&app, &main);
+        let seconds = Timer::default();
+        let (weak, ticking) = (app.as_weak(), main.clone());
+        seconds.start(TimerMode::Repeated, Duration::from_secs(1), move || {
+            if let Some(app) = weak.upgrade() {
+                ticking.borrow_mut().tick(&app);
+            }
+        });
+        Ok(Self {
+            app,
+            about,
+            main,
+            _seconds: seconds,
+        })
+    }
+
+    pub fn show(&self, update: Update) {
+        self.show_all([update]);
+    }
+
+    /// Several at once: the screen is drawn again only once.
+    pub fn show_all(&self, updates: impl IntoIterator<Item = Update>) {
+        let mut main = self.main.borrow_mut();
+        for update in updates {
+            bridge::show(update, &self.app, &mut main);
+        }
+        main.refresh(&self.app);
     }
 }
 
-fn wire_profile(app: &AppWindow, ask: Rc<impl Fn(Request) + 'static>) {
+fn wire_main(app: &AppWindow, main: &Rc<RefCell<MainScreen>>) {
+    // Does what the person asks, then shows the result.
+    let act = |weak: slint::Weak<AppWindow>, action: fn(&mut MainScreen)| {
+        let main = main.clone();
+        move || {
+            if let Some(app) = weak.upgrade() {
+                let mut main = main.borrow_mut();
+                action(&mut main);
+                main.refresh(&app);
+            }
+        }
+    };
+    // The same for something typed: false when it is refused, with a notice.
+    let take = |weak: slint::Weak<AppWindow>,
+                action: fn(&mut MainScreen, &str) -> Result<(), String>| {
+        let main = main.clone();
+        move |typed: SharedString| {
+            let Some(app) = weak.upgrade() else {
+                return false;
+            };
+            let mut main = main.borrow_mut();
+            let result = action(&mut main, &typed);
+            let accepted = result.is_ok();
+            app.set_notice(result.err().unwrap_or_default().into());
+            if accepted {
+                main.refresh(&app);
+            }
+            accepted
+        }
+    };
+    let weak = || app.as_weak();
+
+    let talk = app.global::<TalkView>();
+    let (window, opened) = (weak(), main.clone());
+    talk.on_open_contact(move |index| {
+        if let Some(app) = window.upgrade() {
+            let mut main = opened.borrow_mut();
+            main.open_at(index);
+            main.refresh(&app);
+        }
+    });
+    talk.on_toggle_mode(act(weak(), MainScreen::toggle_mode));
+    let (window, submitted) = (weak(), main.clone());
+    talk.on_submit(move |line| {
+        if let Some(app) = window.upgrade() {
+            let mut main = submitted.borrow_mut();
+            let refused = main.submit(&line).err();
+            if refused.is_none() {
+                // First: another conversation may open, with its own draft.
+                app.global::<TalkView>().set_draft(SharedString::default());
+            }
+            app.set_notice(refused.unwrap_or_default().into());
+            main.refresh(&app);
+        }
+    });
+    talk.on_rename(take(weak(), MainScreen::rename));
+    talk.on_remove(act(weak(), MainScreen::remove));
+
+    let phrase = app.global::<PhraseView>();
+    phrase.on_open_panel(act(weak(), MainScreen::open_phrase));
+    phrase.on_close_panel(act(weak(), MainScreen::close_phrase));
+    phrase.on_create(act(weak(), MainScreen::create_phrase));
+    phrase.on_join(take(weak(), MainScreen::join));
+    phrase.on_same_code(act(weak(), |main| main.answer_code(true)));
+    phrase.on_other_code(act(weak(), |main| main.answer_code(false)));
+    phrase.on_give_up(act(weak(), MainScreen::give_up_phrase));
+    phrase.on_open_added(act(weak(), MainScreen::open_added));
+}
+
+fn wire_profile(app: &AppWindow, ask: Rc<dyn Fn(Request)>) {
     let show_strength = |app: &AppWindow, password: &str| {
         app.set_strength(Strength::of(password).text().into());
     };
@@ -115,11 +233,7 @@ fn new_profile(
     password: &SharedString,
     again: &SharedString,
 ) -> Result<Request, String> {
-    let nick = Nick::parse(nick).map_err(|e| match e {
-        NickError::Empty => "Choose a nickname.",
-        NickError::TooLong => "The nickname is too long: 24 characters at most.",
-        NickError::ForbiddenChar(_) => "In a nickname, only letters, digits, - and _ are allowed.",
-    })?;
+    let nick = Nick::parse(nick).map_err(bridge::nick_error)?;
     if Strength::of(password) == Strength::TooShort {
         return Err("The password is too short: 8 characters at least.".into());
     }
@@ -130,7 +244,7 @@ fn new_profile(
     Ok(Request::Create { nick, password })
 }
 
-fn wire_bridges(app: &AppWindow, ask: Rc<impl Fn(Request) + 'static>) {
+fn wire_bridges(app: &AppWindow, ask: Rc<dyn Fn(Request)>) {
     let options = BridgeKind::ALL.map(|kind| BridgeOption {
         name: bridge::bridge_name(kind).into(),
         outside_tor: kind.leaves_tor(),

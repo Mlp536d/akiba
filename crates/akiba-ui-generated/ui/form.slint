@@ -39,6 +39,9 @@ export component Field inherits VerticalLayout {
     // Hidden on screen, and never given to screen readers.
     in property <bool> password;
     in property <bool> multi-line;
+    // The label is only for screen readers; the placeholder says the rest.
+    in property <bool> bare;
+    in property <string> placeholder;
     in-out property <string> text <=> input.text;
     callback edited(string);
     callback accepted;
@@ -46,7 +49,7 @@ export component Field inherits VerticalLayout {
     spacing: 4px;
     forward-focus: input;
 
-    Text {
+    if !root.bare: Text {
         text: root.label;
         color: Theme.dim;
         accessible-role: none;
@@ -54,6 +57,7 @@ export component Field inherits VerticalLayout {
     Rectangle {
         accessible-role: text-input;
         accessible-label: root.label;
+        accessible-placeholder-text: root.placeholder;
         accessible-value: root.password ? "" : input.text;
         accessible-action-set-value(value) => {
             input.text = value;
@@ -71,6 +75,17 @@ export component Field inherits VerticalLayout {
             width: parent.width - 16px;
             height: parent.height - 10px;
             clip: true;
+
+            if root.placeholder != "" && input.text == "" && input.preedit-text == "": Text {
+                x: 0px;
+                width: parent.width;
+                height: parent.height;
+                text: root.placeholder;
+                color: Theme.muted;
+                vertical-alignment: center;
+                overflow: elide;
+                accessible-role: none;
+            }
 
             input := TextInput {
                 // The text moves so that the cursor stays in the frame.

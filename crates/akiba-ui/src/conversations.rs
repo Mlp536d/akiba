@@ -1,0 +1,278 @@
+//! The contacts and what was said with each one, as the core told it. Nothing here is
+//! written to the disk.
+
+use std::collections::HashMap;
+
+use akiba_core::events::{ContactView, MessageState, MessageView};
+use akiba_proto::identity::{Nick, PublicIdentity};
+use akiba_proto::message::{Body, MessageKey, MessageMode, RoomId, Timestamp};
+use slint::SharedString;
+use time::{OffsetDateTime, UtcOffset};
+
+use crate::{ContactRow, MessageRow};
+
+/// Life of an ephemeral message, in minutes.
+const EPHEMERAL_MINUTES: u64 = 12 * 60;
+
+struct Shown {
+    message: MessageView,
+    time: SharedString,
+    day: SharedString,
+}
+
+impl Shown {
+    fn new(message: MessageView) -> Shown {
+        let (day, time) = day_and_time(message.sent_at);
+        Shown { message, time, day }
+    }
+}
+
+#[derive(Default)]
+pub struct Room {
+    messages: Vec<Shown>,
+    unread: usize,
+    /// Of the next message written here.
+    pub mode: MessageMode,
+    /// Typed, not sent.
+    pub draft: SharedString,
+}
+
+#[derive(Default)]
+pub struct Conversations {
+    me: Option<Nick>,
+    contacts: Vec<ContactView>,
+    /// The rooms of removed contacts stay: the core does not send their messages again if
+    /// they come back.
+    rooms: HashMap<RoomId, Room>,
+    places: HashMap<MessageKey, RoomId>,
+    current: Option<PublicIdentity>,
+}
+
+impl Conversations {
+    /// The nickname comes after the history: messages are new from then on.
+    pub fn set_me(&mut self, nick: Nick) {
+        self.me = Some(nick);
+    }
+
+    pub fn set_contacts(&mut self, mut contacts: Vec<ContactView>) {
+        contacts.sort_by_cached_key(|c| (alike(&c.local_name), c.identity.to_bytes()));
+        for gone in &self.contacts {
+            let kept = contacts.iter().any(|c| c.identity == gone.identity);
+            if let Some(room) = self.rooms.get_mut(&gone.room).filter(|_| !kept) {
+                room.unread = 0;
+                room.draft = SharedString::default();
+            }
+        }
+        self.contacts = contacts;
+        self.current = self.current.filter(|id| self.contact(id).is_some());
+    }
+
+    pub fn set_online(&mut self, id: &PublicIdentity, online: bool) {
+        if let Some(contact) = self.contacts.iter_mut().find(|c| c.identity == *id) {
+            contact.online = online;
+        }
+    }
+
+    pub fn online(&self) -> usize {
+        self.contacts.iter().filter(|c| c.online).count()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.contacts.is_empty()
+    }
+
+    pub fn contact(&self, id: &PublicIdentity) -> Option<&ContactView> {
+        self.contacts.iter().find(|c| c.identity == *id)
+    }
+
+    pub fn current(&self) -> Option<&ContactView> {
+        self.contact(self.current.as_ref()?)
+    }
+
+    pub fn open(&mut self, id: PublicIdentity) {
+        self.current = Some(id);
+    }
+
+    /// The contact at this place in [`Conversations::contact_rows`].
+    pub fn at(&self, index: i32) -> Option<PublicIdentity> {
+        let index = usize::try_from(index).ok()?;
+        Some(self.contacts.get(index)?.identity)
+    }
+
+    pub fn room(&mut self, id: RoomId) -> &mut Room {
+        self.rooms.entry(id).or_default()
+    }
+
+    pub fn add(&mut self, message: MessageView) {
+        let key = message.key;
+        let new = self.me.is_some() && message.state == MessageState::Received;
+        let known = self.places.insert(key, message.room);
+        let room = self.rooms.entry(known.unwrap_or(message.room)).or_default();
+        let shown = Shown::new(message);
+        let place = known.and_then(|_| room.messages.iter().rposition(|m| m.message.key == key));
+        match place {
+            Some(place) => room.messages[place] = shown,
+            None => {
+                room.messages.push(shown);
+                room.unread += usize::from(new);
+            }
+        }
+    }
+
+    pub fn delivered(&mut self, key: &MessageKey) {
+        let room = self.places.get(key).and_then(|id| self.rooms.get_mut(id));
+        let messages = room.into_iter().flat_map(|r| r.messages.iter_mut().rev());
+        for shown in messages.filter(|m| m.message.key == *key).take(1) {
+            shown.message.state = MessageState::Delivered;
+        }
+    }
+
+    pub fn expired(&mut self, key: &MessageKey) {
+        let room = self.places.remove(key);
+        let Some(room) = room.and_then(|id| self.rooms.get_mut(&id)) else {
+            return;
+        };
+        // The oldest go first.
+        if let Some(place) = room.messages.iter().position(|m| m.message.key == *key) {
+            room.messages.remove(place);
+        }
+    }
+
+    /// The person sees this conversation.
+    pub fn read(&mut self, id: RoomId) {
+        self.room(id).unread = 0;
+    }
+
+    /// Whether another name, this person's own included, could be taken for this one.
+    fn ambiguous(&self, contact: &ContactView) -> bool {
+        let name = alike(&contact.local_name);
+        let others = self.contacts.iter();
+        let mut others = others.filter(|c| c.identity != contact.identity);
+        others.any(|c| alike(&c.local_name) == name)
+            || self.me.as_ref().is_some_and(|me| alike(me) == name)
+    }
+
+    /// `lina`, or `lina#a3f9c2e1` when the name alone could mislead.
+    pub fn label(&self, contact: &ContactView) -> String {
+        if self.ambiguous(contact) {
+            with_key(contact)
+        } else {
+            contact.local_name.to_string()
+        }
+    }
+
+    /// The contact named `lina` or `lina#a3f9`, or why there is not exactly one.
+    pub fn find(&self, typed: &str) -> Result<PublicIdentity, String> {
+        let (name, prefix) = match typed.split_once('#') {
+            Some((name, prefix)) => (name, Some(prefix)),
+            None => (typed, None),
+        };
+        let name = name.to_lowercase();
+        let named = self.contacts.iter();
+        let named = named.filter(|c| {
+            let matches = |p| c.fingerprint.matches_prefix(p).unwrap_or(false);
+            alike(&c.local_name) == name && prefix.is_none_or(matches)
+        });
+        let named: Vec<_> = named.collect();
+        match named.as_slice() {
+            [] => Err(format!("{typed} is not one of your contacts.")),
+            [contact] => Ok(contact.identity),
+            several => {
+                let names: Vec<_> = several.iter().map(|c| with_key(c)).collect();
+                Err(format!("Which one? Write {}.", names.join(" or ")))
+            }
+        }
+    }
+
+    pub fn contact_rows(&self, selected: Option<PublicIdentity>) -> Vec<ContactRow> {
+        let row = |contact: &ContactView| ContactRow {
+            name: contact.local_name.as_str().into(),
+            key: match self.ambiguous(contact) {
+                true => slint::format!("#{}", contact.fingerprint),
+                false => SharedString::default(),
+            },
+            online: contact.online,
+            unread: self
+                .rooms
+                .get(&contact.room)
+                .map_or(0, |room| i32::try_from(room.unread).unwrap_or(i32::MAX)),
+            selected: selected == Some(contact.identity),
+        };
+        self.contacts.iter().map(row).collect()
+    }
+
+    pub fn message_rows(&self, contact: &ContactView, now: Timestamp) -> Vec<MessageRow> {
+        let Some(room) = self.rooms.get(&contact.room) else {
+            return Vec::new();
+        };
+        let theirs = SharedString::from(self.label(contact));
+        let mine = self.me.as_ref().map(Nick::as_str).unwrap_or("me");
+        let mine = SharedString::from(mine);
+        let (mut day, _) = day_and_time(now);
+        let row = |shown: &Shown| {
+            let message = &shown.message;
+            let nick = match message.state {
+                MessageState::Received => &theirs,
+                MessageState::Pending | MessageState::Delivered => &mine,
+            };
+            let (text, action) = match &message.body {
+                Body::Text(text) => (text.into(), false),
+                Body::Action(text) => (slint::format!("{nick} {text}"), true),
+            };
+            let new_day = day != shown.day;
+            if new_day {
+                day = shown.day.clone();
+            }
+            MessageRow {
+                day: if new_day { day.clone() } else { "".into() },
+                left: match message.mode {
+                    MessageMode::Ephemeral => time_left(message.sent_at, now),
+                    MessageMode::Permanent => SharedString::default(),
+                },
+                permanent: message.mode == MessageMode::Permanent,
+                time: shown.time.clone(),
+                nick: nick.clone(),
+                text,
+                action,
+                pending: message.state == MessageState::Pending,
+            }
+        };
+        room.messages.iter().map(row).collect()
+    }
+}
+
+/// Names a person could take for one another.
+fn alike(name: &Nick) -> String {
+    name.as_str().to_lowercase()
+}
+
+fn with_key(contact: &ContactView) -> String {
+    format!("{}#{}", contact.local_name, contact.fingerprint)
+}
+
+/// `11h59`
+fn time_left(sent_at: Timestamp, now: Timestamp) -> SharedString {
+    let passed = now.0.saturating_sub(sent_at.0).div_ceil(60_000);
+    let left = EPHEMERAL_MINUTES.saturating_sub(passed);
+    slint::format!("{}h{:02}", left / 60, left % 60)
+}
+
+/// On this computer's clock.
+fn day_and_time(at: Timestamp) -> (SharedString, SharedString) {
+    let utc = i64::try_from(at.0 / 1000)
+        .ok()
+        .and_then(|seconds| OffsetDateTime::from_unix_timestamp(seconds).ok());
+    // None: near the last date `time` knows, the local one can be past it.
+    let local = utc.and_then(|utc| {
+        let offset = UtcOffset::local_offset_at(utc).unwrap_or(UtcOffset::UTC);
+        utc.checked_to_offset(offset)
+    });
+    let Some(at) = local else {
+        return ("unknown date".into(), "--:--".into());
+    };
+    let (year, month, day) = at.to_calendar_date();
+    (
+        slint::format!("{year:04}-{:02}-{day:02}", u8::from(month)),
+        slint::format!("{:02}:{:02}", at.hour(), at.minute()),
+    )
+}

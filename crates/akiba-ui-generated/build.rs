@@ -19,14 +19,38 @@ const FONTS: [(&str, &str); 5] = [
     ),
 ];
 
+/// JetBrains Mono draws `!=` or `->` as one sign, through its feature `calt`, which is on by
+/// default. A message must show what was typed: the feature gets a name that nothing turns on
+/// (and that keeps the list of features in order).
+fn remove_ligatures(font: &mut [u8]) {
+    let u16_at = |font: &[u8], at: usize| usize::from(u16::from_be_bytes([font[at], font[at + 1]]));
+    let u32_at = |font: &[u8], at: usize| (u16_at(font, at) << 16) | u16_at(font, at + 2);
+    // The list of tables, then in GSUB the list of features: a name and an offset each.
+    let gsub = (0..u16_at(font, 4))
+        .map(|table| 12 + 16 * table)
+        .find(|at| font[*at..].starts_with(b"GSUB"))
+        .map(|at| u32_at(font, at + 8))
+        .expect("the font has substitutions");
+    let features = gsub + u16_at(font, gsub + 6);
+    let calt = (0..u16_at(font, features))
+        .map(|feature| features + 2 + 6 * feature)
+        .find(|at| font[*at..].starts_with(b"calt"))
+        .expect("the font has ligatures");
+    font[calt..calt + 4].copy_from_slice(b"caaa");
+}
+
 fn main() {
     let assets = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap()).join("../../assets/fonts");
     let fonts = PathBuf::from(env::var("OUT_DIR").unwrap()).join("fonts");
     fs::create_dir_all(&fonts).unwrap();
     for (source, name) in FONTS {
         let source = assets.join(source);
-        fs::copy(&source, fonts.join(name))
-            .unwrap_or_else(|e| panic!("cannot copy {}: {e}", source.display()));
+        let mut font =
+            fs::read(&source).unwrap_or_else(|e| panic!("cannot read {}: {e}", source.display()));
+        if name.starts_with("mono") {
+            remove_ligatures(&mut font);
+        }
+        fs::write(fonts.join(name), font).unwrap_or_else(|e| panic!("cannot write {name}: {e}"));
         println!("cargo:rerun-if-changed={}", source.display());
     }
 

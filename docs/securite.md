@@ -126,7 +126,10 @@ L'interface native (Slint, ADR 0007) supprime la surface « webview » de la ver
 ### Interface (Slint)
 
 - Rien n'est chargé depuis le réseau. Polices embarquées dans le binaire.
-- Texte des messages toujours affiché brut, sans interprétation.
+- Texte des messages toujours affiché brut, sans interprétation. Les ligatures de la police sont retirées à la compilation : `!=` ou `->` restent les signes tapés.
+- Slint n'efface pas ses copies des textes affichés ou tapés : messages, brouillons et phrase code restent en mémoire jusqu'à leur réutilisation, comme le mot de passe. Rien n'est écrit sur disque.
+- « Copy » met la phrase code dans le presse-papiers du système : les autres logiciels peuvent la lire, et l'historique du presse-papiers peut la garder. La phrase ne sert qu'une fois, une heure au plus, et le code à comparer révèle une personne placée entre les deux.
+- La date d'un message permanent est choisie par son auteur : une date fausse s'affiche telle quelle, une date impossible donne « unknown date ».
 - Liens non cliquables dans le MVP. Si l'ouverture d'un lien arrive plus tard, ce sera dans le navigateur du système, seulement après un avertissement explicite qui rappelle que ce navigateur ne passe pas par Tor, jamais automatiquement.
 - Images affichées seulement après ré-encodage par le cœur.
 

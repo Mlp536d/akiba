@@ -13,13 +13,13 @@ use akiba_core::events::{
 };
 use akiba_core::framing::{read_frame, write_frame};
 use akiba_core::handshake::{InviteId, NewContact};
-use akiba_core::phrase::VerificationCode;
+use akiba_core::phrase::{Phrase, VerificationCode};
 use akiba_core::runtime::{Runtime, RuntimeHandle};
 use akiba_core::session::{AuthStep, ClientAuth, ServerAuth};
 use akiba_messages::clock::{Clock, ManualClock};
 use akiba_mls::dm::DmGroup;
 use akiba_proto::identity::{Identity, Nick, PublicIdentity};
-use akiba_proto::message::{Body, MessageKey, MessageMode, Timestamp};
+use akiba_proto::message::{Body, MessageKey, MessageMode, RoomId, Timestamp};
 use akiba_proto::phrase::AbortReason;
 use akiba_proto::session::{SessionBody, SessionFrame, decode_frame, encode_frame};
 use akiba_store::kdf::KdfParams;
@@ -706,6 +706,76 @@ async fn names_and_nick_can_change() {
     noor.join(&phrase).await;
     assert_eq!(noor.code().await.3, nick("kenji2"));
     lina.quit().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_nickname_is_told_after_the_history_and_after_each_change() {
+    let (_net, mut kenji, mut lina) = friends().await;
+    let key = kenji.say(lina.me(), MessageMode::Permanent, "kept").await;
+    kenji.delivered(key).await;
+    lina.message("kept").await;
+    let mut kenji = kenji.quit().await.start(TokioClock(Instant::now()));
+    // What comes before is the past: nothing in it is new.
+    let mut before = Vec::new();
+    loop {
+        let next = tokio::time::timeout(s(60), kenji.handle.events.recv());
+        let event = next.await.expect("no nickname").unwrap();
+        if matches!(&event, Event::Nick(name) if *name == nick("kenji")) {
+            break;
+        }
+        before.push(event);
+    }
+    assert!(before.iter().any(|e| matches!(e, Event::Contacts(_))));
+    assert!(before.iter().any(|e| matches!(e, Event::Message(_))));
+    kenji.send(Command::SetNick(nick("kenji2"))).await;
+    kenji
+        .wait("nick", |e| {
+            matches!(e, Event::Nick(name) if *name == nick("kenji2")).then_some(())
+        })
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_contact_comes_with_the_room_of_its_messages() {
+    let (_net, mut kenji, lina) = friends().await;
+    kenji
+        .send(Command::RenameContact(lina.me(), nick("lina2")))
+        .await;
+    let room = kenji.contacts(1).await[0].room;
+    let key = kenji.say(lina.me(), MessageMode::Ephemeral, "hi").await;
+    assert_eq!(key.author, kenji.me());
+    assert_eq!(room, RoomId::direct(&kenji.me(), &lina.me()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_typed_phrase_can_be_given_up() {
+    let (_net, mut kenji, mut lina) = strangers();
+    // While calling: nobody is ever reached, and no error comes later.
+    let nowhere = Phrase::generate().to_string();
+    lina.join(&typed(&nowhere)).await;
+    lina.send(Command::CancelJoin).await;
+    let told = lina.within(s(600), |e| match e {
+        Event::Error(_) | Event::ExchangeCode { .. } => Some(()),
+        _ => None,
+    });
+    assert_eq!(told.await, None);
+    // While comparing the codes: both sides are told.
+    exchange(&mut kenji, &mut lina).await;
+    lina.send(Command::CancelJoin).await;
+    for node in [&mut kenji, &mut lina] {
+        assert_eq!(refused(&node.ended().await), Some(AbortReason::Cancelled));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn giving_up_a_typed_phrase_leaves_the_issued_one() {
+    let (_net, mut kenji, mut lina) = strangers();
+    let (_, issuer_id, _) = exchange(&mut kenji, &mut lina).await;
+    kenji.send(Command::CancelJoin).await;
+    let ended = kenji.within(s(30), |e| {
+        matches!(e, Event::ExchangeEnded { id, .. } if *id == issuer_id).then_some(())
+    });
+    assert_eq!(ended.await, None);
 }
 
 #[tokio::test(start_paused = true)]

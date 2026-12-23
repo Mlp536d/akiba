@@ -35,7 +35,7 @@ const COMMIT_DOMAIN: &str = "akiba/phrase/v1/commit";
 const TRANSCRIPT_DOMAIN: &str = "akiba/phrase/v1/transcript";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct InviteId(u64);
+pub struct InviteId(pub u64);
 
 enum InviteState {
     Open { mono: Duration, wall: Timestamp },

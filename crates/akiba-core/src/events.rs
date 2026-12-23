@@ -48,7 +48,7 @@ impl fmt::Debug for PhraseText {
 
 /// One phrase exchange, on either side, for the life of the runtime.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ExchangeId(pub(crate) u64);
+pub struct ExchangeId(pub u64);
 
 #[derive(Debug)]
 pub enum Command {
@@ -58,6 +58,8 @@ pub enum Command {
     CancelPhrase(InviteId),
     /// Replaces a previous attempt that has not reached anyone yet.
     JoinWithPhrase(PhraseText),
+    /// Gives up the phrase typed here, up to the end of its exchange.
+    CancelJoin,
     ConfirmCode(ExchangeId),
     RejectCode(ExchangeId),
     Send {
@@ -90,6 +92,8 @@ pub enum ExchangeOutcome {
 pub struct ContactView {
     pub identity: PublicIdentity,
     pub local_name: Nick,
+    /// Of the messages exchanged with this contact.
+    pub room: RoomId,
     pub fingerprint: Fingerprint,
     pub online: bool,
 }
@@ -140,6 +144,9 @@ pub enum Event {
         id: ExchangeId,
         outcome: ExchangeOutcome,
     },
+    /// The nickname of the profile: at the start, once the history is sent, then
+    /// after every change.
+    Nick(Nick),
     /// The whole list, at the start and after every change.
     Contacts(Vec<ContactView>),
     ContactOnline {

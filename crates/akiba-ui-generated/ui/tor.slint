@@ -87,6 +87,10 @@ export component TorScreen inherits VerticalLayout {
     callback use-builtin(int);
     callback use-pasted(int, string);
     callback use-none;
+    // The conversations can be read without Tor.
+    callback leave;
+
+    property <bool> connected: root.percent == 100;
 
     spacing: 12px;
     alignment: start;
@@ -102,7 +106,7 @@ export component TorScreen inherits VerticalLayout {
     if !root.failed: VerticalLayout {
         spacing: 6px;
         Text {
-            text: "Connecting to Tor" + (root.bridges != "" ? " through " + root.bridges + " bridges" : "") + ": " + root.percent + " %";
+            text: (root.connected ? "Connected to Tor" : "Connecting to Tor") + (root.bridges != "" ? " through " + root.bridges + " bridges" : "") + (root.connected ? "" : ": " + root.percent + " %");
             color: Theme.fg;
         }
         Rectangle {
@@ -123,8 +127,17 @@ export component TorScreen inherits VerticalLayout {
         }
     }
     Notice { text: root.notice; }
+    // Without Tor's client, the conversations are not there either.
+    if !root.failed: HorizontalLayout {
+        alignment: start;
+        Btn {
+            text: "Read your conversations";
+            framed: true;
+            clicked => { root.leave(); }
+        }
+    }
     if root.offered || root.failed: BridgeChoice {
-        title: root.failed ? "How should Akiba reach Tor?" : root.bridges != "" ? "These bridges do not work so far. Try others?" : "Tor seems blocked on this network. Use a bridge?";
+        title: root.failed ? "How should Akiba reach Tor?" : root.connected ? "Change how Akiba reaches Tor" : root.bridges != "" ? "These bridges do not work so far. Try others?" : "Tor seems blocked on this network. Use a bridge?";
         options: root.options;
         direct: root.failed || root.bridges != "";
         use-builtin(kind) => { root.use-builtin(kind); }

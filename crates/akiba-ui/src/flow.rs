@@ -28,6 +28,8 @@ pub enum Request {
     },
     Unlock(Zeroizing<String>),
     UseBridges(Option<BridgeConfig>),
+    /// For the core, once it runs.
+    Core(Command),
 }
 
 /// Without the passwords.
@@ -37,6 +39,7 @@ impl fmt::Debug for Request {
             Request::Create { nick, .. } => write!(f, "Create({nick}, ..)"),
             Request::Unlock(_) => f.write_str("Unlock(..)"),
             Request::UseBridges(config) => write!(f, "UseBridges({config:?})"),
+            Request::Core(command) => write!(f, "Core({command:?})"),
         }
     }
 }
@@ -131,7 +134,7 @@ async fn open_profile(
                 .await
             }
             Request::Unlock(password) => slowly(move || Runtime::open(&dir, &password)).await,
-            Request::UseBridges(_) => continue,
+            Request::UseBridges(_) | Request::Core(_) => continue,
         };
         match opened {
             Ok(profile) => return Some(profile),
@@ -178,6 +181,7 @@ async fn follow(mut core: RuntimeHandle, mut requests: Requests, show: impl Fn(U
                 let command = match request {
                     Some(Request::UseBridges(bridges)) => Command::UseBridges(bridges),
                     // The profile is open already.
+                    Some(Request::Core(command)) => command,
                     Some(Request::Create { .. } | Request::Unlock(_)) => continue,
                     None => break,
                 };

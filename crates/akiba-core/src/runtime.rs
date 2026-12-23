@@ -542,10 +542,14 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
             Command::CreatePhrase => self.create_phrase()?,
             Command::CancelPhrase(id) => self.cancel_phrase(id),
             Command::JoinWithPhrase(text) => self.join(&text)?,
+            Command::CancelJoin => self.cancel_join(),
             Command::ConfirmCode(id) => self.answer(id, true),
             Command::RejectCode(id) => self.answer(id, false),
             Command::Send { to, mode, body } => self.send_message(to, mode, body)?,
-            Command::SetNick(nick) => self.local.profile.set_nick(&self.local.store, nick)?,
+            Command::SetNick(nick) => {
+                self.local.profile.set_nick(&self.local.store, nick)?;
+                self.show_nick();
+            }
             Command::RenameContact(id, name) => {
                 if !self.local.book.rename(&self.local.store, &id, name)? {
                     return Err(UserError::UnknownContact);
@@ -1106,9 +1110,11 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
     // Contacts.
 
     fn contact_view(&self, id: &PublicIdentity) -> Option<ContactView> {
+        let contact = self.local.book.get(id)?;
         Some(ContactView {
             identity: *id,
-            local_name: self.local.book.get(id)?.local_name.clone(),
+            local_name: contact.local_name.clone(),
+            room: contact.room,
             fingerprint: id.fingerprint(),
             online: self.sessions.contains_key(id),
         })
@@ -1131,6 +1137,12 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         for contact in contacts {
             self.show_conversation(&contact);
         }
+        self.show_nick();
+    }
+
+    fn show_nick(&mut self) {
+        let nick = self.local.profile.nick.clone();
+        self.out.push_back(Event::Nick(nick));
     }
 
     /// Ends every connection and call with a contact whose keys will change.
@@ -1343,6 +1355,11 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         self.joining = Some(Joining { id, call: None });
         self.derive_keys(phrase, move |keys| Inbox::JoinKeys(id, keys));
         Ok(())
+    }
+
+    fn cancel_join(&mut self) {
+        self.stop_joining();
+        self.cancel_exchanges(|e| e.invite.is_none());
     }
 
     /// The keys, if the temporary service was being called.

@@ -2,7 +2,7 @@
 
 - **Police** : JetBrains Mono 2.304, police à chasse fixe de toute l'interface (4 graisses et styles embarqués).
 - **Auteur** : copyright 2020 The JetBrains Mono Project Authors.
-- **Source** : dépôt officiel `github.com/JetBrains/JetBrainsMono`, étiquette `v2.304`, dossier `fonts/ttf`, téléchargé le 23/12/2026 avec l'accord du porteur. Fichiers non modifiés.
+- **Source** : dépôt officiel `github.com/JetBrains/JetBrainsMono`, étiquette `v2.304`, dossier `fonts/ttf`, téléchargé le 23/12/2026 avec l'accord du porteur. Fichiers du dépôt non modifiés.
 - **Licence** : SIL Open Font License 1.1, texte complet dans `OFL.txt`.
 
 | Fichier | Octets | SHA-256 |
@@ -16,4 +16,4 @@
 
 - Embarquer et redistribuer la police avec l'application est autorisé, même dans un produit payant. La vendre seule est interdit.
 - Le copyright et la licence doivent accompagner la police : la fenêtre « About » les cite, et les paquets d'installation devront contenir `OFL.txt`.
-- Une version modifiée ne pourrait être diffusée que sous la même licence.
+- **Police modifiée à la compilation** : `crates/akiba-ui-generated/build.rs` renomme la fonction de ligatures (`calt` en `caaa`) dans la copie embarquée, pour que `!=` ou `->` restent les signes tapés dans les messages. Cette copie reste sous la même licence, et la licence ne réserve aucun nom de police.
