@@ -296,11 +296,17 @@ impl Parts {
         Ok((0..total)
             .zip(encoded.chunks(PART_BYTES))
             .map(|(index, chunk)| {
-                encode(&RoomBody::Part {
+                let mut part = RoomBody::Part {
                     index,
                     total,
                     bytes: chunk.to_vec(),
-                })
+                };
+                let frame = encode(&part);
+                // The copy of the piece, which can hold message text.
+                if let RoomBody::Part { bytes, .. } = &mut part {
+                    bytes.zeroize();
+                }
+                frame
             })
             .collect())
     }
@@ -311,12 +317,12 @@ impl Parts {
         // Dropped by any error below. The bounds of a part keep the whole within
         // `MAX_PARTS * PART_BYTES`; the body's own bound is checked once whole.
         let pending = self.pending.take();
-        let (index, total, mut bytes) = match decode_body(frame)? {
+        let (index, total, bytes) = match decode_body(frame)? {
             RoomBody::Part {
                 index,
                 total,
                 bytes,
-            } => (index, total, bytes),
+            } => (index, total, Zeroizing::new(bytes)),
             body if pending.is_none() => return Ok(Some(body)),
             _ => return Err(WireError::Malformed),
         };
@@ -336,7 +342,6 @@ impl Parts {
             return Err(WireError::Malformed);
         }
         pending.bytes.extend_from_slice(&bytes);
-        bytes.zeroize();
         pending.next += 1;
         if pending.next < total {
             self.pending = Some(pending);
