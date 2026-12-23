@@ -1,7 +1,7 @@
 # 0005 - Modèle d'accès : salons publics, salons privés, contacts
 
 - **Date** : 18/12/2026
-- **Statut** : acceptée (décisions du porteur de projet, précisées en conception le 18/12/2026). Détail complet : [conception](../superpowers/specs/2026-12-18-akiba-conception.md), sections 5.1 à 5.7 et 5.10.
+- **Statut** : acceptée (décisions du porteur de projet, précisées en conception le 18/12/2026 ; confirmation par les deux personnes le 23/12/2026). Détail complet : [conception](../superpowers/specs/2026-12-18-akiba-conception.md), sections 5.1 à 5.7 et 5.10.
 
 ## Contexte
 
@@ -19,7 +19,7 @@ Il faut savoir qui peut parler à qui, et comment on entre dans un salon, sans s
    - créés librement, invisibles pour les non-membres : ni annuaire, ni lobby, ni relais par des non-membres ;
    - deux façons d'y entrer, réservées au owner et aux modérateurs :
      - `/invite pseudo` : invitation d'un contact par la conversation privée ;
-     - `/invite` seul : phrase de 6 mots, usage unique, expiration (1 h par défaut), annulable. Comparaison d'un code de vérification de 8 chiffres, confirmation par celui qui a émis la phrase. La personne entrée devient son contact.
+     - `/invite` seul : phrase de 6 mots, usage unique, expiration (1 h par défaut), annulable. Comparaison d'un code de vérification de 8 chiffres, confirmation par les deux personnes. La personne entrée devient son contact.
 4. **Rôles et sanctions** (tous les salons) :
    - le owner nomme et retire les modérateurs (`/op`, `/deop`), règle le salon et peut le transmettre (`/owner`) ;
    - le owner et les modérateurs invitent, excluent (`/kick`), bannissent et débannissent (`/ban`, `/unban`), changent le sujet ;

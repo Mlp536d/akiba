@@ -8,7 +8,7 @@ Suivi d'avancement : cocher au fur et à mesure. Chaque étape se termine par un
 
 - [x] Cadrage (`docs/cadrage.md`, `docs/securite.md`, ADR 0001 à 0006)
 - [x] **superpowers:brainstorming** : 12 points ouverts tranchés, maquettes validées, [conception validée](superpowers/specs/2026-12-18-akiba-conception.md) le 18/12/2026, ADR 0007 à 0012
-- [ ] **superpowers:writing-plans** : un plan par phase, voir la [feuille de route](superpowers/plans/2026-12-18-akiba-feuille-de-route.md). Plans 0 (spikes), 1 (socle) et 2 (contacts) rédigés, les suivants à la fin de chaque phase
+- [ ] **superpowers:writing-plans** : un plan par phase, voir la [feuille de route](superpowers/plans/2026-12-18-akiba-feuille-de-route.md). Plans 0 (spikes), 1 (socle), 2 (contacts) et 3 (salons privés) rédigés, les suivants à la fin de chaque phase
 
 ## Phase 0 - Spikes (preuves de concept jetables)
 
@@ -38,7 +38,7 @@ Plan 0 exécuté le 19/12/2026, sous Windows seulement. Ce qui reste est repris 
 
 ## Phase 2 - Contacts et conversations privées
 
-[Plan 2](superpowers/plans/2026-12-19-akiba-plan-2-contacts.md), exécuté du 19 au 23/12/2026, **sauf une partie des ponts** (tâche 19). Essayé dans la vraie application sous Windows seulement : deux profils sur le même PC, par le vrai réseau Tor.
+[Plan 2](superpowers/plans/2026-12-19-akiba-plan-2-contacts.md), exécuté du 19 au 23/12/2026 et fusionné dans `main` le 23/12/2026 (CI verte sur les 3 OS), **sauf une partie des ponts** (tâche 19). Essayé dans la vraie application sous Windows seulement : deux profils sur le même PC, par le vrai réseau Tor.
 
 - [x] Contact par phrase code : 6 mots, Argon2id, service onion temporaire, code de vérification, usage unique, expiration, annulation
 - [x] Service onion privé avec « restricted discovery », autorisations des contacts
@@ -51,16 +51,21 @@ Le reste est noté dans la [feuille de route](superpowers/plans/2026-12-18-akiba
 
 ## Phase 3 - Salons privés
 
-- [ ] Création, owner, `/op` et `/deop`, `/invite pseudo`, `/invite` avec phrase et confirmation, `/kick`, `/ban`, `/unban`, `/topic`, `/part`, `/owner`
+[Plan 3](superpowers/plans/2026-12-23-akiba-plan-3-salons.md) rédigé le 23/12/2026, à exécuter.
+
+- [ ] Avant les salons : choix de Tor au premier lancement, limite de 200 Mo par contact, « effacer la conversation », supprimer un message pour tous, pseudos trompeurs refusés
+- [ ] Création, owner, `/op` et `/deop`, `/invite pseudo`, `/invite` avec phrase et confirmation des deux personnes, `/kick`, `/ban`, `/unban`, `/topic`, `/part`, `/owner`
 - [ ] Réglages du owner : « Ephemeral only », « History for new members »
 - [ ] Validation par n'importe quel membre, règle d'ordre (owner, modérateur le plus ancien, plus petite empreinte) et tests de conflit
 - [ ] Départ du owner : transmission, repli sur le modérateur le plus ancien, salon sans owner
+- [ ] Un service onion privé par salon, liaisons entre membres chiffrées en hybride
+- [ ] Reprise d'un salon scindé, rattrapage par résumés entre deux membres
 
 ## Phase 4 - Mesh
 
 - [ ] Gossip à 6 voisins par salon, déduplication, sujet opaque pour les salons privés
 - [ ] Vérifications avant relais : signature, preuve de travail, limite de débit, bannis
-- [ ] Rattrapage par échange de résumés (éphémère de moins de 12 h, historique permanent)
+- [ ] Rattrapage par échange de résumés à l'échelle du mesh (entre deux membres : phase 3)
 - [ ] Banc de test simulé à 20, 200 et 2 000 nœuds, test « salon privé invisible »
 
 ## Phase 5 - Lobby et salons publics
