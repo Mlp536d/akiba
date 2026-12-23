@@ -613,6 +613,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tor_can_start_again_at_once() {
+        let dir = TempDir::new().unwrap();
+        let id = OnionIdentity::generate();
+        for start in 0..5 {
+            let config = {
+                let mut config = client_config(dir.path()).unwrap();
+                config.tor_network().set_fallback_caches(Vec::new());
+                config
+            };
+            let transport = ArtiTransport::start_with(config).await;
+            let transport = transport.unwrap_or_else(|e| panic!("start {start}: {e}"));
+            let service = transport.launch(&id, Some(&keys(1)));
+            assert!(service.is_ok(), "start {start}: {:?}", service.err());
+        }
+    }
+
+    #[tokio::test]
     async fn a_service_never_has_more_than_150_keys() {
         let dir = TempDir::new().unwrap();
         let transport = offline(dir.path()).await;
