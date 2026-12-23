@@ -184,6 +184,33 @@ fn action_text_is_drawn_raw_in_italics() {
 }
 
 #[test]
+fn every_line_of_a_received_text_is_drawn() {
+    init();
+    let probe = TextProbe::new().unwrap();
+    probe.show().unwrap();
+    // The second line is the longest: its width shows that it is there. CR alone and the
+    // Unicode separators are what a hostile sender could use to hide the rest of a message.
+    for text in [
+        "a\nhidden line",
+        "a\r\nhidden line",
+        "a\n\nhidden line",
+        "a\rhidden line",
+        "a\u{2028}hidden line",
+        "a\u{2029}hidden line",
+        "a\u{85}hidden line",
+        "a\u{b}hidden line",
+        "a\u{c}hidden line",
+        "a\u{e541}hidden line",
+    ] {
+        let line = draw(&probe, PLAIN, "hidden line").span();
+        for kind in [MESSAGE, ACTION] {
+            let drawn = draw(&probe, kind, text).span();
+            assert!(drawn + 2 >= line, "{text:?}, kind {kind}: {drawn} < {line}");
+        }
+    }
+}
+
+#[test]
 fn ui_uses_the_embedded_mono_font() {
     init();
     let probe = MonoProbe::new().unwrap();

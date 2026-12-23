@@ -11,7 +11,7 @@ export component TextProbe inherits AkibaWindow {
     in property <int> kind;
     in property <string> value;
     width: 400px;
-    height: 40px;
+    height: 100px;
     background: black;
     if root.kind == 0: Text {
         x: 2px;
@@ -50,7 +50,7 @@ export component MonoProbe inherits AkibaWindow {
     out property <length> size: 20px;
     out property <length> text-width: label.preferred-width;
     width: 400px;
-    height: 40px;
+    height: 100px;
     label := Text {
         text: root.value;
         font-size: root.size;
