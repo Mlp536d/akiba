@@ -1,0 +1,103 @@
+import { Btn } from "button.slint";
+import { Field, Heading, Notice, Paragraph } from "form.slint";
+import { Theme } from "theme.slint";
+
+export component CreateProfileScreen inherits VerticalLayout {
+    in property <string> strength;
+    in property <string> notice;
+    in property <bool> busy;
+    callback password-edited(string);
+    // Nickname, password, password again. False: refused, with a notice.
+    callback create(string, string, string) -> bool;
+
+    function submit() {
+        if !root.busy && root.create(nick.text, password.text, again.text) {
+            password.text = "";
+            again.text = "";
+            root.password-edited("");
+        }
+    }
+
+    spacing: 12px;
+    alignment: start;
+    init => { nick.focus(); }
+
+    Heading { text: "Create your profile"; }
+    Paragraph { text: "It stays on this computer, encrypted with your password. Nobody can give you back a forgotten password."; }
+    nick := Field {
+        label: "Nickname";
+        accepted => { password.focus(); }
+    }
+    password := Field {
+        label: "Password";
+        password: true;
+        edited(text) => { root.password-edited(text); }
+        accepted => { again.focus(); }
+    }
+    Text {
+        text: "Strength: " + root.strength;
+        color: Theme.dim;
+        accessible-live-region: polite;
+    }
+    again := Field {
+        label: "Repeat the password";
+        password: true;
+        accepted => { root.submit(); }
+    }
+    Notice { text: root.notice; }
+    HorizontalLayout {
+        alignment: start;
+        spacing: 12px;
+        Btn {
+            text: "Create profile";
+            framed: true;
+            clicked => { root.submit(); }
+        }
+        if root.busy: Paragraph {
+            text: "Creating the profile...";
+            wrap: no-wrap;
+            vertical-alignment: center;
+            accessible-live-region: polite;
+        }
+    }
+}
+
+export component UnlockScreen inherits VerticalLayout {
+    in property <string> notice;
+    in property <bool> busy;
+    // False: refused, with a notice.
+    callback unlock(string) -> bool;
+
+    function submit() {
+        if !root.busy && root.unlock(password.text) {
+            password.text = "";
+        }
+    }
+
+    spacing: 12px;
+    alignment: start;
+    init => { password.focus(); }
+
+    Heading { text: "Unlock your profile"; }
+    password := Field {
+        label: "Password";
+        password: true;
+        accepted => { root.submit(); }
+    }
+    Notice { text: root.notice; }
+    HorizontalLayout {
+        alignment: start;
+        spacing: 12px;
+        Btn {
+            text: "Unlock";
+            framed: true;
+            clicked => { root.submit(); }
+        }
+        if root.busy: Paragraph {
+            text: "Opening the profile...";
+            wrap: no-wrap;
+            vertical-alignment: center;
+            accessible-live-region: polite;
+        }
+    }
+}

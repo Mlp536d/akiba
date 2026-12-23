@@ -9,9 +9,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use tracing::field::{Field, Visit};
+use tracing::level_filters::LevelFilter;
 use tracing::{Event, Level, Subscriber};
 use tracing_subscriber::Layer;
-use tracing_subscriber::layer::Context;
+use tracing_subscriber::layer::{Context, SubscriberExt};
 
 /// How arti's report of a failed publication starts. The text of a directory
 /// never comes in this one.
@@ -59,7 +60,20 @@ pub fn layer<S: Subscriber>() -> (impl Layer<S>, TorProblems) {
     (Watch(problems.clone()), problems)
 }
 
+/// Installs [`layer`] alone, for the whole application: arti's logs are read here and
+/// written nowhere. `None` if a subscriber is already there.
+pub fn install() -> Option<TorProblems> {
+    let (layer, problems) = layer();
+    let subscriber = tracing_subscriber::registry().with(layer);
+    tracing::subscriber::set_global_default(subscriber).ok()?;
+    Some(problems)
+}
+
 impl<S: Subscriber> Layer<S> for Watch {
+    fn max_level_hint(&self) -> Option<LevelFilter> {
+        Some(LevelFilter::WARN)
+    }
+
     fn on_event(&self, event: &Event<'_>, _: Context<'_, S>) {
         if *event.metadata().level() > Level::WARN {
             return;

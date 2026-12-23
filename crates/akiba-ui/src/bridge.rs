@@ -1,0 +1,112 @@
+//! Between the core and the windows: the only place where what the core says becomes
+//! properties of the interface.
+
+use akiba_core::events::{Event, UserError};
+use akiba_tor::{BridgeError, BridgeKind};
+
+use crate::{AppWindow, Screen};
+
+/// What the application tells the interface to show.
+// Kept unboxed, like `Event`: handled one at a time.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug)]
+pub enum Update {
+    /// This screen, and what it asks for.
+    Ask(Screen),
+    /// The profile was not created or opened: try again.
+    Failed(UserError),
+    /// Tor could not start: nothing is tried until the person chooses how to reach it.
+    TorFailed(UserError),
+    /// The core stopped.
+    Stopped(Option<UserError>),
+    Event(Event),
+}
+
+pub fn show(update: &Update, ui: &AppWindow) {
+    match update {
+        Update::Ask(screen) => {
+            ui.set_busy(false);
+            ui.set_notice("".into());
+            ui.set_screen(*screen);
+        }
+        Update::Failed(error) => {
+            ui.set_busy(false);
+            ui.set_notice(text(error).into());
+        }
+        Update::TorFailed(error) => {
+            ui.set_tor_failed(true);
+            ui.set_notice(tor_text(error).into());
+        }
+        Update::Stopped(error) => {
+            let why = error.as_ref().map(text).unwrap_or_default();
+            let stopped = format!("{why} Akiba has stopped: close it, then open it again.");
+            ui.set_notice(stopped.trim_start().into());
+            ui.set_screen(Screen::None);
+        }
+        Update::Event(event) => apply(event, ui),
+    }
+}
+
+/// The texts of messages must reach the components of `message.slint` as they are.
+pub fn apply(event: &Event, ui: &AppWindow) {
+    match event {
+        Event::TorProgress(progress) => {
+            ui.set_tor_percent(progress.percent.into());
+            // arti's own words stay out: they can hold an address.
+            if progress.blocked.is_some() {
+                ui.set_bridges_offered(true);
+            }
+            if progress.percent == 100 && ui.get_screen() == Screen::Tor {
+                ui.set_notice("".into());
+                ui.set_screen(Screen::Main);
+            }
+        }
+        Event::Bridges(kind) => {
+            ui.set_bridges(kind.map(bridge_name).unwrap_or_default().into());
+            ui.set_tor_failed(false);
+            ui.set_bridges_offered(false);
+            ui.set_notice("".into());
+        }
+        Event::Error(error) => ui.set_notice(text(error).into()),
+        // For the main screen, still to come.
+        Event::Reachability(_)
+        | Event::PhraseCreated { .. }
+        | Event::ExchangeCode { .. }
+        | Event::ExchangeEnded { .. }
+        | Event::Contacts(_)
+        | Event::ContactOnline { .. }
+        | Event::Message(_)
+        | Event::Delivered(_)
+        | Event::Expired(_) => {}
+    }
+}
+
+/// The core has one text per case, in English and without details: only the sentence
+/// is made here.
+pub fn text(error: &UserError) -> String {
+    sentence(&error.to_string())
+}
+
+fn tor_text(error: &UserError) -> String {
+    match error {
+        UserError::Bridge(BridgeError::LyrebirdMissing(_)) => text(error),
+        UserError::Bridge(_) | UserError::ProfileDamaged => {
+            "The bridges kept in your profile cannot be used. Choose again.".into()
+        }
+        _ => "Tor could not start. Check the free space of the disk, then choose again.".into(),
+    }
+}
+
+pub(crate) fn sentence(text: &str) -> String {
+    let mut chars = text.chars();
+    let first = chars.next().map(|c| c.to_uppercase().to_string());
+    format!("{}{}.", first.unwrap_or_default(), chars.as_str())
+}
+
+pub fn bridge_name(kind: BridgeKind) -> &'static str {
+    match kind {
+        BridgeKind::Obfs4 => "obfs4",
+        BridgeKind::Snowflake => "Snowflake",
+        BridgeKind::WebTunnel => "WebTunnel",
+    }
+}

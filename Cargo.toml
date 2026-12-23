@@ -10,3 +10,10 @@ publish = false
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
+
+# Argon2id with the profile's real costs, in tests: 3 s each without optimisation.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3

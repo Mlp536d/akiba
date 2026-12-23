@@ -1,19 +1,60 @@
 import { AboutWindow } from "about.slint";
 import { Btn } from "button.slint";
+import { Notice } from "form.slint";
+import { CreateProfileScreen, UnlockScreen } from "profile.slint";
 import { AkibaWindow, Theme } from "theme.slint";
+import { BridgeOption, TorScreen } from "tor.slint";
 
-export { AboutWindow }
+export { AboutWindow, BridgeOption }
 
-// Main window, from docs/maquettes/maquette-4-fenetre-adaptative.html. Only the title and
-// the About button exist so far.
+export enum Screen {
+    // Before the profile is found, or after a failure: only the notice.
+    none,
+    create,
+    unlock,
+    tor,
+    // The conversations.
+    main,
+}
+
+component StatusText inherits Text {
+    font-size: 12px;
+    color: Theme.dim;
+}
+
+// Main window, from docs/maquettes/maquette-4-fenetre-adaptative.html. The main screen is
+// still empty.
 export component AppWindow inherits AkibaWindow {
     title: "Akiba";
     min-width: 640px;
+    min-height: 480px;
     preferred-width: 1000px;
     preferred-height: 600px;
     default-font-size: root.width < 1280px ? 13px : 14px;
 
     callback about-requested();
+
+    in property <Screen> screen;
+    // An error, for the screen shown.
+    in property <string> notice;
+    // The profile is being created or opened.
+    in property <bool> busy;
+
+    in property <string> strength;
+    callback password-edited(string);
+    callback create-profile(string, string, string) -> bool;
+    callback unlock(string) -> bool;
+
+    in property <int> tor-percent;
+    in property <bool> tor-failed;
+    in property <string> bridges;
+    in-out property <bool> bridges-offered;
+    in property <[BridgeOption]> bridge-options;
+    callback use-builtin-bridges(int);
+    callback use-pasted-bridges(int, string);
+    callback use-no-bridges();
+
+    property <bool> unlocked: root.screen == Screen.tor || root.screen == Screen.main;
 
     // Breakpoints of the mock-up.
     out property <length> side-width: root.width < 900px ? 150px : root.width < 1280px ? 170px : root.width < 1680px ? 200px : 240px;
@@ -30,41 +71,108 @@ export component AppWindow inherits AkibaWindow {
 
     // x and y keep the content out of the window's own size: the width of the window drives
     // the breakpoints, so the content must not drive the width.
-    HorizontalLayout {
+    VerticalLayout {
         x: 0px;
         y: 0px;
         width: root.width;
         height: root.height;
 
-        Rectangle {
-            width: root.side-width;
-            background: Theme.side-bg;
-            Text {
-                x: root.title-x;
-                y: root.title-y;
-                text: "Akiba";
-                font-family: Theme.title-font;
-                font-size: root.title-size;
-                color: Theme.amber;
-            }
-        }
-        Rectangle {
-            width: 1px;
-            background: Theme.line;
-        }
-        VerticalLayout {
-            alignment: start;
-            HorizontalLayout {
-                alignment: end;
-                padding: 6px;
-                Btn {
-                    text: "About";
-                    clicked => { root.about-requested(); }
+        HorizontalLayout {
+            vertical-stretch: 1;
+            Rectangle {
+                width: root.side-width;
+                background: Theme.side-bg;
+                Text {
+                    x: root.title-x;
+                    y: root.title-y;
+                    text: "Akiba";
+                    font-family: Theme.title-font;
+                    font-size: root.title-size;
+                    color: Theme.amber;
                 }
             }
             Rectangle {
-                height: 1px;
+                width: 1px;
                 background: Theme.line;
+            }
+            VerticalLayout {
+                HorizontalLayout {
+                    vertical-stretch: 0;
+                    alignment: end;
+                    padding: 6px;
+                    Btn {
+                        text: "About";
+                        clicked => { root.about-requested(); }
+                    }
+                }
+                Rectangle {
+                    height: 1px;
+                    background: Theme.line;
+                }
+                content := Rectangle {
+                    vertical-stretch: 1;
+                    accessible-role: main;
+
+                    property <length> column: min(480px, self.width - 48px);
+
+                    if root.screen == Screen.create: CreateProfileScreen {
+                        x: 24px;
+                        y: 16px;
+                        width: content.column;
+                        strength: root.strength;
+                        notice: root.notice;
+                        busy: root.busy;
+                        password-edited(text) => { root.password-edited(text); }
+                        create(nick, password, again) => { root.create-profile(nick, password, again) }
+                    }
+                    if root.screen == Screen.unlock: UnlockScreen {
+                        x: 24px;
+                        y: 16px;
+                        width: content.column;
+                        notice: root.notice;
+                        busy: root.busy;
+                        unlock(password) => { root.unlock(password) }
+                    }
+                    if root.screen == Screen.tor: TorScreen {
+                        x: 24px;
+                        y: 16px;
+                        width: content.column;
+                        percent: root.tor-percent;
+                        failed: root.tor-failed;
+                        notice: root.notice;
+                        bridges: root.bridges;
+                        options: root.bridge-options;
+                        offered <=> root.bridges-offered;
+                        use-builtin(kind) => { root.use-builtin-bridges(kind); }
+                        use-pasted(kind, text) => { root.use-pasted-bridges(kind, text); }
+                        use-none => { root.use-no-bridges(); }
+                    }
+                    if root.screen == Screen.none || root.screen == Screen.main: Notice {
+                        x: 24px;
+                        y: 16px;
+                        width: content.column;
+                        text: root.notice;
+                    }
+                }
+            }
+        }
+        Rectangle {
+            height: 1px;
+            background: Theme.line;
+        }
+        Rectangle {
+            vertical-stretch: 0;
+            background: Theme.side-bg;
+            accessible-role: content-info;
+            accessible-label: "Status";
+            HorizontalLayout {
+                padding: 4px;
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 18px;
+                alignment: start;
+                StatusText { text: "Tor: " + (!root.unlocked || root.tor-failed ? "off" : root.tor-percent == 100 ? "connected" : root.tor-percent + " %"); }
+                StatusText { text: "Profile: " + (root.unlocked ? "unlocked" : "locked"); }
             }
         }
     }

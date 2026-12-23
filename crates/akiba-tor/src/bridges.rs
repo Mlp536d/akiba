@@ -54,7 +54,7 @@ pub enum BridgeError {
     /// Lines are counted from 1, empty ones included.
     #[error("line {line} is not a bridge of this kind")]
     BadLine { line: usize },
-    #[error("no bridge")]
+    #[error("no bridge was given")]
     Empty,
 }
 

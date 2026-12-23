@@ -1,0 +1,156 @@
+// What the first screens are made of: titles, text fields, choices, errors.
+
+import { Theme } from "theme.slint";
+
+export component Heading inherits Text {
+    font-size: 16px;
+    font-weight: 700;
+    color: Theme.fg;
+    wrap: word-wrap;
+}
+
+export component Paragraph inherits Text {
+    color: Theme.dim;
+    wrap: word-wrap;
+}
+
+// An error or a warning: framed, so that it does not rely on colour alone. Empty, it
+// takes no room.
+export component Notice inherits VerticalLayout {
+    in property <string> text;
+    if root.text != "": Rectangle {
+        border-width: 1.5px;
+        border-color: Theme.amber;
+        VerticalLayout {
+            padding: 8px;
+            Text {
+                text: root.text;
+                color: Theme.amber;
+                wrap: word-wrap;
+                accessible-live-region: assertive;
+            }
+        }
+    }
+}
+
+// A label and what the person types under it. The label is read with the field.
+export component Field inherits VerticalLayout {
+    in property <string> label;
+    // Hidden on screen, and never given to screen readers.
+    in property <bool> password;
+    in property <bool> multi-line;
+    in-out property <string> text <=> input.text;
+    callback edited(string);
+    callback accepted;
+
+    spacing: 4px;
+    forward-focus: input;
+
+    Text {
+        text: root.label;
+        color: Theme.dim;
+        accessible-role: none;
+    }
+    Rectangle {
+        accessible-role: text-input;
+        accessible-label: root.label;
+        accessible-value: root.password ? "" : input.text;
+        accessible-action-set-value(value) => {
+            input.text = value;
+            root.edited(value);
+        }
+
+        height: root.multi-line ? 76px : 28px;
+        background: Theme.field-bg;
+        border-width: input.has-focus ? 1.5px : 1px;
+        border-color: input.has-focus ? Theme.amber : Theme.field-border;
+
+        area := Rectangle {
+            x: 8px;
+            y: 5px;
+            width: parent.width - 16px;
+            height: parent.height - 10px;
+            clip: true;
+
+            input := TextInput {
+                // The text moves so that the cursor stays in the frame.
+                property <length> scroll-x;
+                property <length> scroll-y;
+                x: max(min(0px, area.width - self.width), min(0px, self.scroll-x));
+                y: max(min(0px, area.height - self.height), min(0px, self.scroll-y));
+                width: root.multi-line ? area.width : max(area.width, self.preferred-width + 2px);
+                height: max(area.height, self.preferred-height);
+                single-line: !root.multi-line;
+                wrap: root.multi-line ? char-wrap : no-wrap;
+                input-type: root.password ? InputType.password : InputType.text;
+                vertical-alignment: root.multi-line ? top : center;
+                color: Theme.fg;
+                selection-background-color: Theme.selection-bg;
+                selection-foreground-color: Theme.fg;
+                accessible-role: none;
+                edited => { root.edited(self.text); }
+                accepted => { root.accepted(); }
+                cursor-position-changed(at) => {
+                    if at.x + self.scroll-x < 0px {
+                        self.scroll-x = -at.x;
+                    } else if at.x + self.scroll-x > area.width - 2px {
+                        self.scroll-x = area.width - 2px - at.x;
+                    }
+                    if at.y + self.scroll-y < 0px {
+                        self.scroll-y = -at.y;
+                    } else if at.y + self.scroll-y > area.height - 18px {
+                        self.scroll-y = area.height - 18px - at.y;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// One of several choices, of which only one is made: Tab reaches it, Enter or Space makes it.
+export component Choice inherits Rectangle {
+    in property <string> text;
+    in property <bool> checked;
+    callback chosen;
+
+    forward-focus: focus;
+    accessible-role: radio-button;
+    accessible-label: root.text;
+    accessible-checkable: true;
+    accessible-checked: root.checked;
+    accessible-action-default => { root.chosen(); }
+
+    HorizontalLayout {
+        padding: 2px;
+        padding-left: 6px;
+        padding-right: 6px;
+        Text {
+            text: (root.checked ? "(x) " : "( ) ") + root.text;
+            color: root.checked ? Theme.amber : Theme.fg;
+            vertical-alignment: center;
+            accessible-role: none;
+        }
+    }
+    Rectangle {
+        border-width: focus.has-focus ? 1px : 0px;
+        border-color: Theme.amber;
+    }
+    TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            focus.focus();
+            root.chosen();
+        }
+    }
+    focus := FocusScope {
+        // See Btn.
+        focus-on-click: false;
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == " " {
+                root.chosen();
+                return accept;
+            }
+            return reject;
+        }
+    }
+}

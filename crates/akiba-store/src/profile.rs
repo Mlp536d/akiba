@@ -26,8 +26,13 @@ fn normalize(password: &str) -> Zeroizing<String> {
     out
 }
 
+/// Length of a password as [`MIN_PASSWORD_CHARS`] counts it.
+pub fn password_chars(password: &str) -> usize {
+    password.nfc().count()
+}
+
 fn check_length(password: &str) -> Result<(), ProfileError> {
-    if password.chars().count() < MIN_PASSWORD_CHARS {
+    if password_chars(password) < MIN_PASSWORD_CHARS {
         return Err(ProfileError::PasswordTooShort);
     }
     Ok(())

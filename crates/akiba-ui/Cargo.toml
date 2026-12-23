@@ -13,10 +13,18 @@ name = "akiba"
 path = "src/main.rs"
 
 [dependencies]
+akiba-core = { version = "0.1.0", path = "../akiba-core" }
+akiba-messages = { version = "0.1.0", path = "../akiba-messages" }
+akiba-proto = { version = "0.1.0", path = "../akiba-proto" }
+akiba-store = { version = "0.1.0", path = "../akiba-store" }
+akiba-tor = { version = "0.1.0", path = "../akiba-tor" }
 akiba-ui-generated = { version = "0.1.0", path = "../akiba-ui-generated" }
 slint = { version = "1.19.1", default-features = false, features = ["compat-1-2", "std"] }
+tokio = { version = "1.54.2", features = ["macros", "rt-multi-thread", "sync", "time"] }
+zeroize = "1.9.2"
 
 [dev-dependencies]
 akiba-ui-generated = { path = "../akiba-ui-generated", features = ["test-hooks"] }
 # Slint's own testing backend: its version must match slint's exactly.
 i-slint-backend-testing = { version = "=1.19.1", features = ["renderer-software"] }
+tempfile = "3.27.0"
