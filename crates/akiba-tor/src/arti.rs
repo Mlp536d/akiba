@@ -29,6 +29,7 @@ use futures::StreamExt;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
+use tokio::time::Instant;
 use tor_cell::relaycell::msg::Connected;
 use tor_config::ExplicitOrAuto;
 use tor_guardmgr::VanguardMode;
@@ -64,6 +65,11 @@ const MAX_CIRCUITS: usize = 512;
 const QUEUE: usize = 16;
 /// Leaves the time for the last bytes to go once a stream is dropped.
 const LINGER: Duration = Duration::from_secs(10);
+/// When the authorized keys are published again after a change: see [`Access`].
+/// - arti waits up to 60 s between two uploads: past twice that, this one leaves at
+///   once, and an earlier upload that ends has nothing left to undo;
+/// - it gives an upload 5 min at most: past that, none is left from before the change.
+const AGAIN: [Duration; 2] = [Duration::from_secs(125), Duration::from_secs(310)];
 
 type Client = TorClient<TokioRustlsRuntime>;
 
@@ -157,7 +163,7 @@ impl ArtiTransport {
     ) -> Result<ArtiService, TransportError> {
         // Never the address: arti names a directory and its logs after it.
         let name = format!("s{}", self.0.next_name.fetch_add(1, Ordering::Relaxed));
-        let config = service_config(&name, authorized, cap)?;
+        let config = service_config(&name, authorized, cap, 0)?;
         let place = Place::take(&self.0, id.address())?;
         let launched = self
             .0
@@ -169,10 +175,26 @@ impl ArtiTransport {
         };
         let (streams, accepted) = mpsc::channel(QUEUE);
         tokio::spawn(answer(requests, streams));
-        Ok(ArtiService {
+        let (changed, changes) = watch::channel(());
+        let access = Arc::new(Access {
             service,
-            accepted,
             name,
+            given: Mutex::new(Given {
+                keys: authorized.map(<[_]>::to_vec),
+                round: 0,
+            }),
+            changed,
+        });
+        // Weak: the service stops as soon as it is dropped.
+        let weak = Arc::downgrade(&access);
+        tokio::spawn(after_each_change(changes, move || {
+            if let Some(access) = weak.upgrade() {
+                access.publish_again();
+            }
+        }));
+        Ok(ArtiService {
+            access,
+            accepted,
             restricted: authorized.is_some(),
             place,
         })
@@ -261,10 +283,13 @@ fn private_dir(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// The keys' names, kept inside arti, alternate with `round`: the same keys given
+/// again make another configuration, without which arti publishes nothing.
 fn service_config(
     name: &str,
     authorized: Option<&[ClientAuthPublic]>,
     cap: usize,
+    round: u32,
 ) -> Result<OnionServiceConfig, TransportError> {
     let bad = || TransportError::Config("arti refused the service's configuration".into());
     let mut config = OnionServiceConfigBuilder::default();
@@ -278,8 +303,9 @@ fn service_config(
         }
         let restricted = config.restricted_discovery();
         restricted.enabled(true);
+        let mark = if round.is_multiple_of(2) { 'c' } else { 'd' };
         for (i, key) in keys.iter().enumerate() {
-            let client = HsClientNickname::from_str(&format!("c{i:03}")).map_err(|_| bad())?;
+            let client = HsClientNickname::from_str(&format!("{mark}{i:03}")).map_err(|_| bad())?;
             let key = HsClientDescEncKey::from(curve25519::PublicKey::from(key.to_bytes()));
             restricted.static_keys().access().push((client, key));
         }
@@ -451,11 +477,93 @@ impl Drop for Place {
     }
 }
 
+/// Who may call a service, as last given to arti.
+struct Given {
+    /// `None`: everyone.
+    keys: Option<Vec<ClientAuthPublic>>,
+    /// Counts what was given: see [`service_config`].
+    round: u32,
+}
+
+/// Gives arti the authorized keys, and again after each change.
+///
+/// arti 0.49 can lose a change: when an earlier upload ends after it, the
+/// directories pass for up to date, and the new keys leave one or two hours
+/// later (tor-hsservice, publish/reactor.rs, their TODO #1098).
+struct Access {
+    service: Arc<RunningOnionService>,
+    name: String,
+    given: Mutex<Given>,
+    /// Told of each change; closed with the service.
+    changed: watch::Sender<()>,
+}
+
+impl Access {
+    fn set(&self, keys: &[ClientAuthPublic]) -> Result<(), TransportError> {
+        let mut given = lock(&self.given);
+        if given.keys.as_deref() == Some(keys) {
+            return Ok(());
+        }
+        self.give(&mut given, Some(keys.to_vec()))?;
+        self.changed.send_replace(());
+        Ok(())
+    }
+
+    /// The current keys, read under the lock: a change made meanwhile is never undone.
+    fn publish_again(&self) {
+        let mut given = lock(&self.given);
+        let keys = given.keys.clone();
+        if self.give(&mut given, keys).is_err() {
+            tracing::warn!("authorized keys not published again");
+        }
+    }
+
+    fn give(
+        &self,
+        given: &mut Given,
+        keys: Option<Vec<ClientAuthPublic>>,
+    ) -> Result<(), TransportError> {
+        let round = given.round.wrapping_add(1);
+        let config = service_config(&self.name, keys.as_deref(), MAX_AUTHORIZED_CLIENTS, round)?;
+        self.service
+            .reconfigure(config, Reconfigure::AllOrNothing)
+            .map_err(|_| TransportError::Config("arti refused the new keys".into()))?;
+        *given = Given { keys, round };
+        Ok(())
+    }
+}
+
+/// Calls `again` at each delay of [`AGAIN`] after the last change, until the
+/// sender is dropped.
+async fn after_each_change(mut changes: watch::Receiver<()>, mut again: impl FnMut()) {
+    let mut last = Instant::now();
+    let mut left = [].iter();
+    let mut next: Option<&Duration> = None;
+    loop {
+        let wait = async {
+            match next {
+                Some(delay) => tokio::time::sleep_until(last + *delay).await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            change = changes.changed() => {
+                if change.is_err() {
+                    return;
+                }
+                last = Instant::now();
+                left = AGAIN.iter();
+            }
+            () = wait => again(),
+        }
+        next = left.next();
+    }
+}
+
 /// Connections already accepted go on after it is dropped.
 pub struct ArtiService {
-    service: Arc<RunningOnionService>,
+    access: Arc<Access>,
     accepted: mpsc::Receiver<ArtiStream>,
-    name: String,
     restricted: bool,
     place: Place,
 }
@@ -473,10 +581,7 @@ impl OnionService for ArtiService {
                 "a service stays open or restricted".into(),
             ));
         }
-        let config = service_config(&self.name, keys, MAX_AUTHORIZED_CLIENTS)?;
-        self.service
-            .reconfigure(config, Reconfigure::AllOrNothing)
-            .map_err(|_| TransportError::Config("arti refused the new keys".into()))
+        keys.map_or(Ok(()), |keys| self.access.set(keys))
     }
 
     fn accept(&mut self) -> impl Future<Output = Option<ArtiStream>> + Send {
@@ -769,6 +874,71 @@ mod tests {
             let refused = service.set_authorized(Some(&keys(bad)));
             assert!(matches!(refused, Err(TransportError::Config(_))));
         }
+    }
+
+    /// arti ignores a configuration equal to the last one.
+    #[test]
+    fn publishing_the_same_keys_again_gives_arti_something_new() {
+        let keys = keys(3);
+        let config = |round| service_config("s1", Some(&keys), 3, round).unwrap();
+        assert_eq!(config(1), config(1));
+        for round in 0..4 {
+            assert_ne!(config(round), config(round + 1), "{round}");
+        }
+    }
+
+    #[tokio::test]
+    async fn keys_are_published_again_and_never_the_earlier_ones() {
+        let dir = TempDir::new().unwrap();
+        let transport = offline(dir.path()).await;
+        let (first, second) = (keys(2), keys(1));
+        let id = OnionIdentity::generate();
+        let service = transport.launch(&id, Some(&first)).unwrap();
+        let access = || {
+            let given = lock(&service.access.given);
+            (given.keys.clone().unwrap(), given.round)
+        };
+        let changes = service.access.changed.subscribe();
+        assert_eq!(access(), (first.clone(), 0));
+        // Nothing to say again when nothing changed.
+        service.set_authorized(Some(&first)).unwrap();
+        assert_eq!(access(), (first, 0));
+        assert!(!changes.has_changed().unwrap());
+
+        service.set_authorized(Some(&second)).unwrap();
+        assert_eq!(access(), (second.clone(), 1));
+        assert!(changes.has_changed().unwrap());
+        service.access.publish_again();
+        assert_eq!(access(), (second.clone(), 2));
+        // Refused keys change nothing.
+        assert!(service.set_authorized(Some(&keys(151))).is_err());
+        assert_eq!(access(), (second, 2));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn each_change_is_published_again_once_earlier_uploads_are_over() {
+        let (change, changes) = watch::channel(());
+        let (done, mut again) = mpsc::unbounded_channel();
+        let start = tokio::time::Instant::now();
+        let task = tokio::spawn(after_each_change(changes, move || {
+            done.send(start.elapsed().as_secs()).unwrap();
+        }));
+        let at = |n| tokio::time::sleep_until(start + Duration::from_secs(n));
+        at(1000).await;
+        assert!(again.try_recv().is_err(), "nothing changed yet");
+        change.send_replace(());
+        at(1200).await;
+        // A second change starts the wait again.
+        change.send_replace(());
+        at(5000).await;
+        let mut seen = Vec::new();
+        while let Ok(time) = again.try_recv() {
+            seen.push(time);
+        }
+        assert_eq!(seen, [1125, 1325, 1510]);
+        // It ends with the service.
+        drop(change);
+        task.await.unwrap();
     }
 
     #[tokio::test]
