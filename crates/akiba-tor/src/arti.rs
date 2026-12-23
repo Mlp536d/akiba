@@ -242,6 +242,8 @@ fn with_bridges(
     config.build().map_err(|_| refused())
 }
 
+/// Readable by its owner only (Unix), created or reset: arti refuses a directory
+/// that others can read, as one restored from a backup can be.
 fn private_dir(dir: &Path) -> io::Result<()> {
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true);
@@ -250,7 +252,13 @@ fn private_dir(dir: &Path) -> io::Result<()> {
         use std::os::unix::fs::DirBuilderExt;
         builder.mode(0o700);
     }
-    builder.create(dir)
+    builder.create(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
 }
 
 fn service_config(
@@ -727,6 +735,7 @@ mod tests {
     async fn traces_of_earlier_services_are_erased() {
         let dir = TempDir::new().unwrap();
         let old = dir.path().join("tor/state/hss/s7/bad_hsdescs");
+        // On Unix, with the usual rights: others can read these directories.
         fs::create_dir_all(&old).unwrap();
         fs::write(old.join("current"), "a refused descriptor").unwrap();
         let transport = offline(dir.path()).await;
