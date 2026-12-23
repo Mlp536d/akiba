@@ -1,10 +1,12 @@
-use akiba_proto::PROTOCOL_VERSION;
 use akiba_proto::identity::Identity;
 use akiba_proto::message::{
-    Body, MAX_TEXT_BYTES, MessageError, MessageMode, RoomId, SignedMessage, Timestamp,
+    Body, MAX_TEXT_BYTES, MessageError, MessageId, MessageKey, MessageMode, RoomId, SignedMessage,
+    Timestamp,
 };
 use akiba_proto::wire::{self, MAX_ENVELOPE_BYTES, WireError};
+use akiba_proto::{PROTOCOL_VERSION, SUPPORTED_VERSIONS};
 use proptest::prelude::*;
+use sha2::{Digest, Sha256};
 
 const ROOM: RoomId = RoomId([9u8; 32]);
 const T: Timestamp = Timestamp(1_800_000_000_000);
@@ -103,5 +105,96 @@ proptest! {
     #[test]
     fn decode_never_panics(bytes in proptest::collection::vec(any::<u8>(), 0..10_000)) {
         let _ = wire::decode(&bytes);
+    }
+}
+
+#[test]
+fn supported_versions_contain_the_written_version() {
+    assert!(SUPPORTED_VERSIONS.contains(&PROTOCOL_VERSION));
+}
+
+#[test]
+fn peek_version_reads_the_leading_varint() {
+    let m = text(MessageMode::Ephemeral, "hi").unwrap();
+    assert_eq!(wire::peek_version(&wire::encode(&m)), Ok(1));
+    assert_eq!(wire::peek_version(&[0x02, 0xFF]), Ok(2));
+    assert_eq!(wire::peek_version(&[]), Err(WireError::Malformed));
+    // Larger than u16::MAX.
+    assert_eq!(
+        wire::peek_version(&[0xFF, 0xFF, 0x7F]),
+        Err(WireError::Malformed)
+    );
+}
+
+#[test]
+fn future_version_is_refused_before_full_parse() {
+    let mut bytes = vec![0x02];
+    bytes.extend([0xFF; 40]);
+    assert_eq!(wire::decode(&bytes), Err(WireError::UnsupportedVersion(2)));
+}
+
+#[test]
+fn verify_refuses_versions_outside_the_range() {
+    let mut m = text(MessageMode::Ephemeral, "hi").unwrap();
+    m.message.version = *SUPPORTED_VERSIONS.end() + 1;
+    assert_eq!(
+        m.verify(),
+        Err(MessageError::UnsupportedVersion(
+            *SUPPORTED_VERSIONS.end() + 1
+        ))
+    );
+}
+
+#[test]
+fn content_hash_changes_with_every_signed_field() {
+    let base = text(MessageMode::Ephemeral, "x").unwrap().message;
+    let h = base.content_hash();
+    assert_eq!(h, <[u8; 32]>::from(Sha256::digest(base.signing_bytes())));
+
+    let mut m = base.clone();
+    m.room = RoomId([8u8; 32]);
+    assert_ne!(m.content_hash(), h);
+    let mut m = base.clone();
+    m.id = MessageId([7u8; 16]);
+    assert_ne!(m.content_hash(), h);
+    let mut m = base.clone();
+    m.author = lina().public();
+    assert_ne!(m.content_hash(), h);
+    let mut m = base.clone();
+    m.sent_at = Timestamp(T.0 + 1);
+    assert_ne!(m.content_hash(), h);
+    let mut m = base.clone();
+    m.mode = MessageMode::Permanent;
+    assert_ne!(m.content_hash(), h);
+    let mut m = base.clone();
+    m.body = Body::Action("x".into());
+    assert_ne!(m.content_hash(), h);
+}
+
+#[test]
+fn message_key_is_author_and_id() {
+    let m = text(MessageMode::Ephemeral, "hi").unwrap();
+    assert_eq!(
+        m.key(),
+        MessageKey {
+            author: kenji().public(),
+            id: m.message.id,
+        }
+    );
+}
+
+#[test]
+fn direct_room_is_symmetric_and_distinct() {
+    let (a, b, c) = (
+        kenji().public(),
+        lina().public(),
+        Identity::from_secret_bytes(&[3u8; 32]).public(),
+    );
+    assert_eq!(RoomId::direct(&a, &b), RoomId::direct(&b, &a));
+    assert_ne!(RoomId::direct(&a, &b), RoomId::direct(&a, &c));
+    // Domain separated: not the bare hash of the two keys, in either order.
+    for (x, y) in [(a, b), (b, a)] {
+        let bare: [u8; 32] = Sha256::digest([x.to_bytes(), y.to_bytes()].concat()).into();
+        assert_ne!(RoomId::direct(&a, &b), RoomId(bare));
     }
 }

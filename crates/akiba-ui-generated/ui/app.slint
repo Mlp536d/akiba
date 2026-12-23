@@ -1,0 +1,222 @@
+import { AboutWindow } from "about.slint";
+import { Btn } from "button.slint";
+import { ConversationScreen, SideColumn, TalkView } from "conversation.slint";
+import { Notice, Paragraph } from "form.slint";
+import { PhrasePanel, PhraseView } from "phrase.slint";
+import { CreateProfileScreen, UnlockScreen } from "profile.slint";
+import { StatusBar } from "status.slint";
+import { AkibaWindow, Theme } from "theme.slint";
+import { BridgeOption, TorScreen } from "tor.slint";
+
+export { AboutWindow, BridgeOption, PhraseView, TalkView }
+
+export enum Screen {
+    // Before the profile is found, or after a failure: only the notice.
+    none,
+    create,
+    unlock,
+    tor,
+    // The conversations.
+    main,
+}
+
+// Main window, from docs/maquettes/maquette-4-fenetre-adaptative.html.
+export component AppWindow inherits AkibaWindow {
+    title: "Akiba";
+    min-width: 640px;
+    min-height: 480px;
+    preferred-width: 1000px;
+    preferred-height: 600px;
+    default-font-size: root.width < 1280px ? 13px : 14px;
+
+    callback about-requested();
+
+    in-out property <Screen> screen;
+    // An error, for the screen shown.
+    in-out property <string> notice;
+    // The profile is being created or opened.
+    in property <bool> busy;
+
+    in property <string> strength;
+    callback password-edited(string);
+    callback create-profile(string, string, string) -> bool;
+    callback unlock(string) -> bool;
+
+    in property <int> tor-percent;
+    in property <bool> tor-failed;
+    in property <string> bridges;
+    in-out property <bool> bridges-offered;
+    in property <[BridgeOption]> bridge-options;
+    callback use-builtin-bridges(int);
+    callback use-pasted-bridges(int, string);
+    callback use-no-bridges();
+
+    // Of the status bar.
+    in property <string> service;
+    in property <int> peers;
+
+    property <bool> unlocked: root.screen == Screen.tor || root.screen == Screen.main;
+
+    // Breakpoints of the mock-up.
+    out property <length> side-width: root.width < 900px ? 150px : root.width < 1280px ? 170px : root.width < 1680px ? 200px : 240px;
+    property <length> title-target: root.width < 900px ? 27px : root.width < 1280px ? 36px : root.width < 1680px ? 45px : 54px;
+
+    // BM Biscuit is drawn on a grid of 9 pixels per em: it is only sharp when one font pixel
+    // covers a whole number of physical pixels, the module. Take the module closest to the
+    // target that keeps "Akiba" (37 font pixels) inside the column, at any display scale.
+    property <length> title-x: round(12px / 1phx) * 1phx;
+    property <length> title-y: round(6px / 1phx) * 1phx;
+    property <int> fitting-module: floor((root.side-width - root.title-x) / 1phx / 37);
+    property <int> title-module: max(1, min(ceil(root.title-target / 1phx / 9 - 0.5), root.fitting-module));
+    out property <length> title-size: root.title-module * 9 * 1phx;
+
+    // x and y keep the content out of the window's own size: the width of the window drives
+    // the breakpoints, so the content must not drive the width.
+    VerticalLayout {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+
+        HorizontalLayout {
+            vertical-stretch: 1;
+            Rectangle {
+                width: root.side-width;
+                background: Theme.side-bg;
+                Text {
+                    x: root.title-x;
+                    y: root.title-y;
+                    text: "Akiba";
+                    font-family: Theme.title-font;
+                    font-size: root.title-size;
+                    color: Theme.amber;
+                }
+                VerticalLayout {
+                    padding-top: root.title-y + root.title-size + 8px;
+                    if root.screen == Screen.main: SideColumn { }
+                    if root.screen != Screen.main: Rectangle { }
+                    HorizontalLayout {
+                        vertical-stretch: 0;
+                        padding: 6px;
+                        alignment: start;
+                        // Also once connected: a network can start to block Tor.
+                        if root.screen == Screen.main: Btn {
+                            text: "Bridges";
+                            clicked => {
+                                root.bridges-offered = true;
+                                root.screen = Screen.tor;
+                            }
+                        }
+                        Btn {
+                            text: "About";
+                            clicked => { root.about-requested(); }
+                        }
+                    }
+                }
+            }
+            Rectangle {
+                width: 1px;
+                background: Theme.line;
+            }
+            VerticalLayout {
+                content := Rectangle {
+                    vertical-stretch: 1;
+                    accessible-role: main;
+
+                    property <length> column: min(480px, self.width - 48px);
+
+                    if root.screen == Screen.create: CreateProfileScreen {
+                        x: 24px;
+                        y: 16px;
+                        width: content.column;
+                        strength: root.strength;
+                        notice: root.notice;
+                        busy: root.busy;
+                        password-edited(text) => { root.password-edited(text); }
+                        create(nick, password, again) => { root.create-profile(nick, password, again) }
+                    }
+                    if root.screen == Screen.unlock: UnlockScreen {
+                        x: 24px;
+                        y: 16px;
+                        width: content.column;
+                        notice: root.notice;
+                        busy: root.busy;
+                        unlock(password) => { root.unlock(password) }
+                    }
+                    if root.screen == Screen.tor: TorScreen {
+                        x: 24px;
+                        y: 16px;
+                        width: content.column;
+                        percent: root.tor-percent;
+                        failed: root.tor-failed;
+                        notice: root.notice;
+                        bridges: root.bridges;
+                        options: root.bridge-options;
+                        offered <=> root.bridges-offered;
+                        use-builtin(kind) => { root.use-builtin-bridges(kind); }
+                        use-pasted(kind, text) => { root.use-pasted-bridges(kind, text); }
+                        use-none => { root.use-no-bridges(); }
+                        leave => { root.screen = Screen.main; }
+                    }
+                    if root.screen == Screen.none: Notice {
+                        x: 24px;
+                        y: 16px;
+                        width: content.column;
+                        text: root.notice;
+                    }
+                    if root.screen == Screen.main: VerticalLayout {
+                        if root.notice != "": HorizontalLayout {
+                            vertical-stretch: 0;
+                            padding: 8px;
+                            padding-left: 12px;
+                            padding-right: 12px;
+                            spacing: 8px;
+                            Notice {
+                                horizontal-stretch: 1;
+                                text: root.notice;
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                Btn {
+                                    text: "Dismiss";
+                                    clicked => { root.notice = ""; }
+                                }
+                            }
+                        }
+                        if PhraseView.open: Rectangle {
+                            vertical-stretch: 1;
+                            PhrasePanel {
+                                x: 24px;
+                                y: 16px;
+                                width: content.column;
+                            }
+                        }
+                        if !PhraseView.open && TalkView.open: ConversationScreen {
+                            vertical-stretch: 1;
+                            font-size: root.default-font-size;
+                        }
+                        if !PhraseView.open && !TalkView.open: Rectangle {
+                            vertical-stretch: 1;
+                            Paragraph {
+                                x: 24px;
+                                y: 16px;
+                                width: content.column;
+                                text: TalkView.alone ? "You have no contacts yet. Add one with a passphrase." : "Choose a conversation on the left.";
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Rectangle {
+            height: 1px;
+            background: Theme.line;
+        }
+        StatusBar {
+            tor: !root.unlocked || root.tor-failed ? "off" : root.tor-percent == 100 ? "connected" : root.tor-percent + " %";
+            service: root.service;
+            peers: root.peers;
+            unlocked: root.unlocked;
+        }
+    }
+}

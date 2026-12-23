@@ -1,0 +1,33 @@
+// Colours of docs/maquettes/maquette-2-invitation-annuaire.html, and the embedded fonts.
+
+import "@akiba-fonts/bm-biscuit.ttf";
+import "@akiba-fonts/mono-regular.ttf";
+import "@akiba-fonts/mono-bold.ttf";
+import "@akiba-fonts/mono-italic.ttf";
+import "@akiba-fonts/mono-bold-italic.ttf";
+
+export global Theme {
+    out property <color> bg: #16181a;
+    out property <color> fg: #d8d6cf;
+    out property <color> side-bg: #1d2023;
+    out property <color> line: #2c3034;
+    out property <color> current-bg: #2e3338;
+    out property <color> muted: #8f8d86;
+    out property <color> dim: #a9a7a0;
+    out property <color> amber: #f0c674;
+    out property <color> selection-bg: #4a5560;
+    out property <color> field-bg: #111315;
+    out property <color> field-border: #5f666d;
+
+    out property <string> mono: "JetBrains Mono";
+    // Only sharp when its size is a multiple of 9 physical pixels (see AppWindow).
+    out property <string> title-font: "BM biscuit";
+}
+
+// Base of every window: no text falls back to a system font by mistake. Characters missing
+// from the embedded fonts (Japanese, emoji) still come from the system.
+export component AkibaWindow inherits Window {
+    background: Theme.bg;
+    default-font-family: Theme.mono;
+    default-font-size: 13px;
+}

@@ -11,7 +11,7 @@ Une messagerie façon IRC moderne, **sans serveur central** : les pairs sont rel
 
 ## Statut
 
-Conception validée, socle (phase 1) en place, spikes de la phase 0 faits sous Windows ; pas encore d'application utilisable. **Projet personnel et prototype : ne pas l'utiliser pour des échanges sensibles avant une revue de sécurité externe.**
+Phases 1 (socle) et 2 (contacts par phrase et conversations privées) codées, sauf une partie des ponts Tor : une première application se compile et se lance, essayée sous Windows seulement. Les salons, le lobby et les images ne sont pas encore là. **Projet personnel et prototype : ne pas l'utiliser pour des échanges sensibles avant une revue de sécurité externe.**
 
 ## Plateformes et langue
 
@@ -27,8 +27,19 @@ Application de bureau entièrement en Rust (interface native Slint, Tor avec art
 
 ## Installation et usage
 
-Pas encore d'application à installer. Le workspace Cargo du socle (phase 1) se construit et se teste avec `cargo build` et `cargo test` ; l'application arrive avec les plans suivants.
+Pas encore d'installateur. Depuis les sources, avec Rust :
+
+```
+cargo run --release --locked -p akiba-ui --bin akiba
+```
+
+Sous Linux, il faut aussi les en-têtes de fontconfig (`libfontconfig-dev` sous Debian et Ubuntu). Les deux personnes doivent avoir l'application ouverte en même temps pour que les messages arrivent.
+
+- Tests : `cargo test --workspace --locked`.
+- Ponts Tor (obfs4, Snowflake, WebTunnel) : il faut poser lyrebird, non fourni, à côté de l'exécutable et coller ses propres lignes de ponts.
 
 ## Crédits
 
+- Interface : faite avec [Slint](https://slint.dev).
+- Police à chasse fixe : JetBrains Mono, licence OFL (voir [la licence](assets/fonts/jetbrains-mono/OFL.txt)).
 - Police du titre : BM Biscuit, BitmapMania / cooz (usage personnel, voir [la licence](assets/fonts/bm-biscuit/LICENCE.md)).

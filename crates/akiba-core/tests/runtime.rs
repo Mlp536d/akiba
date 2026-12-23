@@ -1,0 +1,1426 @@
+//! Whole runtimes, driven by their commands and events, over the in-memory
+//! network. Tokio's clock is paused: waiting an hour takes no time.
+
+use std::fmt;
+use std::path::Path;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+use akiba_core::contacts::{Contact, ContactBook, MAX_CONTACTS, OnionKeys};
+use akiba_core::events::{
+    Command, ContactView, Event, ExchangeId, ExchangeOutcome, MessageState, MessageView,
+    PhraseText, UserError,
+};
+use akiba_core::framing::{read_frame, write_frame};
+use akiba_core::handshake::{InviteId, NewContact};
+use akiba_core::phrase::{Phrase, VerificationCode};
+use akiba_core::runtime::{Runtime, RuntimeHandle};
+use akiba_core::session::{AuthStep, ClientAuth, ServerAuth};
+use akiba_messages::clock::{Clock, ManualClock};
+use akiba_messages::permanent::PermanentLog;
+use akiba_mls::dm::DmGroup;
+use akiba_proto::identity::{Identity, Nick, PublicIdentity};
+use akiba_proto::message::{Body, MessageKey, MessageMode, RoomId, SignedMessage, Timestamp};
+use akiba_proto::phrase::AbortReason;
+use akiba_proto::session::{SessionBody, SessionFrame, decode_frame, encode_frame};
+use akiba_store::kdf::KdfParams;
+use akiba_store::profile::Profile;
+use akiba_store::record::Table;
+use akiba_store::store::EncryptedStore;
+use akiba_tor::mem::{MemNetwork, MemTransport};
+use akiba_tor::{
+    ArtiTransport, BridgeConfig, BridgeError, BridgeKind, ClientAuthPublic, ClientAuthSecret,
+    IsolationToken, OnionAddress, OnionService, Reachability, Transport,
+};
+use tempfile::TempDir;
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::time::Instant;
+
+const FAST: KdfParams = KdfParams {
+    m_cost_kib: 64,
+    t_cost: 1,
+    p_cost: 1,
+};
+const PASSWORD: &str = "correct horse battery";
+const START: u64 = 1_800_000_000_000;
+
+fn s(n: u64) -> Duration {
+    Duration::from_secs(n)
+}
+
+fn nick(name: &str) -> Nick {
+    Nick::parse(name).unwrap()
+}
+
+/// Follows tokio's paused clock, for the wall as well.
+#[derive(Clone)]
+struct TokioClock(Instant);
+
+impl Clock for TokioClock {
+    fn wall(&self) -> Timestamp {
+        Timestamp(START + u64::try_from(self.mono().as_millis()).unwrap())
+    }
+
+    fn mono(&self) -> Duration {
+        self.0.elapsed()
+    }
+}
+
+/// A profile and its place on the network, closed.
+struct Home<T> {
+    dir: TempDir,
+    transport: T,
+    me: PublicIdentity,
+    onion: OnionAddress,
+    probe: ClientAuthSecret,
+}
+
+impl<T: Transport + Clone> Home<T> {
+    fn new(transport: T, name: &str) -> Home<T> {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, profile) = Profile::create(dir.path(), nick(name), PASSWORD, FAST).unwrap();
+        let keys = OnionKeys::load_or_create(&store).unwrap();
+        Home {
+            dir,
+            transport,
+            me: profile.identity.public(),
+            onion: keys.service.address(),
+            probe: keys.probe,
+        }
+    }
+
+    /// The store and identity, to prepare a profile by hand.
+    fn unlock(&self) -> (EncryptedStore, Identity) {
+        let (store, profile) = Profile::unlock(self.dir.path(), PASSWORD).unwrap();
+        (store, profile.identity)
+    }
+
+    fn start(self, clock: impl Clock + Clone + Send + 'static) -> Node<T> {
+        let profile = Runtime::open(self.dir.path(), PASSWORD).unwrap();
+        let handle = profile
+            .start_with(self.transport.clone(), clock, FAST)
+            .unwrap();
+        Node {
+            home: self,
+            handle,
+            seen: Vec::new(),
+        }
+    }
+}
+
+/// A running runtime.
+struct Node<T> {
+    home: Home<T>,
+    handle: RuntimeHandle,
+    /// Events received and not waited for yet.
+    seen: Vec<Event>,
+}
+
+impl<T: Transport + Clone> Node<T> {
+    fn me(&self) -> PublicIdentity {
+        self.home.me
+    }
+
+    async fn send(&self, command: Command) {
+        self.handle.commands.send(command).await.unwrap();
+    }
+
+    /// The first event `pick` accepts, already received or to come; the others
+    /// are kept.
+    async fn wait<R>(&mut self, what: &str, mut pick: impl FnMut(&Event) -> Option<R>) -> R {
+        if let Some((i, found)) =
+            (self.seen.iter().enumerate()).find_map(|(i, e)| Some((i, pick(e)?)))
+        {
+            self.seen.remove(i);
+            return found;
+        }
+        let next = async {
+            loop {
+                let event = self.handle.events.recv().await.expect("runtime stopped");
+                match pick(&event) {
+                    Some(found) => return found,
+                    None => self.seen.push(event),
+                }
+            }
+        };
+        match tokio::time::timeout(s(3600), next).await {
+            Ok(found) => found,
+            Err(_) => panic!("no event: {what}; seen: {:?}", self.seen),
+        }
+    }
+
+    /// Lets time pass, then says whether `pick` accepts an event.
+    async fn within<R>(
+        &mut self,
+        time: Duration,
+        mut pick: impl FnMut(&Event) -> Option<R>,
+    ) -> Option<R> {
+        tokio::time::sleep(time).await;
+        while let Ok(event) = self.handle.events.try_recv() {
+            self.seen.push(event);
+        }
+        self.seen.iter().find_map(&mut pick)
+    }
+
+    async fn create_phrase(&mut self) -> (InviteId, PhraseText) {
+        self.send(Command::CreatePhrase).await;
+        self.wait("phrase", |e| match e {
+            Event::PhraseCreated { id, phrase, .. } => Some((*id, copy(phrase))),
+            _ => None,
+        })
+        .await
+    }
+
+    async fn join(&self, phrase: &PhraseText) {
+        self.send(Command::JoinWithPhrase(copy(phrase))).await;
+    }
+
+    async fn code(&mut self) -> (ExchangeId, VerificationCode, PublicIdentity, Nick) {
+        self.wait("code", |e| match e {
+            Event::ExchangeCode {
+                id,
+                code,
+                peer,
+                nick,
+            } => Some((*id, *code, *peer, nick.clone())),
+            _ => None,
+        })
+        .await
+    }
+
+    async fn ended(&mut self) -> ExchangeOutcome {
+        self.wait("end of the exchange", |e| match e {
+            Event::ExchangeEnded { outcome, .. } => Some(outcome.clone()),
+            _ => None,
+        })
+        .await
+    }
+
+    async fn online(&mut self, contact: PublicIdentity, wanted: bool) {
+        self.wait("online or offline", |e| match e {
+            Event::ContactOnline { id, online } => {
+                (*id == contact && *online == wanted).then_some(())
+            }
+            _ => None,
+        })
+        .await;
+    }
+
+    async fn contacts(&mut self, number: usize) -> Vec<ContactView> {
+        self.wait("contacts", |e| match e {
+            Event::Contacts(list) => (list.len() == number).then(|| list.clone()),
+            _ => None,
+        })
+        .await
+    }
+
+    async fn say(&mut self, to: PublicIdentity, mode: MessageMode, text: &str) -> MessageKey {
+        self.send(Command::Send {
+            to,
+            mode,
+            body: Body::Text(text.into()),
+        })
+        .await;
+        let view = self.message(text).await;
+        assert_eq!(view.state, MessageState::Pending);
+        assert_eq!(view.author, self.me());
+        assert_eq!(view.mode, mode);
+        view.key
+    }
+
+    async fn message(&mut self, text: &str) -> MessageView {
+        self.wait(text, |e| match e {
+            Event::Message(view) => {
+                matches!(&view.body, Body::Text(t) if t == text).then(|| view.clone())
+            }
+            _ => None,
+        })
+        .await
+    }
+
+    async fn delivered(&mut self, wanted: MessageKey) {
+        self.wait("delivered", |e| {
+            matches!(e, Event::Delivered(key) if *key == wanted).then_some(())
+        })
+        .await;
+    }
+
+    async fn error(&mut self) -> UserError {
+        self.wait("error", |e| match e {
+            Event::Error(error) => Some(error.clone()),
+            _ => None,
+        })
+        .await
+    }
+
+    /// Quits and waits until the profile is closed.
+    async fn quit(mut self) -> Home<T> {
+        self.send(Command::Quit).await;
+        while self.handle.events.recv().await.is_some() {}
+        self.home
+    }
+}
+
+fn copy(phrase: &PhraseText) -> PhraseText {
+    PhraseText::from(phrase.as_str().to_owned())
+}
+
+fn typed(text: &str) -> PhraseText {
+    PhraseText::from(text.to_owned())
+}
+
+fn refused(outcome: &ExchangeOutcome) -> Option<AbortReason> {
+    match outcome {
+        ExchangeOutcome::Refused(reason) => Some(*reason),
+        _ => None,
+    }
+}
+
+/// kenji and lina, running, strangers.
+fn strangers() -> (MemNetwork, Node<MemTransport>, Node<MemTransport>) {
+    let net = MemNetwork::new();
+    let clock = TokioClock(Instant::now());
+    let kenji = Home::new(net.transport(), "kenji").start(clock.clone());
+    let lina = Home::new(net.transport(), "lina").start(clock);
+    (net, kenji, lina)
+}
+
+/// Brings both people to the comparison of the codes.
+async fn exchange<T: Transport + Clone>(
+    issuer: &mut Node<T>,
+    joiner: &mut Node<T>,
+) -> (InviteId, ExchangeId, ExchangeId) {
+    let (invite, phrase) = issuer.create_phrase().await;
+    joiner.join(&phrase).await;
+    let (issuer_id, issuer_code, peer, _) = issuer.code().await;
+    assert_eq!(peer, joiner.me());
+    let (joiner_id, joiner_code, peer, _) = joiner.code().await;
+    assert_eq!(peer, issuer.me());
+    assert!(issuer_code == joiner_code);
+    (invite, issuer_id, joiner_id)
+}
+
+async fn befriend<T: Transport + Clone>(issuer: &mut Node<T>, joiner: &mut Node<T>) {
+    let (_, issuer_id, joiner_id) = exchange(issuer, joiner).await;
+    issuer.send(Command::ConfirmCode(issuer_id)).await;
+    joiner.send(Command::ConfirmCode(joiner_id)).await;
+    let (issuer_key, joiner_key) = (issuer.me(), joiner.me());
+    for (node, other) in [(issuer, joiner_key), (joiner, issuer_key)] {
+        let ExchangeOutcome::Added(contact) = node.ended().await else {
+            panic!("not added");
+        };
+        assert_eq!(contact.identity, other);
+        assert_eq!(contact.fingerprint, other.fingerprint());
+        node.contacts(1).await;
+        node.online(other, true).await;
+    }
+}
+
+async fn friends() -> (MemNetwork, Node<MemTransport>, Node<MemTransport>) {
+    let (net, mut kenji, mut lina) = strangers();
+    befriend(&mut kenji, &mut lina).await;
+    (net, kenji, lina)
+}
+
+fn contains(dir: &Path, needle: &str) -> bool {
+    std::fs::read_dir(dir).unwrap().any(|entry| {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            return contains(&path, needle);
+        }
+        let bytes = std::fs::read(&path).unwrap();
+        bytes.windows(needle.len()).any(|w| w == needle.as_bytes())
+    })
+}
+
+// The tests named in the plan.
+
+#[tokio::test(start_paused = true)]
+async fn two_people_become_contacts_by_phrase_without_lobby() {
+    let (_net, mut kenji, mut lina) = strangers();
+    befriend(&mut kenji, &mut lina).await;
+}
+
+async fn one_message_each_way<T: Transport + Clone>(kenji: &mut Node<T>, lina: &mut Node<T>) {
+    let hello = kenji
+        .say(lina.me(), MessageMode::Ephemeral, "hello lina")
+        .await;
+    let got = lina.message("hello lina").await;
+    assert_eq!(got.key, hello);
+    assert_eq!(got.state, MessageState::Received);
+    kenji.delivered(hello).await;
+
+    let kept = lina
+        .say(kenji.me(), MessageMode::Permanent, "keep this")
+        .await;
+    let got = kenji.message("keep this").await;
+    assert_eq!(
+        (got.key, got.mode, got.author),
+        (kept, MessageMode::Permanent, lina.me())
+    );
+    lina.delivered(kept).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn ephemeral_and_permanent_messages_reach_the_contact() {
+    let (_net, mut kenji, mut lina) = friends().await;
+    one_message_each_way(&mut kenji, &mut lina).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn permanent_survives_restart_ephemeral_does_not_and_never_hits_disk() {
+    let (_net, mut kenji, mut lina) = friends().await;
+    let (eph, perm) = ("ephemeral-marker-7319", "permanent-marker-7319");
+    let key = kenji.say(lina.me(), MessageMode::Ephemeral, eph).await;
+    kenji.delivered(key).await;
+    let key = kenji.say(lina.me(), MessageMode::Permanent, perm).await;
+    kenji.delivered(key).await;
+    lina.message(eph).await;
+    lina.message(perm).await;
+    let homes = [kenji.quit().await, lina.quit().await];
+    for home in &homes {
+        assert!(!contains(home.dir.path(), eph));
+        assert!(!contains(home.dir.path(), perm));
+    }
+    for (home, state) in homes
+        .into_iter()
+        .zip([MessageState::Delivered, MessageState::Received])
+    {
+        let mut node = home.start(TokioClock(Instant::now()));
+        assert_eq!(node.message(perm).await.state, state);
+        let again = node
+            .within(s(60), |e| match e {
+                Event::Message(view) => Some(view.key),
+                _ => None,
+            })
+            .await;
+        assert_eq!(again, None);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn purge_timer_expires_ephemeral_after_12h() {
+    let net = MemNetwork::new();
+    let clock = ManualClock::new(Timestamp(START));
+    let mut kenji = Home::new(net.transport(), "kenji").start(clock.clone());
+    let mut lina = Home::new(net.transport(), "lina").start(clock.clone());
+    befriend(&mut kenji, &mut lina).await;
+    let key = kenji
+        .say(lina.me(), MessageMode::Ephemeral, "for a while")
+        .await;
+    kenji.delivered(key).await;
+    lina.message("for a while").await;
+    let expired = |e: &Event| matches!(e, Event::Expired(k) if *k == key).then_some(());
+    clock.advance(s(12 * 3600 - 61));
+    assert!(kenji.within(s(5), expired).await.is_none());
+    assert!(lina.within(s(5), expired).await.is_none());
+    clock.advance(s(61));
+    kenji.wait("expired", expired).await;
+    lina.wait("expired", expired).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn message_to_offline_contact_is_delivered_when_both_are_online() {
+    let (_net, mut kenji, lina) = friends().await;
+    let (lina_id, clock) = (lina.me(), TokioClock(Instant::now()));
+    let lina = lina.quit().await;
+    kenji.online(lina_id, false).await;
+    let eph = kenji
+        .say(lina_id, MessageMode::Ephemeral, "are you there")
+        .await;
+    let perm = kenji
+        .say(lina_id, MessageMode::Permanent, "read later")
+        .await;
+    let early = |e: &Event| matches!(e, Event::Delivered(_)).then_some(());
+    assert!(kenji.within(s(1800), early).await.is_none());
+
+    let mut lina = lina.start(clock);
+    lina.message("are you there").await;
+    lina.message("read later").await;
+    kenji.delivered(eph).await;
+    kenji.delivered(perm).await;
+}
+
+/// Everything logged by this test program, fields included.
+#[derive(Clone, Default)]
+struct Captured(Arc<Mutex<String>>);
+
+impl tracing::field::Visit for Captured {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn fmt::Debug) {
+        let mut text = self.0.lock().unwrap();
+        text.push_str(&format!("{field}={value:?} "));
+    }
+}
+
+impl tracing::Subscriber for Captured {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        span.record(&mut self.clone());
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, values: &tracing::span::Record<'_>) {
+        values.record(&mut self.clone());
+    }
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        event.record(&mut self.clone());
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_message_text_or_phrase_in_logs() {
+    // For the whole program, not this thread: other threads log as well.
+    static LOGS: OnceLock<Captured> = OnceLock::new();
+    let logs = LOGS.get_or_init(Captured::default).clone();
+    tracing::subscriber::set_global_default(logs.clone()).unwrap();
+
+    let (_net, mut kenji, mut lina) = strangers();
+    let (_, phrase) = kenji.create_phrase().await;
+    lina.join(&phrase).await;
+    let (id, code, ..) = kenji.code().await;
+    kenji.send(Command::ConfirmCode(id)).await;
+    let (id, ..) = lina.code().await;
+    lina.send(Command::ConfirmCode(id)).await;
+    kenji.online(lina.me(), true).await;
+    let text = "marker-in-a-message-5208";
+    let key = kenji.say(lina.me(), MessageMode::Permanent, text).await;
+    kenji.delivered(key).await;
+    kenji.send(Command::RemoveContact(lina.me())).await;
+    kenji.contacts(0).await;
+    lina.join(&typed("wrongword-5208 b c d e f")).await;
+    lina.error().await;
+    let onions = [kenji.home.onion, lina.home.onion].map(|o| o.to_string());
+    let code = code.to_string();
+    kenji.quit().await;
+    lina.quit().await;
+
+    let logged = logs.0.lock().unwrap();
+    assert!(logged.contains("session opened"), "nothing was captured");
+    let secrets = [text, phrase.as_str(), &code, "5208", &onions[0], &onions[1]];
+    for secret in secrets {
+        assert!(!logged.contains(secret));
+    }
+    // Not a word of the phrase either.
+    let words: Vec<&str> = logged.split(|c: char| !c.is_alphanumeric()).collect();
+    let leaked = phrase.as_str().split(' ').filter(|w| words.contains(w));
+    assert!(leaked.count() < 3);
+}
+
+/// `cargo test -p akiba-core --test runtime -- --ignored --nocapture`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the Tor network"]
+async fn two_runtimes_over_real_tor() {
+    let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    let clock = akiba_messages::clock::SystemClock::new();
+    let start = std::time::Instant::now();
+    let [kenji, lina] = [&dirs[0], &dirs[1]].map(|dir| ArtiTransport::start(dir.path(), None));
+    let (kenji, lina) = (kenji.await.unwrap(), lina.await.unwrap());
+    let mut kenji = Home::new(kenji, "kenji").start(clock);
+    let mut lina = Home::new(lina, "lina").start(clock);
+    befriend(&mut kenji, &mut lina).await;
+    println!("contacts after {:?}", start.elapsed());
+    one_message_each_way(&mut kenji, &mut lina).await;
+    println!("messages after {:?}", start.elapsed());
+}
+
+// The phrase exchange.
+
+#[tokio::test(start_paused = true)]
+async fn codes_that_differ_add_nobody() {
+    let (_net, mut kenji, mut lina) = strangers();
+    let (_, kenji_id, lina_id) = exchange(&mut kenji, &mut lina).await;
+    kenji.send(Command::ConfirmCode(kenji_id)).await;
+    lina.send(Command::RejectCode(lina_id)).await;
+    for node in [&mut kenji, &mut lina] {
+        assert_eq!(
+            refused(&node.ended().await),
+            Some(AbortReason::CodeMismatch)
+        );
+        let added = |e: &Event| matches!(e, Event::Contacts(l) if !l.is_empty()).then_some(());
+        assert!(node.within(s(10), added).await.is_none());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_phrase_serves_once_even_during_the_exchange() {
+    let (net, mut kenji, mut lina) = strangers();
+    let mut noor = Home::new(net.transport(), "noor").start(TokioClock(Instant::now()));
+    let (_, phrase) = kenji.create_phrase().await;
+    lina.join(&phrase).await;
+    let (id, ..) = kenji.code().await;
+    noor.join(&phrase).await;
+    assert_eq!(refused(&noor.ended().await), Some(AbortReason::Used));
+    // The first exchange is not disturbed.
+    kenji.send(Command::ConfirmCode(id)).await;
+    let (id, ..) = lina.code().await;
+    lina.send(Command::ConfirmCode(id)).await;
+    assert!(matches!(kenji.ended().await, ExchangeOutcome::Added(_)));
+    // Then the temporary service is gone.
+    tokio::time::sleep(s(120)).await;
+    noor.join(&phrase).await;
+    assert_eq!(noor.error().await, UserError::PhraseUnreachable);
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelling_a_phrase_stops_its_exchange() {
+    let (_net, mut kenji, mut lina) = strangers();
+    let (invite, _, lina_id) = exchange(&mut kenji, &mut lina).await;
+    lina.send(Command::ConfirmCode(lina_id)).await;
+    kenji.send(Command::CancelPhrase(invite)).await;
+    for node in [&mut kenji, &mut lina] {
+        assert_eq!(refused(&node.ended().await), Some(AbortReason::Cancelled));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cancelled_or_expired_phrase_leads_nowhere() {
+    let (_net, mut kenji, mut lina) = strangers();
+    let (invite, cancelled) = kenji.create_phrase().await;
+    kenji.send(Command::CancelPhrase(invite)).await;
+    let (_, expired) = kenji.create_phrase().await;
+    lina.join(&cancelled).await;
+    assert_eq!(lina.error().await, UserError::PhraseUnreachable);
+    tokio::time::sleep(s(3600)).await;
+    lina.join(&expired).await;
+    assert_eq!(lina.error().await, UserError::PhraseUnreachable);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_exchange_nobody_answers_expires() {
+    let (_net, mut kenji, mut lina) = strangers();
+    exchange(&mut kenji, &mut lina).await;
+    let ended = |e: &Event| matches!(e, Event::ExchangeEnded { .. }).then_some(());
+    assert!(kenji.within(s(300), ended).await.is_none());
+    for node in [&mut kenji, &mut lina] {
+        assert_eq!(refused(&node.ended().await), Some(AbortReason::Expired));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_exchange_cut_in_the_middle_is_interrupted() {
+    let (_net, mut kenji, mut lina) = strangers();
+    exchange(&mut kenji, &mut lina).await;
+    // Not a clean exit: the runtime disappears with its connections.
+    let Node { home, handle, .. } = kenji;
+    drop(handle);
+    let outcome = lina.ended().await;
+    assert!(matches!(
+        outcome,
+        ExchangeOutcome::Interrupted | ExchangeOutcome::Refused(AbortReason::Cancelled)
+    ));
+    drop(home);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_mistyped_phrase_is_explained_without_repeating_it() {
+    let (_net, mut kenji, _lina) = strangers();
+    kenji.join(&typed("one two")).await;
+    let error = kenji.error().await;
+    assert!(matches!(error, UserError::Phrase(_)));
+    let command = Command::JoinWithPhrase(typed("ozone velcro"));
+    assert!(!format!("{command:?}").contains("ozone"));
+    let (id, phrase) = kenji.create_phrase().await;
+    let event = Event::PhraseCreated {
+        id,
+        phrase: copy(&phrase),
+        expires_at: Timestamp(START),
+    };
+    assert!(!format!("{event:?}").contains(phrase.as_str()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_same_contact_added_again_keeps_its_name_and_history() {
+    let (net, mut kenji, mut lina) = friends().await;
+    let key = kenji.say(lina.me(), MessageMode::Permanent, "before").await;
+    kenji.delivered(key).await;
+    let name = nick("lina_from_work");
+    kenji
+        .send(Command::RenameContact(lina.me(), name.clone()))
+        .await;
+    let (_, kenji_id, lina_id) = exchange(&mut lina, &mut kenji).await;
+    lina.send(Command::ConfirmCode(kenji_id)).await;
+    kenji.send(Command::ConfirmCode(lina_id)).await;
+    let ExchangeOutcome::Added(contact) = kenji.ended().await else {
+        panic!("not added");
+    };
+    assert_eq!(contact.local_name, name);
+    assert!(matches!(lina.ended().await, ExchangeOutcome::Added(_)));
+    one_message_each_way(&mut kenji, &mut lina).await;
+    assert_eq!(
+        net.authorized_sizes(&kenji.home.onion).last(),
+        Some(&Some(2))
+    );
+}
+
+// Contacts.
+
+#[tokio::test(start_paused = true)]
+async fn a_removed_contact_is_cut_off() {
+    let (net, mut kenji, mut lina) = friends().await;
+    assert_eq!(
+        net.authorized_sizes(&kenji.home.onion).last(),
+        Some(&Some(2))
+    );
+    kenji.send(Command::RemoveContact(lina.me())).await;
+    kenji.contacts(0).await;
+    lina.online(kenji.me(), false).await;
+    assert_eq!(
+        net.authorized_sizes(&kenji.home.onion).last(),
+        Some(&Some(1))
+    );
+    lina.say(kenji.me(), MessageMode::Permanent, "still there?")
+        .await;
+    let back = |e: &Event| {
+        matches!(
+            e,
+            Event::Delivered(_) | Event::ContactOnline { online: true, .. }
+        )
+        .then_some(())
+    };
+    assert!(lina.within(s(1800), back).await.is_none());
+    kenji
+        .send(Command::Send {
+            to: lina.me(),
+            mode: MessageMode::Ephemeral,
+            body: Body::Text("nobody".into()),
+        })
+        .await;
+    assert_eq!(kenji.error().await, UserError::UnknownContact);
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_waits_for_a_removed_contact_leaves_once_they_are_back() {
+    let (_net, mut kenji, lina) = friends().await;
+    let lina_id = lina.me();
+    let lina = lina.quit().await;
+    kenji.online(lina_id, false).await;
+    let mut waiting = Vec::new();
+    for (mode, text) in [
+        (MessageMode::Permanent, "kept"),
+        (MessageMode::Ephemeral, "brief"),
+    ] {
+        waiting.push((kenji.say(lina_id, mode, text).await, text));
+    }
+    kenji.send(Command::RemoveContact(lina_id)).await;
+    kenji.contacts(0).await;
+    let mut lina = lina.start(TokioClock(Instant::now()));
+    befriend(&mut kenji, &mut lina).await;
+    // Otherwise they would look delivered at the next start, and never arrive.
+    for (key, text) in waiting {
+        lina.message(text).await;
+        kenji.delivered(key).await;
+    }
+}
+
+/// A computer whose date is wrong.
+#[derive(Clone)]
+struct Ahead(TokioClock, Duration);
+
+impl Clock for Ahead {
+    fn wall(&self) -> Timestamp {
+        Timestamp(self.0.wall().0 + u64::try_from(self.1.as_millis()).unwrap())
+    }
+
+    fn mono(&self) -> Duration {
+        self.0.mono()
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn messages_lost_to_a_wrong_clock_are_told_once_to_both() {
+    let net = MemNetwork::new();
+    let clock = TokioClock(Instant::now());
+    let mut kenji = Home::new(net.transport(), "kenji").start(clock.clone());
+    let mut lina = Home::new(net.transport(), "lina").start(Ahead(clock, s(6 * 60)));
+    befriend(&mut kenji, &mut lina).await;
+    for node in [&mut kenji, &mut lina] {
+        node.seen.clear();
+    }
+    let refused = |key| move |e: &Event| matches!(e, Event::Refused(k) if *k == key).then_some(());
+    let lost = lina.say(kenji.me(), MessageMode::Ephemeral, "lost").await;
+    lina.wait("refused", refused(lost)).await;
+    let differs = |name| UserError::ClockDiffers { name: nick(name) };
+    assert_eq!(kenji.error().await, differs("lina"));
+    assert_eq!(lina.error().await, differs("kenji"));
+    let lost = lina
+        .say(kenji.me(), MessageMode::Ephemeral, "lost too")
+        .await;
+    lina.wait("refused", refused(lost)).await;
+    // Not said again, and the session does not close and open for these messages.
+    let again = |e: &Event| {
+        let offline = matches!(e, Event::ContactOnline { online: false, .. });
+        (offline || matches!(e, Event::Error(_))).then(|| format!("{e:?}"))
+    };
+    assert_eq!(kenji.within(s(1800), again).await, None);
+    assert_eq!(lina.within(s(0), again).await, None);
+    // The others get through.
+    let kept = lina.say(kenji.me(), MessageMode::Permanent, "kept").await;
+    kenji.message("kept").await;
+    lina.delivered(kept).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_history_shown_in_part_says_so() {
+    let (_net, kenji, lina) = friends().await;
+    let (kenji_id, lina_id) = (kenji.me(), lina.me());
+    let room = RoomId::direct(&kenji_id, &lina_id);
+    let mut home = kenji.quit().await;
+    let mut written = 0;
+    for (total, cut) in [(200, false), (201, true)] {
+        let (store, me) = home.unlock();
+        while written < total {
+            let body = Body::Text(format!("message {written}"));
+            let at = Timestamp(START + written);
+            let message = SignedMessage::sign(&me, room, at, MessageMode::Permanent, body);
+            PermanentLog::new(&store).append(&message.unwrap()).unwrap();
+            written += 1;
+        }
+        drop(store);
+        let mut node = home.start(TokioClock(Instant::now()));
+        node.message("message 199").await;
+        let older = |e: &Event| matches!(e, Event::OlderMessages(r) if *r == room).then_some(());
+        assert_eq!(node.within(s(1), older).await.is_some(), cut, "{total}");
+        home = node.quit().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn names_and_nick_can_change() {
+    let (net, mut kenji, lina) = friends().await;
+    kenji
+        .send(Command::RenameContact(lina.me(), nick("lina2")))
+        .await;
+    let list = kenji.contacts(1).await;
+    assert_eq!(list[0].local_name, nick("lina2"));
+    assert!(list[0].online);
+    kenji.send(Command::SetNick(nick("kenji2"))).await;
+    let mut noor = Home::new(net.transport(), "noor").start(TokioClock(Instant::now()));
+    let (_, phrase) = kenji.create_phrase().await;
+    noor.join(&phrase).await;
+    assert_eq!(noor.code().await.3, nick("kenji2"));
+    lina.quit().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_nickname_is_told_after_the_history_and_after_each_change() {
+    let (_net, mut kenji, mut lina) = friends().await;
+    let key = kenji.say(lina.me(), MessageMode::Permanent, "kept").await;
+    kenji.delivered(key).await;
+    lina.message("kept").await;
+    let mut kenji = kenji.quit().await.start(TokioClock(Instant::now()));
+    // What comes before is the past: nothing in it is new.
+    let mut before = Vec::new();
+    loop {
+        let next = tokio::time::timeout(s(60), kenji.handle.events.recv());
+        let event = next.await.expect("no nickname").unwrap();
+        if matches!(&event, Event::Nick(name) if *name == nick("kenji")) {
+            break;
+        }
+        before.push(event);
+    }
+    assert!(before.iter().any(|e| matches!(e, Event::Contacts(_))));
+    assert!(before.iter().any(|e| matches!(e, Event::Message(_))));
+    kenji.send(Command::SetNick(nick("kenji2"))).await;
+    kenji
+        .wait("nick", |e| {
+            matches!(e, Event::Nick(name) if *name == nick("kenji2")).then_some(())
+        })
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_contact_comes_with_the_room_of_its_messages() {
+    let (_net, mut kenji, lina) = friends().await;
+    kenji
+        .send(Command::RenameContact(lina.me(), nick("lina2")))
+        .await;
+    let room = kenji.contacts(1).await[0].room;
+    let key = kenji.say(lina.me(), MessageMode::Ephemeral, "hi").await;
+    assert_eq!(key.author, kenji.me());
+    assert_eq!(room, RoomId::direct(&kenji.me(), &lina.me()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_typed_phrase_can_be_given_up() {
+    let (_net, mut kenji, mut lina) = strangers();
+    // While calling: nobody is ever reached, and no error comes later.
+    let nowhere = Phrase::generate().to_string();
+    lina.join(&typed(&nowhere)).await;
+    lina.send(Command::CancelJoin).await;
+    let told = lina.within(s(600), |e| match e {
+        Event::Error(_) | Event::ExchangeCode { .. } => Some(()),
+        _ => None,
+    });
+    assert_eq!(told.await, None);
+    // While comparing the codes: both sides are told.
+    exchange(&mut kenji, &mut lina).await;
+    lina.send(Command::CancelJoin).await;
+    for node in [&mut kenji, &mut lina] {
+        assert_eq!(refused(&node.ended().await), Some(AbortReason::Cancelled));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn giving_up_a_typed_phrase_leaves_the_issued_one() {
+    let (_net, mut kenji, mut lina) = strangers();
+    let (_, issuer_id, _) = exchange(&mut kenji, &mut lina).await;
+    kenji.send(Command::CancelJoin).await;
+    let ended = kenji.within(s(30), |e| {
+        matches!(e, Event::ExchangeEnded { id, .. } if *id == issuer_id).then_some(())
+    });
+    assert_eq!(ended.await, None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_message_too_long_is_refused_here() {
+    let (_net, mut kenji, lina) = friends().await;
+    kenji
+        .send(Command::Send {
+            to: lina.me(),
+            mode: MessageMode::Permanent,
+            body: Body::Text("a".repeat(4097)),
+        })
+        .await;
+    assert_eq!(kenji.error().await, UserError::MessageTooLong);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_full_contact_book_neither_issues_nor_types_a_phrase() {
+    let net = MemNetwork::new();
+    let home = Home::new(net.transport(), "kenji");
+    let (store, me) = home.unlock();
+    let mut book = ContactBook::load(&store).unwrap();
+    // Several threads: every group takes a while in a debug build.
+    let (sender, contacts) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        for thread in 0..6 {
+            let (sender, me, home) = (sender.clone(), &me, &home);
+            scope.spawn(move || {
+                for _ in (thread..MAX_CONTACTS).step_by(6) {
+                    sender
+                        .send(introduce(me, home, &Stranger::new()).0)
+                        .unwrap();
+                }
+            });
+        }
+    });
+    drop(sender);
+    for contact in contacts {
+        book.upsert(&store, contact, Timestamp(START)).unwrap();
+    }
+    drop((store, book));
+    let mut kenji = home.start(TokioClock(Instant::now()));
+    let full = UserError::ContactsFull { max: MAX_CONTACTS };
+    kenji.send(Command::CreatePhrase).await;
+    assert_eq!(kenji.error().await, full);
+    let phrase = typed("yo-yo yo-yo yo-yo yo-yo yo-yo yo-yo");
+    kenji.join(&phrase).await;
+    assert_eq!(kenji.error().await, full);
+}
+
+// Connections.
+
+#[tokio::test(start_paused = true)]
+async fn the_session_comes_back_after_a_restart() {
+    let (_net, mut kenji, lina) = friends().await;
+    let (lina_id, clock) = (lina.me(), TokioClock(Instant::now()));
+    let lina = lina.quit().await;
+    kenji.online(lina_id, false).await;
+    let mut lina = lina.start(clock);
+    kenji.online(lina_id, true).await;
+    one_message_each_way(&mut kenji, &mut lina).await;
+}
+
+/// The 6 h key renewal happens under the runtime's own ticks.
+#[tokio::test(start_paused = true)]
+async fn a_long_session_stays_open_and_renews_its_keys() {
+    let (_net, mut kenji, mut lina) = friends().await;
+    let offline = |e: &Event| matches!(e, Event::ContactOnline { online: false, .. }).then_some(());
+    assert!(kenji.within(s(6 * 3600 + 600), offline).await.is_none());
+    assert!(lina.within(s(0), offline).await.is_none());
+    one_message_each_way(&mut kenji, &mut lina).await;
+    let (kenji, lina) = (kenji.quit().await, lina.quit().await);
+    let (store, me) = kenji.unlock();
+    let book = ContactBook::load(&store).unwrap();
+    let room = book.get(&lina.me).unwrap().room;
+    let group = DmGroup::load(&store, &room.0).unwrap().unwrap();
+    assert!(group.epoch() >= 3, "epoch {}", group.epoch());
+    drop(me);
+}
+
+#[tokio::test(start_paused = true)]
+async fn reachability_is_probed() {
+    let (net, mut kenji, _lina) = strangers();
+    kenji
+        .wait("reachable", |e| {
+            matches!(e, Event::Reachability(Reachability::Reachable { .. })).then_some(())
+        })
+        .await;
+    net.set_down(&kenji.home.onion, true);
+    kenji
+        .wait("unreachable", |e| {
+            matches!(e, Event::Reachability(Reachability::Unreachable { .. })).then_some(())
+        })
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_connection_that_says_nothing_is_closed_after_20_s() {
+    let (net, kenji, _lina) = strangers();
+    let caller = net.transport();
+    caller
+        .set_client_key(&kenji.home.onion, Some(&kenji.home.probe))
+        .unwrap();
+    let mut stream = caller
+        .connect_once(&kenji.home.onion, IsolationToken::fresh(), s(20))
+        .await
+        .unwrap();
+    let start = Instant::now();
+    assert!(read_frame(&mut stream).await.is_err());
+    assert!((s(19)..s(23)).contains(&start.elapsed()));
+}
+
+/// A contact played by hand, to misbehave.
+struct Stranger {
+    id: Identity,
+    onion: akiba_tor::OnionIdentity,
+}
+
+impl Stranger {
+    fn new() -> Stranger {
+        Stranger {
+            id: Identity::generate(),
+            onion: akiba_tor::OnionIdentity::generate(),
+        }
+    }
+}
+
+/// `home` as seen by `stranger`, once contacts.
+struct Seen {
+    contact: Contact,
+    /// The key `home` uses to reach the stranger.
+    reach: ClientAuthPublic,
+    /// The stranger's side of the conversation.
+    group: DmGroup,
+}
+
+fn introduce<T>(me: &Identity, home: &Home<T>, stranger: &Stranger) -> (NewContact, Seen) {
+    let (pending, key_package) = DmGroup::start_join(&stranger.id).unwrap();
+    let (group, welcome) = DmGroup::create(me, &key_package, None).unwrap();
+    let theirs_group = pending.finish(&stranger.id, &welcome, me.public()).unwrap();
+    let (ours, theirs) = (ClientAuthSecret::generate(), ClientAuthSecret::generate());
+    let reach = ours.public();
+    let new = NewContact {
+        identity: stranger.id.public(),
+        nick: nick("noor"),
+        onion: stranger.onion.address(),
+        their_key: theirs.public(),
+        reach_key: ours,
+        group,
+    };
+    let contact = Contact {
+        identity: me.public(),
+        local_name: nick("kenji"),
+        nick_at_add: nick("kenji"),
+        onion: home.onion,
+        reach_key: theirs,
+        their_key: reach,
+        room: akiba_proto::message::RoomId::direct(&me.public(), &stranger.id.public()),
+        added_at: Timestamp(START),
+    };
+    let seen = Seen {
+        contact,
+        reach,
+        group: theirs_group,
+    };
+    (new, seen)
+}
+
+async fn send_frame(stream: &mut (impl AsyncWrite + Unpin), frame: &SessionFrame) {
+    write_frame(stream, &encode_frame(frame)).await.unwrap();
+}
+
+async fn next_frame(stream: &mut (impl AsyncRead + Unpin)) -> SessionFrame {
+    decode_frame(&read_frame(stream).await.unwrap()).unwrap()
+}
+
+/// Connects to `home` as `noor` and authenticates.
+async fn call(
+    transport: &MemTransport,
+    noor: &Stranger,
+    kenji: &Contact,
+) -> <MemTransport as Transport>::Stream {
+    let mut stream = transport
+        .connect_once(&kenji.onion, IsolationToken::fresh(), s(20))
+        .await
+        .unwrap();
+    let (mut auth, hello) = ClientAuth::new(&noor.id, kenji);
+    send_frame(&mut stream, &hello).await;
+    loop {
+        let frame = next_frame(&mut stream).await;
+        let AuthStep { send, peer } = auth.on_frame(&noor.id, frame).unwrap();
+        if let Some(frame) = send {
+            send_frame(&mut stream, &frame).await;
+        }
+        if peer.is_some() {
+            return stream;
+        }
+    }
+}
+
+/// kenji's runtime, whose only contact is a [`Stranger`].
+fn with_stranger(net: &MemNetwork) -> (Node<MemTransport>, Stranger, Seen, MemTransport) {
+    let home = Home::new(net.transport(), "kenji");
+    let noor = Stranger::new();
+    let (store, me) = home.unlock();
+    let (contact, seen) = introduce(&me, &home, &noor);
+    let mut book = ContactBook::load(&store).unwrap();
+    book.upsert(&store, contact, Timestamp(START)).unwrap();
+    drop((store, book));
+    let transport = net.transport();
+    transport
+        .set_client_key(&home.onion, Some(&seen.contact.reach_key))
+        .unwrap();
+    let node = home.start(TokioClock(Instant::now()));
+    (node, noor, seen, transport)
+}
+
+/// Of two connections, the one opened by the smaller key stays; except that a
+/// contact calling again later has lost it.
+#[tokio::test(start_paused = true)]
+async fn a_contact_that_lost_the_session_can_open_another() {
+    let net = MemNetwork::new();
+    // kenji's key must be the smaller one.
+    let (mut kenji, noor, seen, transport) = loop {
+        let (kenji, noor, seen, transport) = with_stranger(&net);
+        if kenji.me().to_bytes() < noor.id.public().to_bytes() {
+            break (kenji, noor, seen, transport);
+        }
+        kenji.quit().await;
+    };
+    // kenji calls first, and noor answers.
+    let mut service = transport.launch(&noor.onion, Some(&[seen.reach])).unwrap();
+    let mut first = service.accept().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let store = EncryptedStore::create(dir.path(), b"password", FAST).unwrap();
+    let mut book = ContactBook::load(&store).unwrap();
+    let card = NewContact {
+        identity: kenji.me(),
+        nick: nick("kenji"),
+        onion: kenji.home.onion,
+        their_key: seen.reach,
+        reach_key: ClientAuthSecret::from_bytes(&seen.contact.reach_key.to_bytes()),
+        group: seen.group,
+    };
+    book.upsert(&store, card, Timestamp(START)).unwrap();
+    let mut auth = ServerAuth::new(noor.onion.address());
+    while !matches!(auth_step(&mut auth, &noor, &book, &mut first).await, Some(p) if p == kenji.me())
+    {
+    }
+    kenji.online(noor.id.public(), true).await;
+    let sync = next_frame(&mut first).await;
+    assert!(matches!(sync.body, SessionBody::Sync { .. }));
+    send_frame(&mut first, &sync).await;
+
+    let mut crossing = call(&transport, &noor, &seen.contact).await;
+    assert_eq!(next_frame(&mut crossing).await.body, SessionBody::Close);
+    tokio::time::sleep(s(61)).await;
+    let mut again = call(&transport, &noor, &seen.contact).await;
+    let answer = next_frame(&mut again).await.body;
+    assert!(matches!(answer, SessionBody::Sync { .. }));
+    assert_eq!(next_frame(&mut first).await.body, SessionBody::Close);
+    assert!(read_frame(&mut first).await.is_err());
+}
+
+async fn auth_step(
+    auth: &mut ServerAuth,
+    noor: &Stranger,
+    book: &ContactBook,
+    stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
+) -> Option<PublicIdentity> {
+    let frame = next_frame(stream).await;
+    let AuthStep { send, peer } = auth.on_frame(&noor.id, book, frame).unwrap();
+    if let Some(frame) = send {
+        send_frame(stream, &frame).await;
+    }
+    peer
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_contact_that_stops_answering_is_called_again() {
+    let net = MemNetwork::new();
+    let (mut kenji, noor, seen, transport) = with_stranger(&net);
+    let mut stream = call(&transport, &noor, &seen.contact).await;
+    kenji.online(noor.id.public(), true).await;
+    // The same state in return: the session is ready, then noor goes silent.
+    let sync = next_frame(&mut stream).await;
+    send_frame(&mut stream, &sync).await;
+    let start = Instant::now();
+    let mut service = transport.launch(&noor.onion, Some(&[seen.reach])).unwrap();
+    kenji
+        .say(noor.id.public(), MessageMode::Ephemeral, "anyone?")
+        .await;
+    kenji.online(noor.id.public(), false).await;
+    assert!((s(85)..s(100)).contains(&start.elapsed()));
+    while read_frame(&mut stream).await.is_ok() {}
+    // kenji calls: noor's side of the authentication answers.
+    let mut back = tokio::time::timeout(s(180), service.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut auth = ServerAuth::new(noor.onion.address());
+    let (store, _) = kenji.quit().await.unlock();
+    let book = ContactBook::load(&store).unwrap();
+    let hello = next_frame(&mut back).await;
+    assert!(
+        auth.on_frame(&noor.id, &book, hello)
+            .unwrap()
+            .send
+            .is_some()
+    );
+}
+
+// Remarks of the security review.
+
+#[tokio::test(start_paused = true)]
+async fn a_removed_contact_does_not_return_through_a_running_exchange() {
+    let (net, mut kenji, mut lina) = friends().await;
+    let (_, kenji_id, lina_id) = exchange(&mut kenji, &mut lina).await;
+    kenji.send(Command::ConfirmCode(kenji_id)).await;
+    kenji.send(Command::RemoveContact(lina.me())).await;
+    kenji.contacts(0).await;
+    lina.send(Command::ConfirmCode(lina_id)).await;
+    assert_eq!(refused(&kenji.ended().await), Some(AbortReason::Cancelled));
+    let back = |e: &Event| matches!(e, Event::Contacts(l) if !l.is_empty()).then_some(());
+    assert!(kenji.within(s(60), back).await.is_none());
+    assert_eq!(
+        net.authorized_sizes(&kenji.home.onion).last(),
+        Some(&Some(1))
+    );
+}
+
+/// Each session counts messages from zero.
+#[tokio::test(start_paused = true)]
+async fn reconnecting_does_not_reset_the_rate_limit() {
+    let net = MemNetwork::new();
+    let (_kenji, noor, seen, transport) = with_stranger(&net);
+    let mut first = call(&transport, &noor, &seen.contact).await;
+    let answer = next_frame(&mut first).await.body;
+    assert!(matches!(answer, SessionBody::Sync { .. }));
+    let mut hurried = call(&transport, &noor, &seen.contact).await;
+    assert_eq!(next_frame(&mut hurried).await.body, SessionBody::Close);
+    tokio::time::sleep(s(11)).await;
+    let mut later = call(&transport, &noor, &seen.contact).await;
+    let answer = next_frame(&mut later).await.body;
+    assert!(matches!(answer, SessionBody::Sync { .. }));
+}
+
+/// sam gives noor's address as its own, to learn whether kenji knows noor.
+#[tokio::test(start_paused = true)]
+async fn a_conflict_is_told_here_and_not_to_the_other_side() {
+    let net = MemNetwork::new();
+    let (mut kenji, noor, _seen, _transport) = with_stranger(&net);
+    let sam = Home::new(net.transport(), "sam");
+    let (store, _) = sam.unlock();
+    let keys = [*noor.onion.seed(), *sam.probe.to_bytes()].concat();
+    store.put(Table::Onion, b"private", &keys).unwrap();
+    drop(store);
+    let mut sam = sam.start(TokioClock(Instant::now()));
+    let (_, sam_id, kenji_id) = exchange(&mut sam, &mut kenji).await;
+    sam.send(Command::ConfirmCode(sam_id)).await;
+    kenji.send(Command::ConfirmCode(kenji_id)).await;
+    let name = nick("noor");
+    assert_eq!(kenji.error().await, UserError::ContactConflict { name });
+    assert_eq!(kenji.ended().await, ExchangeOutcome::Interrupted);
+    // As if the connection had been lost.
+    assert_eq!(sam.ended().await, ExchangeOutcome::Interrupted);
+}
+
+#[tokio::test(start_paused = true)]
+async fn silent_callers_do_not_keep_a_contact_out() {
+    let net = MemNetwork::new();
+    let (mut kenji, noor, seen, transport) = with_stranger(&net);
+    let silent = net.transport();
+    silent
+        .set_client_key(&kenji.home.onion, Some(&kenji.home.probe))
+        .unwrap();
+    let mut callers = Vec::new();
+    for _ in 0..200 {
+        let connect = silent.connect_once(&kenji.home.onion, IsolationToken::fresh(), s(20));
+        callers.push(connect.await.unwrap());
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let _stream = tokio::time::timeout(s(5), call(&transport, &noor, &seen.contact))
+        .await
+        .unwrap();
+    kenji.online(noor.id.public(), true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn unreachable_contacts_do_not_take_every_call() {
+    let net = MemNetwork::new();
+    let home = Home::new(net.transport(), "kenji");
+    let (store, me) = home.unlock();
+    let mut book = ContactBook::load(&store).unwrap();
+    let strangers: Vec<Stranger> = (0..10).map(|_| Stranger::new()).collect();
+    for stranger in &strangers {
+        let (contact, _) = introduce(&me, &home, stranger);
+        book.upsert(&store, contact, Timestamp(START)).unwrap();
+    }
+    drop((store, book));
+    let mut kenji = home.start(TokioClock(Instant::now()));
+    for (i, stranger) in strangers.iter().enumerate().skip(1) {
+        let text = format!("waiting {i}");
+        kenji
+            .say(stranger.id.public(), MessageMode::Permanent, &text)
+            .await;
+    }
+    tokio::time::sleep(s(1800)).await;
+    let quiet = strangers[0].onion.address();
+    let before = net.attempts(&quiet).len();
+    tokio::time::sleep(s(3600)).await;
+    assert!(net.attempts(&quiet).len() > before);
+}
+
+// Opening the profile.
+
+#[tokio::test]
+async fn opening_errors_are_told_apart() {
+    let start = Runtime::open;
+    let empty = tempfile::tempdir().unwrap();
+    assert_eq!(
+        start(empty.path(), PASSWORD).err(),
+        Some(UserError::ProfileNotFound)
+    );
+    let home = Home::new(MemNetwork::new().transport(), "kenji");
+    let dir = home.dir.path();
+    assert_eq!(
+        start(dir, "wrong password").err(),
+        Some(UserError::WrongPassword)
+    );
+    let _open = start(dir, PASSWORD).unwrap();
+    assert_eq!(start(dir, PASSWORD).err(), Some(UserError::ProfileOpen));
+}
+
+#[test]
+fn a_created_profile_opens_with_its_password() {
+    let dir = tempfile::tempdir().unwrap();
+    let short = Runtime::create_profile(dir.path(), nick("kenji"), "short");
+    assert_eq!(short, Err(UserError::PasswordTooShort));
+    assert_eq!(Runtime::profile_exists(dir.path()), Ok(false));
+    Runtime::create_profile(dir.path(), nick("kenji"), PASSWORD).unwrap();
+    assert_eq!(Runtime::profile_exists(dir.path()), Ok(true));
+    let (_, profile) = Profile::unlock(dir.path(), PASSWORD).unwrap();
+    assert_eq!(profile.nick, nick("kenji"));
+}
+
+#[test]
+fn an_existing_profile_is_never_replaced() {
+    let home = Home::new(MemNetwork::new().transport(), "kenji");
+    let again = Runtime::create_profile(home.dir.path(), nick("sam"), PASSWORD);
+    assert_eq!(again, Err(UserError::ProfileExists));
+    assert_eq!(home.unlock().1.public(), home.me);
+}
+
+#[test]
+fn starting_outside_tokio_is_an_error_not_a_panic() {
+    let home = Home::new(MemNetwork::new().transport(), "kenji");
+    let clock = ManualClock::new(Timestamp(START));
+    let profile = Runtime::open(home.dir.path(), PASSWORD).unwrap();
+    let handle = profile.start(home.transport.clone(), clock);
+    assert_eq!(handle.err(), Some(UserError::Internal));
+}
+
+// Bridges.
+
+fn bridges(kind: BridgeKind) -> BridgeConfig {
+    let line = format!("{} 192.0.2.1:443 {:040X}", kind.name(), 7);
+    BridgeConfig::pasted(kind, &line).unwrap()
+}
+
+fn bridges_shown(event: &Event) -> Option<Option<BridgeKind>> {
+    match event {
+        Event::Bridges(kind) => Some(*kind),
+        _ => None,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn chosen_bridges_are_used_at_once_and_at_the_next_start() {
+    let home = Home::new(MemNetwork::new().transport(), "kenji");
+    let (dir, transport) = (home.dir.path().to_owned(), home.transport.clone());
+    let clock = TokioClock(Instant::now());
+    let mut node = home.start(clock.clone());
+    assert_eq!(node.wait("no bridges", bridges_shown).await, None);
+    for chosen in [Some(BridgeKind::WebTunnel), None, Some(BridgeKind::Obfs4)] {
+        let config = chosen.map(bridges);
+        node.send(Command::UseBridges(config.clone())).await;
+        assert_eq!(node.wait("bridges", bridges_shown).await, chosen);
+        assert_eq!(transport.bridges(), config);
+    }
+    let home = node.quit().await;
+    let kept = Runtime::open(&dir, PASSWORD).unwrap().bridges();
+    assert_eq!(kept, Ok(Some(bridges(BridgeKind::Obfs4))));
+    let mut node = home.start(clock);
+    let shown = node.wait("bridges", bridges_shown).await;
+    assert_eq!(shown, Some(BridgeKind::Obfs4));
+}
+
+#[tokio::test(start_paused = true)]
+async fn refused_bridges_change_nothing() {
+    let home = Home::new(MemNetwork::new().transport(), "kenji");
+    let (dir, transport) = (home.dir.path().to_owned(), home.transport.clone());
+    let mut node = home.start(TokioClock(Instant::now()));
+    transport.refuse_bridges(true);
+    let config = bridges(BridgeKind::Obfs4);
+    node.send(Command::UseBridges(Some(config))).await;
+    let error = node.wait("error", |e| match e {
+        Event::Error(e) => Some(e.clone()),
+        _ => None,
+    });
+    assert!(matches!(
+        error.await,
+        UserError::Bridge(BridgeError::LyrebirdMissing(_))
+    ));
+    let _home = node.quit().await;
+    assert_eq!(Runtime::open(&dir, PASSWORD).unwrap().bridges(), Ok(None));
+}
+
+#[test]
+fn bridges_that_cannot_be_read_are_never_taken_for_none() {
+    // A direct connection could put the person at risk.
+    let home = Home::new(MemNetwork::new().transport(), "kenji");
+    // No built-in obfs4 bridges yet, a line refused, an unknown kind, nothing.
+    for (stored, error) in [
+        ("obfs4\n", UserError::Bridge(BridgeError::Empty)),
+        (
+            "obfs4\nnonsense",
+            UserError::Bridge(BridgeError::BadLine { line: 1 }),
+        ),
+        ("obfs9\n", UserError::ProfileDamaged),
+        ("", UserError::ProfileDamaged),
+    ] {
+        let (store, _) = home.unlock();
+        store
+            .put(Table::Settings, b"bridges", stored.as_bytes())
+            .unwrap();
+        drop(store);
+        let read = Runtime::open(home.dir.path(), PASSWORD).unwrap().bridges();
+        assert_eq!(read, Err(error), "{stored:?}");
+    }
+}
+
+#[test]
+fn bridges_can_be_chosen_before_tor_starts() {
+    let home = Home::new(MemNetwork::new().transport(), "kenji");
+    let config = Some(bridges(BridgeKind::Snowflake));
+    let open = || Runtime::open(home.dir.path(), PASSWORD).unwrap();
+    open().set_bridges(config.as_ref()).unwrap();
+    assert_eq!(open().bridges(), Ok(config));
+    open().set_bridges(None).unwrap();
+    assert_eq!(open().bridges(), Ok(None));
+}

@@ -1,0 +1,147 @@
+import { Btn } from "button.slint";
+import { Choice, Field, Heading, Notice, Paragraph } from "form.slint";
+import { Theme } from "theme.slint";
+
+// A kind of bridge, as akiba-tor describes it.
+export struct BridgeOption {
+    name: string,
+    outside-tor: bool,
+    // Akiba comes with bridges of this kind.
+    builtin: bool,
+}
+
+component BridgeChoice inherits VerticalLayout {
+    in property <string> title;
+    in property <[BridgeOption]> options;
+    in property <bool> direct;
+    callback use-builtin(int);
+    callback use-pasted(int, string);
+    callback use-none;
+
+    property <int> chosen: 0;
+    property <BridgeOption> option: root.options[root.chosen];
+
+    spacing: 8px;
+
+    Heading {
+        text: root.title;
+        font-size: 13px;
+    }
+    HorizontalLayout {
+        alignment: start;
+        spacing: 8px;
+        accessible-role: radio-group;
+        accessible-label: "Kind of bridge";
+        for option[i] in root.options: Choice {
+            text: option.name;
+            checked: root.chosen == i;
+            chosen => { root.chosen = i; }
+            init => {
+                if i == 0 {
+                    self.focus();
+                }
+            }
+        }
+    }
+    if root.option.outside-tor: Paragraph {
+        text: "Warning: Snowflake and WebTunnel reach the bridge outside Tor. Your network can see it.";
+        color: Theme.amber;
+        accessible-live-region: polite;
+    }
+    pasted := Field {
+        label: "Paste bridges";
+        multi-line: true;
+    }
+    HorizontalLayout {
+        alignment: start;
+        spacing: 8px;
+        Btn {
+            text: "Use these bridges";
+            framed: true;
+            clicked => { root.use-pasted(root.chosen, pasted.text); }
+        }
+        if root.option.builtin: Btn {
+            text: "Use built-in bridges";
+            framed: true;
+            clicked => { root.use-builtin(root.chosen); }
+        }
+        if root.direct: Btn {
+            text: "Connect without bridges";
+            framed: true;
+            clicked => { root.use-none(); }
+        }
+    }
+}
+
+export component TorScreen inherits VerticalLayout {
+    in property <int> percent;
+    // Tor could not even start: see the notice.
+    in property <bool> failed;
+    in property <string> notice;
+    // Kind of the bridges in use, or empty.
+    in property <string> bridges;
+    in property <[BridgeOption]> options;
+    // Also set from outside, when Tor says it is blocked. Once made, the offer stays: the
+    // person may be typing.
+    in-out property <bool> offered;
+    callback use-builtin(int);
+    callback use-pasted(int, string);
+    callback use-none;
+    // The conversations can be read without Tor.
+    callback leave;
+
+    property <bool> connected: root.percent == 100;
+
+    spacing: 12px;
+    alignment: start;
+
+    stuck := Timer {
+        interval: 60s;
+        running: !root.offered && !root.failed && root.percent < 100;
+        triggered => { root.offered = true; }
+    }
+    changed percent => { stuck.restart(); }
+
+    Heading { text: "Tor hides where you are"; }
+    if !root.failed: VerticalLayout {
+        spacing: 6px;
+        Text {
+            text: (root.connected ? "Connected to Tor" : "Connecting to Tor") + (root.bridges != "" ? " through " + root.bridges + " bridges" : "") + (root.connected ? "" : ": " + root.percent + " %");
+            color: Theme.fg;
+        }
+        Rectangle {
+            accessible-role: progress-indicator;
+            accessible-label: "Connection to Tor";
+            accessible-value: root.percent;
+            accessible-value-minimum: 0;
+            accessible-value-maximum: 100;
+            height: 10px;
+            border-width: 1px;
+            border-color: Theme.field-border;
+            background: Theme.field-bg;
+            Rectangle {
+                x: 0px;
+                width: parent.width * clamp(root.percent, 0, 100) / 100;
+                background: Theme.amber;
+            }
+        }
+    }
+    Notice { text: root.notice; }
+    // Without Tor's client, the conversations are not there either.
+    if !root.failed: HorizontalLayout {
+        alignment: start;
+        Btn {
+            text: "Read your conversations";
+            framed: true;
+            clicked => { root.leave(); }
+        }
+    }
+    if root.offered || root.failed: BridgeChoice {
+        title: root.failed ? "How should Akiba reach Tor?" : root.connected ? "Change how Akiba reaches Tor" : root.bridges != "" ? "These bridges do not work so far. Try others?" : "Tor seems blocked on this network. Use a bridge?";
+        options: root.options;
+        direct: root.failed || root.bridges != "";
+        use-builtin(kind) => { root.use-builtin(kind); }
+        use-pasted(kind, text) => { root.use-pasted(kind, text); }
+        use-none => { root.use-none(); }
+    }
+}

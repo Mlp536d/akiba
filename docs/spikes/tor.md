@@ -161,6 +161,8 @@ Ce qui est écrit et vérifié sans lyrebird :
 | Amorçage par Snowflake | non vérifié, lyrebird absent |
 | Destinations hors Tor de Snowflake | non vérifié ; d'après les lignes de ponts : le courtier `https://1098762253.rsc.cdn77.org/` avec les façades `www.cdn77.com` et `www.phpmyadmin.net`, et 9 serveurs STUN (`stun.l.google.com:19302`, `stun.antisip.com:3478`, etc.) |
 
+**Dans l'app (23/12/2026)** : `crates/akiba-tor/src/bridges.rs`, testé avec un faux lyrebird qui parle à arti comme le vrai (`src/arti.rs`). Restent à faire avec le vrai : les deux tests ignorés de `crates/akiba-tor/tests/bridges.rs`, les destinations, et sous Windows vérifier que lyrebird n'ouvre pas de console (arti le lance sans l'interdire).
+
 Pour finir l'étape : déposer `lyrebird.exe` (Tor Browser ou Tor Expert Bundle, version notée) dans `target/release/`, puis `$E --data-dir run/bridge-obfs4 --bridges obfs4 bootstrap` et `$E --data-dir run/bridge-snowflake --bridges snowflake bootstrap`, avec `watch-conns.ps1` en route (il surveille aussi le processus `lyrebird`).
 
 ## Étape 5 - Aucune fuite
@@ -194,22 +196,23 @@ name-resolution modules seen loaded: none
 - Les 14 connexions locales (127.0.0.1) viennent toutes de `ti-check` : `tor-interface` fait passer chaque flux onion par une socket TCP locale (voir étape 7). `spike-tor` n'en ouvre aucune.
 - Limites : un relevé toutes les 500 ms peut manquer une connexion très brève ; le cache DNS de Windows n'est pas lisible ici (`Get-DnsClientCache` renvoie 0 entrée), il n'a donc pas servi.
 
-Capture complète à faire plus tard par le porteur, dans un PowerShell **administrateur** (pktmon ne sait pas filtrer par processus : on capture tout, puis on compare aux connexions relevées par `watch-conns.ps1`) :
+Capture complète, faite par le porteur le 23/12/2026 : `spikes/tor-onion/scripts/capture.ps1`, dans un PowerShell 7 **administrateur** (1 min 30 à 5 min, navigateur et autres applications fermés). Le script capture tout le trafic des cartes réseau (pktmon ne sait pas filtrer par processus, 256 octets au plus par paquet), garde 30 s de référence sans Akiba, puis lance `host`, `ping`, `bulk` et `rd-sweep` avec `watch-conns.ps1`. Tout reste sur le PC, dans `run/capture-<date>/`, ignoré par git : `all.pcapng`, `conns.csv`, `phases.csv` (heure de chaque essai).
 
 ```
-pktmon filter remove
-pktmon filter add DNS-UDP -t UDP -p 53
-pktmon filter add DNS-TCP -t TCP -p 53
-pktmon filter add MDNS -t UDP -p 5353
-pktmon filter add LLMNR -t UDP -p 5355
-pktmon start --capture --pkt-size 0 --file-name C:\Temp\akiba-dns.etl
-# lancer dans un autre terminal : host, ping, bulk, rd-sweep, comme ci-dessus
-pktmon stop
-pktmon etl2txt C:\Temp\akiba-dns.etl --out C:\Temp\akiba-dns.txt
-pktmon etl2pcap C:\Temp\akiba-dns.etl --out C:\Temp\akiba-dns.pcapng
+pwsh -File spikes/tor-onion/scripts/capture.ps1
 ```
 
-Puis, pour tout le trafic : `pktmon filter remove`, `pktmon start --capture --pkt-size 128 --file-name C:\Temp\akiba-all.etl`, les mêmes tests, `pktmon stop`, `pktmon etl2pcap ...`, et comparer les adresses distantes de la capture à `run/conns.csv` et aux consensus. Sous Linux ou macOS : `sudo tcpdump -i any -n -w akiba.pcap 'not (src net 127.0.0.0/8 and dst net 127.0.0.0/8)'`.
+Résultat (41 420 paquets sur la carte Wi-Fi, 07:00:37 à 07:02:04, `host`, `ping`, `bulk` et `rd-sweep --sizes 50` réussis) :
+
+- **Aucune requête DNS, mDNS, LLMNR ou NetBIOS pendant les essais.** La seule requête DNS de la capture date de la période de référence, avant le lancement d'Akiba (`applytics.nordvpn.com`, application NordVPN).
+- **Les 29 destinations relevées par `watch-conns.ps1` sont toutes dans la capture, et ce sont toutes des relais Tor** : 28 dans un consensus, 1 dans les répertoires de secours intégrés à arti. Aucun trafic UDP de `spike-tor`.
+- Les autres connexions viennent d'autres applications : `160.79.104.10` (application Claude, déjà active avant les essais), `ecs.office.com` (Microsoft Office), serveurs web sur le port 80 pendant la référence.
+- Cas examiné : à 07:01:53, six connexions de moins de 200 ms vers `1.1.1.1`, `185.93.2.9` et `79.127.178.53`, trop brèves pour qu'un relevé toutes les 500 ms suffise à les écarter. Elles ne viennent pas de `spike-tor` : l'une demande `downloads77-windows.napps-1.com` (téléchargements NordVPN), et leurs listes de chiffrements TLS (9 et 3 suites) diffèrent de celle des 29 connexions de `spike-tor` (20 suites, identique partout).
+- Limites : la capture porte sur les cartes réseau, pas sur la boucle locale ; elle vaut pour la construction du spike (TLS de Windows), à refaire sur l'application avec `rustls`.
+
+L'option `-NoCapture` lance les mêmes essais sans droits administrateur (vérifié le 23/12/2026). Supprimer le dossier après l'analyse : il contient aussi le trafic des autres applications.
+
+Sous Linux ou macOS : `sudo tcpdump -i any -n -w akiba.pcap 'not (src net 127.0.0.0/8 and dst net 127.0.0.0/8)'`.
 
 ## Étape 6 - Linux et macOS
 
@@ -256,7 +259,7 @@ Critère de succès : service joignable sur chaque OS vérifié, au moins 9 red�
 
 - **Deux instances sur le même PC** au lieu de deux machines (décision du contrôleur).
 - **Ponts non vérifiés** : lyrebird n'a pas été récupéré (décision du contrôleur) ; le code est prêt.
-- **Pas de pktmon** (pas de droits administrateur) : relevé des connexions par processus et contrôle du chargement de `dnsapi.dll` à la place ; commandes pktmon fournies.
+- **pktmon fait après coup** (23/12/2026, par le porteur, droits administrateur) ; le 19/12, relevé des connexions par processus et contrôle du chargement de `dnsapi.dll`.
 - **Linux et macOS non vérifiés.**
 - **`ti-check` compilé avec Rust 1.85.0** : `tor-interface` ne compile pas avec 1.100.1.
 - **Sous-commandes ajoutées** (`bootstrap`, `restarts`, `rd-sweep`, options `--parallel`, `--fresh-client`, `--new-group`) pour automatiser les mesures. Le fichier de clé est écrit par défaut dans le dossier de l'instance (`<data-dir>/client-key.txt`), ignoré par git, plutôt qu'à la racine.
@@ -275,5 +278,5 @@ Pour le plan 2 : passer ces avis dans `deny.toml` avec leur justification au mom
 
 1. Récupérer lyrebird (avec l'accord du porteur) et finir l'étape 4.
 2. Exécuter les étapes 2 et 3 sous Linux et macOS (WSL2, Mac d'un proche ou GitHub Actions).
-3. Lancer la capture pktmon dans un shell administrateur.
+3. Capture pktmon : faite le 23/12/2026 (étape 5), à refaire sur l'application.
 4. Plan 2 : nouveau groupe d'isolation à chaque nouvel essai vers un pair, délai par essai à régler, compte des clés autorisées côté application, ne pas se fier à `State::Running` pour savoir si le service est joignable. Les erreurs de dépôt de descripteur trop grand ne sont visibles que dans les journaux d'arti : plafonner les clés en amont, et au besoin capter ces erreurs par une couche `tracing` du transport.

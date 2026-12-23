@@ -1,0 +1,65 @@
+// Windows for the tests of akiba-ui only (feature `test-hooks`), on top of the real ones.
+
+import { AboutSlint } from "std-widgets.slint";
+import { AkibaWindow, Theme } from "theme.slint";
+import { ActionText, MessageText } from "message.slint";
+
+export { AboutWindow, AppWindow, PhraseView, TalkView } from "app.slint";
+
+// The same string drawn by a plain Text and by the components of message.slint.
+export component TextProbe inherits AkibaWindow {
+    in property <int> kind;
+    in property <string> value;
+    width: 400px;
+    height: 100px;
+    background: black;
+    if root.kind == 0: Text {
+        x: 2px;
+        y: 2px;
+        text: root.value;
+        color: white;
+        font-size: 20px;
+    }
+    if root.kind == 1: MessageText {
+        x: 2px;
+        y: 2px;
+        text: root.value;
+        color: white;
+        font-size: 20px;
+    }
+    if root.kind == 2: Text {
+        x: 2px;
+        y: 2px;
+        text: root.value;
+        color: white;
+        font-size: 20px;
+        font-italic: true;
+    }
+    if root.kind == 3: ActionText {
+        x: 2px;
+        y: 2px;
+        text: root.value;
+        color: white;
+        font-size: 20px;
+    }
+}
+
+// A Text that names no font: it uses the default one of every Akiba window.
+export component MonoProbe inherits AkibaWindow {
+    in property <string> value;
+    out property <length> size: 20px;
+    out property <length> text-width: label.preferred-width;
+    width: 400px;
+    height: 100px;
+    label := Text {
+        text: root.value;
+        font-size: root.size;
+    }
+}
+
+// AboutSlint without protection, to show that a click on it does open the browser.
+export component BareAbout inherits Window {
+    width: 400px;
+    height: 200px;
+    AboutSlint { }
+}

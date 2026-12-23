@@ -1,0 +1,42 @@
+// Text received from other people, always drawn raw (CLAUDE.md rule 5).
+//
+// Slint parses markup in the format string of @markdown only: the interpolated value is
+// inserted as plain text. akiba-policy refuses any other use of @markdown.
+//
+// Not exposed to screen readers: the row that holds the text gives one label for the
+// author, the time and the text.
+
+import { Theme } from "theme.slint";
+
+component RawText inherits VerticalLayout {
+    in property <styled-text> content;
+    in property <color> color: Theme.fg;
+    in property <length> font-size: 13px;
+    public function copy-all() {
+        styled.select-all();
+        styled.copy();
+        styled.clear-selection();
+    }
+    styled := StyledText {
+        text: root.content;
+        selectable: true;
+        default-color: root.color;
+        default-font-size: root.font-size;
+        default-font-family: Theme.mono;
+        selection-background-color: Theme.selection-bg;
+        selection-foreground-color: Theme.fg;
+        accessible-role: none;
+    }
+}
+
+// Body of a message: the mouse selects it, Ctrl+C copies it, Tab skips it.
+export component MessageText inherits RawText {
+    in property <string> text;
+    content: @markdown("\{root.text}");
+}
+
+// "* lina waves": actions and joins, in italics.
+export component ActionText inherits RawText {
+    in property <string> text;
+    content: @markdown("_\{root.text}_");
+}

@@ -28,6 +28,8 @@ pub enum Table {
     MessageIndex = 6,
     Settings = 7,
     MlsState = 8,
+    Onion = 9,
+    Outbox = 10,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -36,8 +38,12 @@ pub enum RecordError {
     TooLarge,
     #[error("invalid padding")]
     BadPadding,
+    /// Authentication failed: wrong key, or a damaged or moved record.
     #[error("decryption failed")]
     Decrypt,
+    /// The system random generator failed while sealing. Nothing is damaged.
+    #[error("system randomness unavailable")]
+    Rng,
 }
 
 /// Smallest bucket holding `needed` bytes, or `None` on overflow.
@@ -110,9 +116,20 @@ pub fn seal(
     key: &[u8],
     value: &[u8],
 ) -> Result<Vec<u8>, RecordError> {
+    seal_with(getrandom::fill, keys, table, key, value)
+}
+
+/// `seal` with the nonce source given, so a random generator failure can be tested.
+pub(crate) fn seal_with(
+    fill: impl FnOnce(&mut [u8]) -> Result<(), getrandom::Error>,
+    keys: &StoreKeys,
+    table: Table,
+    key: &[u8],
+    value: &[u8],
+) -> Result<Vec<u8>, RecordError> {
     let padded = Zeroizing::new(pad(value)?);
     let mut nonce = [0u8; NONCE_LEN];
-    getrandom::fill(&mut nonce).map_err(|_| RecordError::Decrypt)?;
+    fill(&mut nonce).map_err(|_| RecordError::Rng)?;
     let ad = associated_data(table, key);
     let ciphertext = cipher(keys)
         .encrypt(
@@ -122,7 +139,8 @@ pub fn seal(
                 aad: &ad,
             },
         )
-        .map_err(|_| RecordError::Decrypt)?;
+        // Encryption only fails on a plaintext too long for the cipher.
+        .map_err(|_| RecordError::TooLarge)?;
     let mut out = Vec::with_capacity(NONCE_LEN + ciphertext.len());
     out.extend_from_slice(&nonce);
     out.extend_from_slice(&ciphertext);
@@ -154,4 +172,30 @@ pub fn open(
             .map_err(|_| RecordError::Decrypt)?,
     );
     unpad(&padded).map(Zeroizing::new)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kdf::{KdfParams, derive_master_key};
+
+    #[test]
+    fn rng_failure_is_not_a_decrypt_failure() {
+        let params = KdfParams {
+            m_cost_kib: 8,
+            t_cost: 1,
+            p_cost: 1,
+        };
+        let master = derive_master_key(b"pw", &[0u8; 16], &params).unwrap();
+        let keys = StoreKeys::from_master(&master);
+        let result = seal_with(
+            |_| Err(getrandom::Error::UNEXPECTED),
+            &keys,
+            Table::Settings,
+            b"k",
+            b"v",
+        );
+        assert!(matches!(result, Err(RecordError::Rng)));
+        assert!(seal(&keys, Table::Settings, b"k", b"v").is_ok());
+    }
 }

@@ -1,0 +1,2 @@
+# Checked against a pinned SHA-256: no line ending conversion.
+crates/akiba-core/data/eff_large_wordlist.txt -text

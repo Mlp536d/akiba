@@ -1,0 +1,79 @@
+import { Theme } from "theme.slint";
+
+// Text button: Tab reaches it, Enter or Space activates it, screen readers name it.
+export component Btn inherits Rectangle {
+    in property <string> text;
+    // For screen readers, when the text alone is not enough.
+    in property <string> label: root.text;
+    in property <bool> framed;
+    // Framed buttons that matter most, and the ones that say what is going on.
+    in property <bool> strong;
+    in property <bool> underlined;
+    in property <bool> bold: root.framed && root.strong;
+    in property <length> pad-y: 2px;
+    callback clicked;
+
+    property <color> tint: root.strong ? Theme.amber : Theme.fg;
+
+    forward-focus: focus;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => { root.clicked(); }
+
+    border-width: root.framed ? 1.5px : 0px;
+    border-color: root.tint;
+
+    HorizontalLayout {
+        padding-left: root.framed ? 8px : 6px;
+        padding-right: root.framed ? 8px : 6px;
+        padding-top: root.pad-y;
+        padding-bottom: root.pad-y;
+        written := Text {
+            text: root.text;
+            color: root.tint;
+            font-weight: root.bold ? 700 : 400;
+            vertical-alignment: center;
+            overflow: elide;
+            accessible-role: none;
+        }
+    }
+    if root.underlined: Rectangle {
+        x: written.x;
+        y: written.y + written.height - 1px;
+        width: written.width;
+        height: 1px;
+        background: root.tint;
+    }
+
+    // Focus ring: a frame appears, inside the one of the button if it has one, so it does
+    // not rely on colour alone.
+    Rectangle {
+        property <length> inset: root.framed ? 2.5px : 0px;
+        x: self.inset;
+        y: self.inset;
+        width: parent.width - 2 * self.inset;
+        height: parent.height - 2 * self.inset;
+        border-width: focus.has-focus ? 1px : 0px;
+        border-color: Theme.amber;
+    }
+
+    TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            focus.focus();
+            root.clicked();
+        }
+    }
+
+    focus := FocusScope {
+        // It covers the TouchArea: taking the focus itself would swallow the first click.
+        focus-on-click: false;
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == " " {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+}

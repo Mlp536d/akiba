@@ -1,6 +1,6 @@
 # 0003 - Chiffrement de groupe : MLS avec la suite hybride X-Wing
 
-- **Date** : 18/12/2026, mise à jour le 19/12/2026 après le spike MLS
+- **Date** : 18/12/2026, mise à jour le 19/12/2026 après le spike MLS, puis au plan 2 (conversations à deux)
 - **Statut** : acceptée (conception validée le 18/12/2026). Le spike de la phase 0 ([rapport](../spikes/mls.md)) confirme la suite X-Wing, la validation par un simple membre, le refus d'un commit non autorisé et la règle de départage.
 
 ## Contexte
@@ -35,7 +35,16 @@ OpenMLS propose une suite X-Wing (X25519 + ML-KEM-768, code 0x004D). Elle est ex
   - tout type de proposition non prévu par la règle est refusé.
 - **Ordre** : si deux validations arrivent pour la même époque, tous gardent celle du owner, puis celle du modérateur nommé le plus tôt, puis, entre simples membres, celle dont l'empreinte (SHA-256 des octets du commit) est la plus petite. L'auteur de la validation écartée la propose à nouveau.
   - Chaque membre, y compris l'auteur d'un commit, attend une fenêtre de collecte avant d'appliquer un commit de l'époque, puis applique le gagnant. Le commit écarté est simplement abandonné : chez son auteur, appliquer le gagnant efface son commit en attente (`pending_commit()` revient à vide, et l'état du groupe stocké redevient celui d'un membre qui n'a rien validé) ; une copie arrivée en retard est refusée par OpenMLS (mauvaise époque) sans toucher au stockage.
-  - La durée de la fenêtre et la reprise d'un membre qui aurait appliqué le mauvais commit sont à fixer au plan 2 pour les conversations à 2, et au plan 3 pour les salons.
+  - La durée de la fenêtre et la reprise d'un membre qui aurait appliqué le mauvais commit sont fixées ci-dessous pour les conversations à 2 (plan 2), et restent à fixer au plan 3 pour les salons.
+- **Conversations à deux** (plan 2, `crates/akiba-mls`, `dm.rs` et `epoch.rs`) :
+  - configuration du groupe : suite X-Wing, messages toujours chiffrés (`PURE_CIPHERTEXT_WIRE_FORMAT_POLICY`), bourrage à un multiple de 1 024 octets (`padding_size = 1024`) pour que la longueur d'un message ne trahisse pas celle du texte, secrets de la seule époque précédente gardés (`max_past_epochs = 1`) pour les messages partis juste avant un commit, arbre dans le Welcome, identifiant de groupe aléatoire de 32 octets ;
+  - seule proposition admise : le renouvellement de ses propres clés (`Update`), toujours sous forme de commit (`self_update`). Une proposition isolée, un ajout, un retrait, un changement de contexte, un expéditeur extérieur au groupe et tout type inconnu sont refusés ;
+  - **fenêtre de collecte de 5 s** à partir du premier commit vu pour une époque (le sien compris), puis départage par la plus petite empreinte SHA-256. Un commit seul n'est appliqué par son auteur qu'après l'accusé de réception de l'autre ; le perdant d'un départage renouvelle ses clés à l'époque suivante ;
+  - **abandon au bout de 60 s** d'un commit resté sans accusé ni commit de l'autre : la session se ferme, et l'échange `Sync` de la session suivante tranche (appliquer son commit si l'autre l'a déjà appliqué, l'effacer et recommencer si l'autre ne l'a pas reçu, l'effacer des deux côtés si les deux attendent, un seul recommençant) ;
+  - **reprise d'une branche divergente en recréant le groupe à 2** (identifiants de groupe différents, même époque mais derniers commits différents, écart de plus d'une époque, ou époque suivante sur un autre commit) : l'initiateur est celui dont la clé d'identité est la plus petite (comparaison des octets). Le mécanisme `fork-resolution` d'OpenMLS, jamais essayé, n'est pas retenu ;
+  - **renouvellement des clés toutes les 6 h** quand les deux contacts sont en ligne (et aussitôt si l'horloge recule), ce qui tient la limite de 12 h des messages éphémères ;
+  - une copie en retard d'un commit (époque déjà passée) est refusée avant tout déchiffrement, donc sans trace dans l'état du groupe ;
+  - une panique d'OpenMLS rend le groupe inutilisable jusqu'à sa recréation, et il n'est plus jamais sauvegardé : la dernière sauvegarde reste la référence.
 - Aucune primitive crypto maison.
 
 ## Mesures du spike (Windows, AMD Ryzen 7 5800X)
@@ -48,8 +57,8 @@ OpenMLS propose une suite X-Wing (X25519 + ML-KEM-768, code 0x004D). Elle est ex
 ## Conséquences
 
 - L'authentification reste en Ed25519, donc non post-quantique. Acceptable : la casser demande un ordinateur quantique pendant l'échange.
-- Le plan 2 prend la clé publique Ed25519 du membre comme identité (le spike utilisait le pseudo), c'est-à-dire la `signature_key` de sa feuille, ou bien vérifie sur chaque feuille reçue que le credential est égal à cette `signature_key` : OpenMLS ne lie pas les octets du credential à la `signature_key`, et un invité par phrase fournit lui-même sa KeyPackage. Changer de clé de signature (`self_update_with_new_signer`) change alors l'identité : il faut une règle explicite pour cette rotation, que la continuité de l'identité refuserait sinon.
+- Le plan 2 prend la clé publique Ed25519 du membre comme identité (le spike utilisait le pseudo), c'est-à-dire la `signature_key` de sa feuille, ou bien vérifie sur chaque feuille reçue que le credential est égal à cette `signature_key` : OpenMLS ne lie pas les octets du credential à la `signature_key`, et un invité par phrase fournit lui-même sa KeyPackage. Changer de clé de signature (`self_update_with_new_signer`) change alors l'identité : **refusé dans le MVP** (le plan 2 prend la clé de la feuille comme identité et refuse toute feuille qui en change). Une rotation de l'identité demandera sa propre règle.
 - Les tests couvrent les validations simultanées et la validation par un simple membre (scénarios du spike à reprendre au plan 2).
 - Un numéro de version de protocole dans chaque message permettra de migrer vers la suite que l'IETF finira par standardiser. OpenMLS 0.10 ajoute au fournisseur libcrux les suites hybrides du brouillon `draft-ietf-mls-pq-ciphersuites` (ML-KEM-768 + X25519, codes provisoires 0x004E et 0x004F) : cible de migration quand le brouillon sera publié.
-- Les messages applicatifs ne sont pas bourrés par défaut (`padding_size` à 0) : leur longueur se voit. Le plan 2 fixe un bourrage.
+- Les messages applicatifs ne sont pas bourrés par défaut (`padding_size` à 0) : leur longueur se voit. Le plan 2 fixe le bourrage à 1 024 octets pour les conversations à deux.
 - Renouveler régulièrement les clés garde aussi les commits petits (arbre plein).

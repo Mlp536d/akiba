@@ -4,6 +4,14 @@ all-features = true
 [advisories]
 version = 2
 yanked = "deny"
+# Each ignored advisory: { id = "RUSTSEC-YYYY-NNNN", reason = "..." }, repeated in
+# .cargo/audit.toml (checked by crates/akiba-policy/tests/repo.rs).
+ignore = [
+    { id = "RUSTSEC-2023-0071", reason = "rsa, pulled in by arti, which only verifies relays' RSA signatures: the attack targets private key operations; no fixed release that arti accepts" },
+    { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5.5 is only in Cargo.lock (optional NIST curves of arti's ssh-key fork), never compiled; accepted by the project owner on 2026-12-22. At each arti upgrade, check that `cargo tree --workspace --all-features --target all -e all -i crypto-bigint@0.5.5` still prints nothing" },
+    { id = "RUSTSEC-2026-0543", reason = "chrono, pulled in by Slint (i-slint-core): unmaintained, no known vulnerability; the interface gives it no received data. Check again at each Slint upgrade" },
+    { id = "RUSTSEC-2026-0441", reason = "pin-utils, pulled in by Slint (spin_on, in its compiler, at build time): unmaintained, a few pinning macros, no known vulnerability. Check again at each Slint upgrade" },
+]
 
 [licenses]
 version = 2
@@ -17,9 +25,30 @@ allow = [
     "Unicode-3.0",
     "Zlib",
     "CC0-1.0",
+    # Slint, for desktop applications that show AboutSlint (ADR 0007). Used by Slint's own
+    # crates only, which are otherwise GPL-3.0-only.
+    "LicenseRef-Slint-Royalty-free-2.0",
 ]
 unused-allowed-license = "allow"
 private = { ignore = true }
+# LLVM's libFuzzer runtime, linked into the fuzz targets only (fuzz/, outside the workspace,
+# never shipped). NCSA is a permissive BSD-style licence.
+# hpke-rs (HPKE for OpenMLS's libcrux provider, ADR 0008) is MPL-2.0: file-level copyleft,
+# which only binds changes made to its own files. Akiba uses these crates unmodified.
+# option-ext (MPL-2.0), async_executors (Unlicense, public domain) and xxhash-rust (BSL-1.0,
+# permissive) are pulled in by arti, unmodified as well.
+# clipboard-win and error-code (BSL-1.0) are pulled in by Slint for the Windows clipboard.
+exceptions = [
+    { allow = ["NCSA"], crate = "libfuzzer-sys" },
+    { allow = ["MPL-2.0"], crate = "hpke-rs" },
+    { allow = ["MPL-2.0"], crate = "hpke-rs-crypto" },
+    { allow = ["MPL-2.0"], crate = "hpke-rs-libcrux" },
+    { allow = ["MPL-2.0"], crate = "option-ext" },
+    { allow = ["Unlicense"], crate = "async_executors" },
+    { allow = ["BSL-1.0"], crate = "xxhash-rust" },
+    { allow = ["BSL-1.0"], crate = "clipboard-win" },
+    { allow = ["BSL-1.0"], crate = "error-code" },
+]
 
 [bans]
 multiple-versions = "warn"

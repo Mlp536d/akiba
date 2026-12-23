@@ -1,7 +1,7 @@
 # 0002 - Transport Tor : arti, derrière une abstraction
 
-- **Date** : 18/12/2026, mise à jour le 19/12/2026 après le spike Tor
-- **Statut** : acceptée (décision du porteur : approche « tout en Rust »). Le spike de la phase 0 ([rapport](../spikes/tor.md)) confirme l'hébergement onion avec arti **sous Windows** ; Linux et macOS restent à vérifier, comme l'amorçage par les ponts (lyrebird pas encore récupéré). Le Tor en C n'est qu'un plan B si ces vérifications échouent.
+- **Date** : 18/12/2026, mise à jour le 19/12/2026 après le spike Tor et le 23/12/2026 (plan 2, tâche 12 : transport arti)
+- **Statut** : acceptée (décision du porteur : approche « tout en Rust »). Le spike de la phase 0 ([rapport](../spikes/tor.md)) confirme l'hébergement onion avec arti **sous Windows** ; Linux et macOS restent à vérifier, comme l'amorçage par les ponts (lyrebird et les lignes officielles restent à récupérer par le porteur). Le Tor en C n'est qu'un plan B si ces vérifications échouent.
 
 ## Contexte
 
@@ -15,11 +15,19 @@ Chaque membre est joignable par un service onion, ce qui suppose de **l'héberge
 - **arti** (`arti-client`, `tor-hsservice`, version 0.49.0 au spike) derrière une **abstraction mince : un trait maison** du module de transport, écrit directement sur `arti-client`.
   - La bibliothèque `tor-interface` (Blueprint for Free Speech) est **écartée** : elle fige arti-client 0.33.0 (août 2025), ne compile plus avec Rust 1.100 (dépendance `domain` bornée à 0.10.0), traîne 6 vulnérabilités connues, n'offre pas les ponts en mode arti, et fait passer chaque flux par une socket TCP locale.
 - **Vanguards** : mode « lite » pour les utilisateurs, « full » pour les nœuds d'amorçage. Le mode est fixé explicitement dans la configuration d'arti.
-- **Reconnexion** : chaque nouvel essai vers un pair, après un échec ou un délai dépassé, part dans un nouveau groupe d'isolation (`StreamPrefs::new_isolation_group()`), sur la même instance arti. Les journaux du spike montrent qu'arti télécharge alors un nouveau descripteur et monte un nouveau rendez-vous à chaque essai. Mesures sur 10 redémarrages d'un pair : 10/10 de cette façon ; 18/20 avec une poignée `isolated_client()` neuve par redémarrage, car une tentative bloquée bloque les essais suivants de la même isolation ; 4/10 en gardant l'état, arti envoyant alors ses flux sur le circuit de rendez-vous mort. Le délai par essai (60 s au spike) est à régler au plan 2.
-- **Joignabilité** : l'état `Running` d'arti peut arriver plusieurs minutes après que le service est joignable (184 s contre 31 s pour le premier hôte du spike) ; il ne sert pas d'indicateur pour l'interface.
+- **Reconnexion** : chaque nouvel essai vers un pair, après un échec ou un délai dépassé, part dans un nouveau groupe d'isolation (`StreamPrefs::new_isolation_group()`), sur la même instance arti. Les journaux du spike montrent qu'arti télécharge alors un nouveau descripteur et monte un nouveau rendez-vous à chaque essai. Mesures sur 10 redémarrages d'un pair : 10/10 de cette façon ; 18/20 avec une poignée `isolated_client()` neuve par redémarrage, car une tentative bloquée bloque les essais suivants de la même isolation ; 4/10 en gardant l'état, arti envoyant alors ses flux sur le circuit de rendez-vous mort. Délai par essai retenu : **20 s** (voir « Mesures du transport »).
+- **Délai de construction des circuits** : plancher de 1,5 s (`cbtmintimeout`, 10 ms par défaut). arti apprend ce délai des circuits réussis ; sur une connexion rapide il est descendu à 181 ms, et presque tous les circuits vers les services onion étaient alors abandonnés, pendant plusieurs minutes.
+- **Clés** : magasin de clés d'arti **éphémère**, en mémoire. Les clés durables sont dans la base chiffrée et données à arti à chaque démarrage. Conséquence : les points d'introduction changent à chaque redémarrage, et un pair qui a l'ancien descripteur attend la publication du nouveau (10 à 40 s mesurées).
+- **Disque** : arti ne garde dans `<profil>/tor/` que ses gardes, ses délais mesurés et l'annuaire du réseau. Ses dossiers de services portent un simple numéro (jamais l'adresse) et sont effacés à chaque démarrage.
+- **TLS** : `rustls` avec le moteur `ring`, pour ne pas dépendre de l'OpenSSL du système. rustls marque `ring` déprécié, faute d'échange de clés post-quantique ; TLS ne protège ici que le lien vers le premier relais, les messages gardent X-Wing. aws-lc-rs (C, CMake), que recommande arti, reste possible en changeant une ligne.
+- **Un flux par circuit** : un service donne un seul flux par circuit de rendez-vous, pour toute la vie du circuit. Un contact retiré ne peut rien rouvrir sur un circuit déjà établi. S'il a gardé l'ancien descripteur, il peut encore joindre le service tant que les points d'introduction n'ont pas changé : c'est la session qui le refuse, après l'avoir authentifié. 512 circuits au plus par service.
+- **Joignabilité** : une sonde de l'application se connecte au service par Tor ([ADR 0011](0011-services-onion-par-utilisateur.md)). L'état `Running` d'arti peut arriver plusieurs minutes après que le service est joignable (184 s contre 31 s pour le premier hôte du spike) ; il ne sert pas d'indicateur pour l'interface.
 - **Ponts** : arti lance lyrebird (Go, livré avec l'app, à côté de l'exécutable) pour obfs4, Snowflake et WebTunnel, uniquement si l'utilisateur active les ponts.
   - Ponts intégrés à l'app ou collés par l'utilisateur. Pas de récupération automatique (Moat) dans le MVP.
   - Si lyrebird manque, l'app le dit clairement au lieu de laisser arti bloqué à 0 %. Au spike, sans lyrebird, arti ne s'est pas rabattu sur une connexion directe (un essai de 60 s, resté bloqué à 0 %) ; à revérifier avec lyrebird, en contrôlant que les connexions ne vont qu'aux adresses IP des ponts.
+  - **Jamais de repli direct** : avec des ponts, l'app ne joint aucun relais directement, dès la première connexion. Si les ponts gardés dans le profil sont illisibles ou si lyrebird manque, elle le dit et attend un choix.
+  - Les ponts se changent pendant que Tor tourne, sans fermer le profil. Une seule sorte à la fois : une ligne d'une autre sorte est refusée, sinon l'avertissement affiché serait faux.
+  - Le choix est gardé chiffré dans le profil. Mais arti écrit en clair, dans `<profil>/tor/`, l'adresse des ponts utilisés, comme celle de ses gardes : la saisie du disque les montre.
   - Snowflake et WebTunnel font par conception du trafic hors de Tor pour atteindre le pont. L'interface le signale, et le test de capture réseau ne l'autorise que lorsqu'ils sont actifs.
 - Organisation des services onion : [ADR 0011](0011-services-onion-par-utilisateur.md).
 
@@ -28,13 +36,33 @@ Chaque membre est joignable par un service onion, ce qui suppose de **l'héberge
 - Hébergement onion fiable, avec « restricted discovery » : **oui sous Windows** (service joignable, 10 redémarrages sur 10 en moins de 2 min avec un nouveau groupe d'isolation à chaque essai, P50 de 2,7 s au rang le plus proche, « restricted discovery » publiée jusqu'à 365 clés). Linux et macOS : non vérifiés.
 - Latence et débit mesurés : aller-retour de 1 Ko en 241 à 513 ms (P50) et 304 à 549 ms (P95) ; environ 800 Kio/s en envoi et 1 000 Kio/s en réception sur 1 Mo ; démarrage à froid 1,7 à 4,9 s, à chaud 0,76 s.
 - Connexions onion simultanées : 100 flux entrants tenus en même temps par un service.
-- Ponts fonctionnels avec lyrebird : **non vérifié**, en attente de l'accord du porteur pour récupérer lyrebird. Le chemin de configuration est écrit et échoue proprement sans le binaire.
-- Aucune fuite : toutes les connexions observées vont vers des relais Tor, aucun appel au résolveur DNS du système (relevé sans droits administrateur, capture pktmon à faire).
+- Ponts fonctionnels avec lyrebird : **non vérifié** : le porteur doit récupérer lyrebird et les lignes de ponts officielles. Vérifié sans lui le 23/12/2026, avec un faux lyrebird sur la machine : arti le lance, lui confie les ponts des trois sortes, en change en marche, et ne joint alors aucun relais directement. Aucune ligne de pont n'est encore intégrée : seuls les ponts collés sont possibles.
+- Aucune fuite : toutes les connexions observées vont vers des relais Tor, aucun appel au résolveur DNS du système ; confirmé par une capture complète le 23/12/2026 ([rapport](../spikes/tor.md)). À refaire sur l'application.
+
+## Mesures du transport (Windows, 23/12/2026)
+
+Tests de `crates/akiba-tor/tests/arti.rs` sur le vrai réseau Tor, essais de 20 s chacun dans son groupe d'isolation :
+
+| Mesure | Résultat |
+|---|---|
+| 10 redémarrages d'un service restreint, sans plancher de circuit | 9 sur 10 (3,8 à 41 s) avec dépendances optimisées ; 4 sur 8 puis arrêt à 15 min sans optimisation |
+| Les mêmes, avec le plancher de 1,5 s | **20 sur 20**, 4,8 à 39,3 s (deux séries) |
+| Premier accès à un nouveau service | 3 à 25 s |
+| Clé ajoutée à un service en marche | utilisable après 76 à 79 s (arti publie au plus une fois par minute) |
+| Clé retirée | nouvel accès refusé après 66 à 150 s |
+| Descripteur de 150 clés | publié, accès avec la clé, refus sans |
+| Descripteur de 375 clés | refusé par arti, signalé par la couche `problems` |
+| Refus HTTP 400 par des répertoires | aucun dans la plupart des séries ; vus dans une seule, pendant un redémarrage |
+| Deux applications complètes : phrase, codes, contact, un message dans chaque sens | réussi en 139 à 154 s |
+
+**Linux et macOS non vérifiés** : le workflow manuel `.github/workflows/tor.yml` est écrit, pas encore lancé.
 
 ## Conséquences
+
+- Écarts au « tout en Rust » imposés par arti : SQLite (C) pour son cache, `ring` (C et assembleur) pour TLS.
 
 - Aucun appel réseau direct hors du module de transport (règle dans `CLAUDE.md`).
 - Changer de moteur Tor ne touche pas au reste du code.
 - lyrebird est la seule exception au « tout en Rust ».
 - La « restricted discovery » et l'ajout de clés côté client sont encore des API expérimentales d'arti-client (fonctionnalités `restricted-discovery` et `experimental-api`) : le trait les isole, et chaque montée de version d'arti repasse les tests du transport.
-- arti apporte `rsa` 0.9.10 (avis RUSTSEC-2023-0071, sans effet pour un usage en vérification de signature) : à justifier dans `deny.toml` quand arti entrera dans le workspace.
+- arti apporte `rsa` 0.9.10 (avis RUSTSEC-2023-0071, sans effet pour un usage en vérification de signature) : justifié dans `deny.toml`.

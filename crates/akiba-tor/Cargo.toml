@@ -1,0 +1,35 @@
+[package]
+name = "akiba-tor"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+description = "Akiba's only network crate: onion keys, the transport trait, isolated retries and an in-memory network for tests"
+
+[lints]
+workspace = true
+
+[dependencies]
+arti-client = { version = "0.49.0", default-features = false, features = ["bridge-client", "compression", "ephemeral-keystore", "experimental-api", "onion-service-client", "onion-service-service", "pt-client", "restricted-discovery", "rustls", "static-sqlite", "tokio", "vanguards"] }
+futures = { version = "0.3.34", default-features = false, features = ["std"] }
+getrandom = "0.4.4"
+# Only to choose rustls's cryptography: ring, not aws-lc-rs (C and CMake).
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std"] }
+safelog = "0.10.2"
+thiserror = "2.0.21"
+tokio = { version = "1.54.2", features = ["io-util", "macros", "rt", "sync", "time"] }
+tor-cell = "0.49.0"
+tor-config = "0.49.0"
+tor-guardmgr = "0.49.0"
+tor-hscrypto = "0.49.0"
+tor-hsservice = { version = "0.49.0", features = ["restricted-discovery"] }
+tor-keymgr = "0.49.0"
+tor-llcrypto = "0.49.0"
+tor-proto = "0.49.0"
+tor-rtcompat = { version = "0.49.0", default-features = false, features = ["rustls", "tokio"] }
+tracing = { version = "0.1.45", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "0.3.24", default-features = false, features = ["registry"] }
+zeroize = "1.9.2"
+
+[dev-dependencies]
+tempfile = "3.27.0"
+tokio = { version = "1.54.2", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "test-util", "time"] }

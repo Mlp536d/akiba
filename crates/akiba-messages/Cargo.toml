@@ -15,4 +15,5 @@ thiserror = "2.0.21"
 zeroize = "1.9.2"
 
 [dev-dependencies]
+redb = "5.0.1"
 tempfile = "3.27.0"

@@ -1,6 +1,6 @@
 # Sécurité d'Akiba - modèle de menaces et mesures
 
-Date : 18/12/2026 (version 3, alignée sur la [conception validée](superpowers/specs/2026-12-18-akiba-conception.md)). Complète la section 4 de [cadrage.md](cadrage.md).
+Date : 18/12/2026, mise à jour le 23/12/2026 à la fin du plan 2 (version 3, alignée sur la [conception validée](superpowers/specs/2026-12-18-akiba-conception.md)). Complète la section 4 de [cadrage.md](cadrage.md).
 
 ## Actifs à protéger
 
@@ -22,11 +22,11 @@ Le lobby et les salons publics ne sont pas des actifs confidentiels : tout ce qu
 | Relais Tor malveillants | Observer ou modifier le trafic qui passe par eux | Connexions onion chiffrées de bout en bout, plus MLS. Vanguards contre la découverte des gardes | Corrélation temporelle (limite de Tor) |
 | Inconnu dans le lobby ou un salon public | Spam, harcèlement, demandes de contact en masse, suivi des heures de présence | Preuve de travail, limites de débit, bannissements appliqués par les relais, `/ignore`, consentement obligatoire pour devenir contact. Adresse publique renouvelée à chaque session | Pseudo et heures de présence visibles par les présents (compromis assumé) |
 | Usurpateur de pseudo | Se faire passer pour quelqu'un | Empreinte courte de la clé, nom local pour les contacts, empreinte affichée en cas de doublon, rôles liés à la clé | Une personne qui ne regarde pas l'empreinte |
-| Personne ayant intercepté une phrase code | Devenir contact, ou entrer dans un salon à la place de la personne prévue | Usage unique, expiration, annulation, code de vérification de 8 chiffres comparé par un autre canal, confirmation par celui qui a émis la phrase | La personne légitime doit signaler si elle n'a pas pu entrer |
+| Personne ayant intercepté une phrase code | Devenir contact, ou entrer dans un salon à la place de la personne prévue | Usage unique, expiration, annulation, code de vérification de 8 chiffres comparé par un autre canal, confirmation par les deux personnes | La personne légitime doit signaler si elle n'a pas pu entrer |
 | Membre malveillant d'un salon | Copier, faire des captures, inonder le salon, garder les éphémères avec un client modifié, falsifier l'historique qu'il retransmet | Limites de débit à chaque relais, exclusion et bannissement MLS, signature interne de l'auteur sur chaque message | **Limite assumée** : on ne peut pas empêcher un membre de garder ce qu'il a lu |
 | Modérateur malveillant | Exclure ou bannir à tort | Le owner retire le modérateur et peut débannir. Personne ne peut exclure le owner | Les dégâts commis avant que le owner réagisse |
 | Vol de la clé du owner du lobby | Nommer de faux modérateurs du lobby, annoncer une fausse mise à jour | Clé gardée hors ligne. Empreintes SHA-256 des binaires publiées par un autre canal et à comparer | Les utilisateurs qui installent sans comparer l'empreinte |
-| Vol ou saisie de l'ordinateur | Analyser le disque | Éphémère jamais sur disque. Tout le reste chiffré avec la clé dérivée du mot de passe (Argon2id), clés d'enregistrement opaques | Un mot de passe faible. La taille de la base. Le swap, l'hibernation et les vidages mémoire : recommander le chiffrement du disque |
+| Vol ou saisie de l'ordinateur | Analyser le disque | Éphémère jamais sur disque. Tout le reste chiffré avec la clé dérivée du mot de passe (Argon2id), clés d'enregistrement opaques | Un mot de passe faible. La taille de la base. Les gardes Tor et les ponts utilisés, qu'arti écrit en clair. Le swap, l'hibernation et les vidages mémoire (le mot de passe tapé y passe : Slint n'efface pas le texte de ses champs) : recommander le chiffrement du disque |
 | Logiciel malveillant sur le poste | Tout lire en direct | Hors périmètre | Tout |
 | Adversaire global (voit une grande partie d'Internet) | Corréler les horaires d'entrée et de sortie de Tor | Hors périmètre | Limite connue de Tor |
 
@@ -39,7 +39,7 @@ Le lobby et les salons publics ne sont pas des actifs confidentiels : tout ce qu
 5. **Base locale chiffrée** : force du mot de passe, paramètres d'Argon2id, montage de chiffrement par enregistrement (ADR 0009).
 6. **Pile Tor** (arti, et lyrebird si les ponts sont actifs) : mises à jour suivies de près.
 7. **Bibliothèques crypto** (OpenMLS, libcrux) : pré-1.0, failles publiées en 2026 (ADR 0008).
-8. **Dépendances** : `cargo audit`, `cargo deny`, `cargo vet`.
+8. **Dépendances** : `cargo audit` et `cargo deny` à chaque changement (`cargo vet` prévu, pas en place).
 
 L'interface native (Slint, ADR 0007) supprime la surface « webview » de la version précédente : plus de faille de type XSS, et l'interface ne peut plus lancer d'elle-même une requête hors de Tor. Seule exception trouvée au spike : le composant `AboutSlint`, obligatoire avec la licence gratuite, ouvre `https://slint.dev` dans le navigateur au clic ; ce piège est neutralisé (une zone posée par-dessus absorbe le clic, ni le clavier ni l'accessibilité n'y mènent), à revérifier à chaque mise à jour de Slint (ADR 0007).
 
@@ -58,9 +58,10 @@ L'interface native (Slint, ADR 0007) supprime la surface « webview » de la ver
 ### Services onion (ADR 0011)
 
 - **Public**, renouvelé à chaque session : lobby, salons publics, demandes de contact.
-- **Privé**, durable, avec « restricted discovery » : seuls les contacts et les co-membres des salons privés peuvent le joindre.
+- **Privé**, durable, avec « restricted discovery » : seuls les contacts et les co-membres des salons privés peuvent le joindre. Un contact supprimé peut encore l'atteindre pendant quelques minutes, ou plus s'il a gardé l'ancien descripteur : la session le refuse après l'avoir authentifié (ADR 0002).
 - **Temporaire**, une heure au plus, le temps d'une phrase.
 - Vanguards « lite » pour les utilisateurs, « full » pour les nœuds d'amorçage.
+- **Limite connue** : sans pont déjà enregistré dans le profil, l'application essaie d'abord Tor directement, et ne propose les ponts qu'ensuite. Le réseau local ou le fournisseur d'accès peut donc voir cet essai.
 
 ### Devenir contact
 
@@ -71,15 +72,21 @@ L'interface native (Slint, ADR 0007) supprime la surface « webview » de la ver
 - **Par phrase code** :
   1. une personne génère une phrase de **6 mots tirés au hasard** (environ 77 bits, jamais choisie par un humain) ;
   2. `Argon2id(phrase)` donne la clé d'un service onion temporaire, une clé d'autorisation client et une clé symétrique ;
-  3. l'autre personne dérive les mêmes valeurs et se connecte ;
-  4. les deux écrans affichent un code de vérification de 8 chiffres à comparer ;
-  5. la phrase est à usage unique, expire (1 h par défaut) et peut être annulée.
+  3. l'autre personne dérive les mêmes valeurs et se connecte. Chaque message est chiffré (XChaCha20-Poly1305) avec une clé par sens, et lié à son numéro d'ordre : rejoué, déplacé ou renvoyé à son auteur, il est refusé ;
+  4. engagement puis révélation : celui qui rejoint envoie d'abord l'empreinte de son nonce, de son KeyPackage et de son pseudo, et ne les révèle qu'après avoir reçu le nonce de l'autre. Quelqu'un qui connaît la phrase et s'intercale doit donc fixer ses valeurs avant de connaître les codes : une chance sur 100 millions par échange ;
+  5. les deux écrans affichent un code de vérification de 8 chiffres à comparer. Il couvre les identités, les pseudos, les nonces et le KeyPackage, vérifié avant l'affichage ;
+  6. **les deux personnes confirment.** Celle qui a émis la phrase crée alors le groupe MLS ; l'autre ne l'ouvre qu'après sa propre confirmation. Les adresses des services privés et les clés d'accès ne circulent que dans ce groupe. Si l'une refuse, aucun contact n'est créé ;
+  7. la phrase est à usage unique, expire (1 h) et peut être annulée. Un échange commencé la consomme, même s'il échoue : pas de nouvel essai avec la même phrase. Sans réponse, il s'arrête : une minute pour arriver aux codes, puis dix minutes pour les comparer.
+
+  Le pseudo et l'empreinte de l'autre s'affichent avec le code : si la phrase a été transmise à une troisième personne, les codes concordent, et seul ce nom la trahit.
+
+  Limite connue : si la connexion tombe, ou si quelqu'un qui connaît la phrase la coupe, pendant l'envoi du tout dernier message, celui qui a rejoint peut avoir le contact alors que l'émetteur ne l'a pas. Il faut alors recommencer avec une nouvelle phrase, sans supprimer le contact : ses clés sont remplacées, son nom et ses messages restent. De même entre deux contacts déjà liés : si la coupure tombe là, ils ne peuvent plus se joindre avant d'avoir refait un échange, et l'écran ne le dit pas encore.
 
 ### Entrer dans un salon privé
 
 - Un salon privé n'est jamais annoncé, listé ni relayé hors de ses membres. Son sujet de gossip est un identifiant opaque.
 - **`/invite pseudo`** : le owner ou un modérateur invite un de ses contacts par leur conversation privée. Le contact accepte, puis est ajouté au groupe MLS.
-- **`/invite` seul** : phrase de salon au porteur, avec les mêmes protections qu'une phrase de contact, plus la confirmation par celui qui l'a émise après comparaison du code de vérification. La personne entrée devient son contact.
+- **`/invite` seul** : phrase de salon au porteur, avec les mêmes protections qu'une phrase de contact, avec la confirmation des deux personnes après comparaison du code de vérification (plan 3). La personne entrée devient son contact.
 
 ### Droits dans un groupe MLS (ADR 0003)
 
@@ -98,8 +105,9 @@ L'interface native (Slint, ADR 0007) supprime la surface « webview » de la ver
 
 - **Éphémère** (mode par défaut) :
   - gardé en mémoire seulement, avec sa date d'envoi, et purgé 12 h après ;
-  - les dates aberrantes sont refusées (plus de 5 min dans le futur, ou plus de 12 h dans le passé).
+  - les dates aberrantes sont refusées (plus de 5 min dans le futur, ou plus de 12 h dans le passé). Entre deux contacts dont les horloges diffèrent de plus de 5 min, les éphémères de celui qui avance sont donc perdus. Celui qui les refuse le répond : le message est marqué « not delivered », et chacun est invité une fois à vérifier la date et l'heure de son ordinateur. Pour devenir contact, un écart de quelques jours est accepté, comme par Tor.
 - **Permanent** : stocké chiffré dans la base locale, et synchronisé avec les pairs du salon.
+  - **Limite connue** : seul le débit est limité (30 messages par 10 s et par session). Un contact dont le logiciel est modifié peut donc remplir le disque, jusqu'à environ 4 Go par jour. Le supprimer l'arrête, mais ne libère pas la place : rien n'efface encore une conversation.
 - **Signature interne de l'auteur** sur chaque message, pour que l'historique retransmis par un autre membre ne puisse pas être falsifié.
 - **Clés MLS** :
   - chaque membre renouvelle ses clés assez souvent pour que les clés d'un message éphémère disparaissent dans les 12 h ;
@@ -107,6 +115,7 @@ L'interface native (Slint, ADR 0007) supprime la surface « webview » de la ver
   - les anciennes clés d'époque sont donc supprimées, et un message éphémère enregistré sur le réseau ne peut plus être déchiffré.
 - Aucun contenu dans les journaux (logs).
 - **Suppression d'un message permanent** (« supprimer pour tout le monde ») : l'ancien enregistrement scellé reste dans des pages libérées de `profile.redb` jusqu'à leur réutilisation (copie sur écriture). Il reste chiffré avec la clé du profil ; un plan ultérieur pourra compacter le fichier.
+- **Suppression d'un contact** : même limite. Ses anciens enregistrements (contact, clés de la conversation) sont effacés du profil, pas les messages permanents. Ceux qui n'étaient pas encore arrivés repartent si le contact est ajouté de nouveau. Des enregistrements effacés, des copies scellées restent dans des pages libérées jusqu'à leur réutilisation.
 
 ### Médias
 
@@ -119,7 +128,10 @@ L'interface native (Slint, ADR 0007) supprime la surface « webview » de la ver
 ### Interface (Slint)
 
 - Rien n'est chargé depuis le réseau. Polices embarquées dans le binaire.
-- Texte des messages toujours affiché brut, sans interprétation.
+- Texte des messages toujours affiché brut, sans interprétation. Les ligatures de la police sont retirées à la compilation : `!=` ou `->` restent les signes tapés.
+- Slint n'efface pas ses copies des textes affichés ou tapés : messages, brouillons et phrase code restent en mémoire jusqu'à leur réutilisation, comme le mot de passe. Rien n'est écrit sur disque.
+- « Copy » met la phrase code dans le presse-papiers du système : les autres logiciels peuvent la lire, et l'historique du presse-papiers peut la garder. La phrase ne sert qu'une fois, une heure au plus, et le code à comparer révèle une personne placée entre les deux.
+- La date d'un message permanent est choisie par son auteur : une date fausse s'affiche telle quelle, une date impossible donne « unknown date ».
 - Liens non cliquables dans le MVP. Si l'ouverture d'un lien arrive plus tard, ce sera dans le navigateur du système, seulement après un avertissement explicite qui rappelle que ce navigateur ne passe pas par Tor, jamais automatiquement.
 - Images affichées seulement après ré-encodage par le cœur.
 

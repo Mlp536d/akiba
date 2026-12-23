@@ -1,0 +1,29 @@
+[package]
+name = "akiba-mls"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+description = "Two-member MLS groups for Akiba: X-Wing provider, identity signer and sealed storage"
+
+[lints]
+workspace = true
+
+[features]
+# Hooks for this crate's own tests (forced panic, state snapshot); never in a build of the app.
+test-hooks = []
+
+[dependencies]
+akiba-proto = { version = "0.1.0", path = "../akiba-proto" }
+akiba-store = { version = "0.1.0", path = "../akiba-store" }
+openmls = { version = "=0.10.0-rc.3", features = ["draft-ietf-mls-pq-ciphersuites"] }
+openmls_libcrux_crypto = { version = "=0.5.0-rc.3", features = ["draft-ietf-mls-pq-ciphersuites"] }
+openmls_traits = "=0.7.0-rc.3"
+postcard = { version = "1.2.0", default-features = false, features = ["alloc"] }
+sha2 = { version = "0.11.3", features = ["zeroize"] }
+thiserror = "2.0.21"
+zeroize = "1.9.2"
+
+[dev-dependencies]
+akiba-mls = { path = ".", features = ["test-hooks"] }
+proptest = "1.12.0"
+tempfile = "3.27.0"

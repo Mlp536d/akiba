@@ -1,0 +1,267 @@
+// Adding a contact with a passphrase, from docs/maquettes/maquette-2-invitation-annuaire.html.
+// Unlike there, both sides confirm the code.
+
+import { Btn } from "button.slint";
+import { Field, Heading, Paragraph } from "form.slint";
+import { MessageText } from "message.slint";
+import { Theme } from "theme.slint";
+
+export enum PhraseStep {
+    start,
+    creating,
+    issued,
+    connecting,
+    compare,
+    waiting,
+    added,
+    failed,
+}
+
+export global PhraseView {
+    in-out property <bool> open;
+    in-out property <PhraseStep> step;
+    in property <string> phrase;
+    in property <[string]> words;
+    // "59:12"
+    in property <string> time-left;
+    in property <string> code;
+    // This side gave the phrase.
+    in property <bool> issuer;
+    // The name they give, and the start of their key.
+    in property <string> peer;
+    in property <string> peer-key;
+    // Why nobody was added.
+    in property <string> outcome;
+    in-out property <string> typed;
+
+    callback open-panel();
+    callback close-panel();
+    callback create();
+    // False: refused, with a notice.
+    callback join(string) -> bool;
+    callback same-code();
+    callback other-code();
+    callback give-up();
+    callback open-added();
+}
+
+component Separator inherits Rectangle {
+    height: 1px;
+    background: Theme.line;
+}
+
+component Words inherits HorizontalLayout {
+    in property <int> first;
+    alignment: start;
+    spacing: 8px;
+    for i in 3: Rectangle {
+        border-width: 1px;
+        border-color: Theme.field-border;
+        HorizontalLayout {
+            padding: 3px;
+            padding-left: 8px;
+            padding-right: 8px;
+            Text {
+                text: PhraseView.words[root.first + i];
+                font-size: 15px;
+                color: Theme.fg;
+            }
+        }
+    }
+}
+
+export component PhrasePanel inherits VerticalLayout {
+    property <PhraseStep> step: PhraseView.step;
+
+    spacing: 10px;
+    alignment: start;
+
+    // The focus waits here when the step changes, before the first control: a key typed
+    // at that moment must not confirm anything.
+    anchor := FocusScope {
+        height: 0px;
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+    }
+    init => { anchor.focus(); }
+    changed step => { anchor.focus(); }
+
+    Text {
+        text: "Add a contact";
+        font-size: 14px;
+        font-weight: 700;
+        color: Theme.amber;
+        accessible-role: text;
+    }
+
+    if root.step == PhraseStep.start: VerticalLayout {
+        spacing: 10px;
+        Paragraph { text: "One of you gives a passphrase of 6 words, the other types it. Then you both compare a code."; }
+        HorizontalLayout {
+            alignment: start;
+            Btn {
+                text: "Create a passphrase";
+                framed: true;
+                pad-y: 4px;
+                clicked => { PhraseView.create(); }
+            }
+        }
+        Separator { }
+        typed := Field {
+            label: "Passphrase you received";
+            text <=> PhraseView.typed;
+            accepted => { PhraseView.join(self.text); }
+        }
+        HorizontalLayout {
+            alignment: start;
+            spacing: 10px;
+            Btn {
+                text: "Connect";
+                framed: true;
+                pad-y: 4px;
+                clicked => { PhraseView.join(typed.text); }
+            }
+            Btn {
+                text: "Close";
+                framed: true;
+                pad-y: 4px;
+                clicked => { PhraseView.close-panel(); }
+            }
+        }
+    }
+
+    if root.step == PhraseStep.creating || root.step == PhraseStep.connecting || root.step == PhraseStep.waiting: VerticalLayout {
+        spacing: 10px;
+        Paragraph {
+            text: root.step == PhraseStep.creating ? "Creating the passphrase..." : root.step == PhraseStep.connecting ? "Connecting through Tor..." : "Waiting for " + PhraseView.peer + " to confirm...";
+            accessible-live-region: polite;
+        }
+        HorizontalLayout {
+            alignment: start;
+            Btn {
+                text: "Cancel";
+                framed: true;
+                pad-y: 4px;
+                clicked => { PhraseView.give-up(); }
+            }
+        }
+    }
+
+    if root.step == PhraseStep.issued: VerticalLayout {
+        spacing: 10px;
+        Paragraph { text: "Passphrase · single use · expires in " + PhraseView.time-left; }
+        VerticalLayout {
+            spacing: 8px;
+            Words { first: 0; }
+            Words { first: 3; }
+        }
+        Paragraph { text: "Give it in person or through another channel. Never post it in a room."; }
+        HorizontalLayout {
+            alignment: start;
+            spacing: 10px;
+            Btn {
+                text: "Copy";
+                framed: true;
+                pad-y: 4px;
+                clicked => { whole.copy-all(); }
+            }
+            Btn {
+                text: "Cancel";
+                framed: true;
+                pad-y: 4px;
+                clicked => { PhraseView.give-up(); }
+            }
+        }
+        // Only there to be copied.
+        Rectangle {
+            height: 0px;
+            clip: true;
+            whole := MessageText {
+                x: 0px;
+                y: 0px;
+                text: PhraseView.phrase;
+            }
+        }
+    }
+
+    if root.step == PhraseStep.compare: VerticalLayout {
+        spacing: 10px;
+        Text {
+            text: PhraseView.issuer ? "Someone used this passphrase. Compare this code with them, out loud or on a call:" : "Compare this code with the person who gave you the passphrase, out loud or on a call:";
+            color: Theme.fg;
+            wrap: word-wrap;
+            accessible-live-region: assertive;
+        }
+        Text {
+            text: PhraseView.code;
+            font-size: 24px;
+            letter-spacing: 3px;
+            color: Theme.amber;
+        }
+        Paragraph { text: "They call themselves " + PhraseView.peer + ", key " + PhraseView.peer-key + "."; }
+        HorizontalLayout {
+            alignment: start;
+            spacing: 10px;
+            Btn {
+                text: PhraseView.issuer ? "It matches, add them" : "It matches";
+                framed: true;
+                strong: true;
+                pad-y: 4px;
+                clicked => { PhraseView.same-code(); }
+            }
+            Btn {
+                text: "It doesn't match";
+                framed: true;
+                pad-y: 4px;
+                clicked => { PhraseView.other-code(); }
+            }
+        }
+    }
+
+    if root.step == PhraseStep.added: VerticalLayout {
+        spacing: 10px;
+        Text {
+            text: PhraseView.peer + " is now one of your contacts.";
+            color: Theme.fg;
+            wrap: word-wrap;
+            accessible-live-region: polite;
+        }
+        HorizontalLayout {
+            alignment: start;
+            Btn {
+                text: "Open the conversation";
+                framed: true;
+                strong: true;
+                pad-y: 4px;
+                clicked => { PhraseView.open-added(); }
+            }
+        }
+    }
+
+    if root.step == PhraseStep.failed: VerticalLayout {
+        spacing: 10px;
+        Text {
+            text: PhraseView.outcome;
+            color: Theme.amber;
+            wrap: word-wrap;
+            accessible-live-region: assertive;
+        }
+        Paragraph { text: "This passphrase cannot be used again."; }
+        HorizontalLayout {
+            alignment: start;
+            spacing: 10px;
+            Btn {
+                text: "Create a new passphrase";
+                framed: true;
+                pad-y: 4px;
+                clicked => { PhraseView.create(); }
+            }
+            Btn {
+                text: "Close";
+                framed: true;
+                pad-y: 4px;
+                clicked => { PhraseView.close-panel(); }
+            }
+        }
+    }
+}

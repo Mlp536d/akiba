@@ -1,7 +1,8 @@
 use akiba_messages::clock::ManualClock;
-use akiba_messages::ephemeral::{EphemeralError, EphemeralStore, InsertOutcome};
+use akiba_messages::ephemeral::{EphemeralError, EphemeralLimits, EphemeralStore, InsertOutcome};
 use akiba_proto::identity::Identity;
-use akiba_proto::message::{Body, MessageMode, RoomId, SignedMessage, Timestamp};
+use akiba_proto::message::{Body, MessageId, MessageMode, RoomId, SignedMessage, Timestamp};
+use akiba_proto::wire;
 use std::time::Duration;
 
 const ROOM: RoomId = RoomId([9u8; 32]);
@@ -39,9 +40,9 @@ fn purged_12h_after_sending() {
 fn late_arrival_keeps_the_original_deadline() {
     let (clock, mut s) = setup();
     let m = msg(MessageMode::Ephemeral, Timestamp(T.0 - 6 * H_MS));
-    let id = m.message.id;
+    let key = m.key();
     s.insert(m).unwrap();
-    assert_eq!(s.remaining(&id), Some(6 * H));
+    assert_eq!(s.remaining(&key), Some(6 * H));
     clock.advance(6 * H);
     assert_eq!(s.messages(&ROOM).len(), 0);
 }
@@ -99,10 +100,159 @@ fn wall_clock_moved_forward_purges_early() {
     // monotonic progress: the message must still be gone after 12 h.
     let (clock, mut s) = setup();
     let m = msg(MessageMode::Ephemeral, T);
-    let id = m.message.id;
+    let key = m.key();
     s.insert(m).unwrap();
     clock.shift_wall(12 * H_MS as i64);
-    assert_eq!(s.remaining(&id), None);
+    assert_eq!(s.remaining(&key), None);
     assert_eq!(s.messages(&ROOM).len(), 0);
     assert!(s.is_empty());
+}
+
+fn signed(seed: u8, room: RoomId, id: [u8; 16], text: &str) -> SignedMessage {
+    let identity = Identity::from_secret_bytes(&[seed; 32]);
+    let mut m = SignedMessage::sign(
+        &identity,
+        room,
+        T,
+        MessageMode::Ephemeral,
+        Body::Text(text.into()),
+    )
+    .unwrap();
+    m.message.id = MessageId(id);
+    m.signature = identity.sign(b"akiba/msg/v1", &m.message.signing_bytes());
+    m
+}
+
+#[test]
+fn defaults_bound_the_store() {
+    let l = EphemeralLimits::DEFAULT;
+    assert_eq!(
+        (l.max_total, l.max_per_room, l.seen_capacity),
+        (50_000, 5_000, 200_000)
+    );
+}
+
+#[test]
+fn purged_message_cannot_be_replayed_after_wall_clock_moves_back() {
+    let (clock, mut s) = setup();
+    let m = msg(MessageMode::Ephemeral, T);
+    s.insert(m.clone()).unwrap();
+    clock.shift_wall(-3_600_000);
+    clock.advance(12 * H);
+    assert_eq!(s.purge_expired(), 1);
+    // The local wall clock reads T + 11 h: the message is not expired by its date.
+    assert_eq!(s.insert(m.clone()).unwrap(), InsertOutcome::Duplicate);
+    clock.advance(30 * MIN);
+    assert_eq!(s.insert(m).unwrap(), InsertOutcome::Duplicate);
+    assert_eq!(s.len(), 0);
+}
+
+#[test]
+fn same_author_and_id_with_other_content_is_equivocation() {
+    let (_clock, mut s) = setup();
+    s.insert(signed(1, ROOM, [5; 16], "first")).unwrap();
+    assert_eq!(
+        s.insert(signed(1, ROOM, [5; 16], "second")),
+        Err(EphemeralError::Equivocation)
+    );
+    let kept = s.messages(&ROOM);
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].message.body, Body::Text("first".into()));
+}
+
+#[test]
+fn same_id_from_two_authors_are_two_messages() {
+    let (_clock, mut s) = setup();
+    s.insert(signed(1, ROOM, [5; 16], "kenji")).unwrap();
+    assert_eq!(
+        s.insert(signed(2, ROOM, [5; 16], "lina")).unwrap(),
+        InsertOutcome::Inserted
+    );
+    assert_eq!(s.len(), 2);
+}
+
+#[test]
+fn store_refuses_beyond_limits() {
+    let clock = ManualClock::new(T);
+    let limits = EphemeralLimits {
+        max_total: 3,
+        max_per_room: 2,
+        seen_capacity: 10,
+    };
+    let mut s = EphemeralStore::with_limits(clock.clone(), limits);
+    let other = RoomId([8u8; 32]);
+    s.insert(signed(1, ROOM, [1; 16], "a")).unwrap();
+    s.insert(signed(1, ROOM, [2; 16], "b")).unwrap();
+    assert_eq!(
+        s.insert(signed(1, ROOM, [3; 16], "c")),
+        Err(EphemeralError::Full)
+    );
+    // A duplicate is still answered as such when the room is full.
+    assert_eq!(
+        s.insert(signed(1, ROOM, [1; 16], "a")).unwrap(),
+        InsertOutcome::Duplicate
+    );
+    s.insert(signed(1, other, [4; 16], "d")).unwrap();
+    assert_eq!(
+        s.insert(signed(1, other, [5; 16], "e")),
+        Err(EphemeralError::Full)
+    );
+    // The room is free again once its messages expire.
+    clock.advance(12 * H);
+    assert_eq!(s.purge_expired(), 3);
+    assert_eq!(
+        s.insert(msg(MessageMode::Ephemeral, Timestamp(T.0 + 12 * H_MS)))
+            .unwrap(),
+        InsertOutcome::Inserted
+    );
+}
+
+#[test]
+fn full_seen_cache_refuses_new_messages() {
+    let clock = ManualClock::new(T);
+    let limits = EphemeralLimits {
+        max_total: 10,
+        max_per_room: 10,
+        seen_capacity: 1,
+    };
+    let mut s = EphemeralStore::with_limits(clock, limits);
+    s.insert(signed(1, ROOM, [1; 16], "a")).unwrap();
+    assert_eq!(
+        s.insert(signed(1, ROOM, [2; 16], "b")),
+        Err(EphemeralError::Full)
+    );
+    assert_eq!(s.len(), 1);
+}
+
+/// Rewrites the `sent_at` varint of a wire message in an overlong form.
+fn overlong_sent_at(m: &SignedMessage) -> Vec<u8> {
+    let bytes = wire::encode(m);
+    let author_len = postcard::to_allocvec(&m.message.author).unwrap().len();
+    let start = 1 + 32 + 16 + author_len;
+    let canonical = postcard::to_allocvec(&m.message.sent_at).unwrap();
+    assert_eq!(&bytes[start..start + canonical.len()], canonical.as_slice());
+    let mut overlong = canonical.clone();
+    *overlong.last_mut().unwrap() |= 0x80;
+    overlong.push(0x00);
+    [
+        &bytes[..start],
+        &overlong,
+        &bytes[start + canonical.len()..],
+    ]
+    .concat()
+}
+
+#[test]
+fn noncanonical_reencoding_is_never_a_new_message() {
+    let (_clock, mut s) = setup();
+    let m = msg(MessageMode::Ephemeral, T);
+    s.insert(m.clone()).unwrap();
+    match wire::decode(&overlong_sent_at(&m)) {
+        Err(e) => assert_eq!(e, wire::WireError::Malformed),
+        Ok(again) => {
+            assert_eq!(again, m);
+            assert_eq!(s.insert(again).unwrap(), InsertOutcome::Duplicate);
+        }
+    }
+    assert_eq!(s.len(), 1);
 }

@@ -232,6 +232,11 @@ Critère de succès : étapes 2 à 8 réussies, sinon plan B Iced pour le point 
 
 ## À vérifier par le porteur
 
+**Résultat du 23/12/2026 : les 9 points sont validés par le porteur**, sous Windows. Slint est confirmé (ADR 0007). Deux défauts du spike, sans effet sur ce choix, à ne pas reprendre :
+
+- à 640 px, « Join or create a room » dépasse de la colonne de gauche, et son soulignement est décalé ;
+- le premier clic sur un bouton ne fait que lui donner le focus : le `FocusScope` posé sur la `TouchArea` prend le clic. Il faut `focus-on-click: false` (corrigé et testé dans `akiba-ui`).
+
 Préparer : `cd spikes/ui-slint`, `cargo build --release`, puis `target/release/spike-ui.exe` (10 000 messages, mode de copie `StyledText`).
 
 1. **Netteté à 125 et 150 %** : Paramètres de Windows > Système > Écran > Échelle, choisir 125 %, lancer le programme, regarder le titre « Akiba » en élargissant la fenêtre de 760 à plus de 1700 px (4 paliers). Les bords doivent être francs, sans gris. Recommencer à 150 %, puis remettre l'échelle d'origine. Les images `title-fixed-125.png` et `title-fixed-150.png` montrent à quoi ressemble un titre flou.
