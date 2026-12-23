@@ -282,10 +282,12 @@ impl ContactBook {
         })
     }
 
-    /// Forgets a contact: its keys, the keys of the conversation and what was
-    /// waiting to be sent. Its open sessions must be closed, and the private
-    /// service given the new [`ContactBook::authorized`] list. Returns whether
-    /// it was a contact.
+    /// Forgets a contact: its keys and the keys of the conversation. Its open
+    /// sessions must be closed, and the private service given the new
+    /// [`ContactBook::authorized`] list. Returns whether it was a contact.
+    ///
+    /// What waits to be sent stays, as the messages do: it leaves if the contact
+    /// comes back. Without it, these messages would look delivered.
     pub fn remove(
         &mut self,
         store: &EncryptedStore,
@@ -300,7 +302,6 @@ impl ContactBook {
             txn.delete(Table::Contacts, &key)?;
             txn.delete(Table::MlsState, &room.0)?;
             txn.delete(Table::MlsState, &renewal_key(&room))?;
-            txn.delete(Table::Outbox, &key)?;
             let ids = self.contacts.iter().map(|c| &c.identity);
             put_index(txn, ids.filter(|other| *other != id))
         })?;

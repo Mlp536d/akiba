@@ -104,6 +104,8 @@ pub enum MessageState {
     Pending,
     /// Ours, stored by the contact.
     Delivered,
+    /// Ours, not taken by the contact: it will not arrive.
+    Refused,
     /// The contact's.
     Received,
 }
@@ -157,6 +159,10 @@ pub enum Event {
     /// the start, then each new one.
     Message(MessageView),
     Delivered(MessageKey),
+    /// The contact did not take this ephemeral message: it will not arrive.
+    Refused(MessageKey),
+    /// This room has older permanent messages than the ones shown.
+    OlderMessages(RoomId),
     /// An ephemeral message reached the end of its life.
     Expired(MessageKey),
     Error(UserError),
@@ -199,6 +205,11 @@ pub enum UserError {
     MessageTooLong,
     #[error("too many ephemeral messages are kept already")]
     TooManyMessages,
+    /// Said once per contact, on both sides: messages are dated too far ahead.
+    #[error(
+        "the clocks of this computer and of {name} differ by more than 5 minutes: ephemeral messages are lost; check the date and time"
+    )]
+    ClockDiffers { name: Nick },
     #[error("Tor seems blocked on this network")]
     TorBlocked,
     #[error(transparent)]

@@ -139,6 +139,21 @@ impl Outbox {
         Ok(out)
     }
 
+    /// Removes an ephemeral message the contact did not take; returns whether it
+    /// was waiting.
+    pub fn refused(&mut self, contact: &PublicIdentity, key: &MessageKey) -> bool {
+        let Some(waiting) = self.ephemeral.get_mut(contact) else {
+            return false;
+        };
+        let before = waiting.len();
+        waiting.retain(|w| w.message.key() != *key);
+        let removed = waiting.len() < before;
+        if waiting.is_empty() {
+            self.ephemeral.remove(contact);
+        }
+        removed
+    }
+
     /// Removes an acknowledged message; returns whether it was waiting.
     pub fn delivered(
         &mut self,
@@ -146,16 +161,8 @@ impl Outbox {
         contact: &PublicIdentity,
         key: &MessageKey,
     ) -> Result<bool, PermanentError> {
-        if let Some(waiting) = self.ephemeral.get_mut(contact) {
-            let before = waiting.len();
-            waiting.retain(|w| w.message.key() != *key);
-            let removed = waiting.len() < before;
-            if waiting.is_empty() {
-                self.ephemeral.remove(contact);
-            }
-            if removed {
-                return Ok(true);
-            }
+        if self.refused(contact, key) {
+            return Ok(true);
         }
         store.update(|txn| {
             let contact = contact.to_bytes();
@@ -184,11 +191,5 @@ impl Outbox {
     ) -> Result<bool, StoreError> {
         Ok(!self.ephemeral.contains_key(contact)
             && store.get(Table::Outbox, &contact.to_bytes())?.is_none())
-    }
-
-    /// Drops what waits in memory for a removed contact (`ContactBook::remove`
-    /// deletes the rest).
-    pub fn forget(&mut self, contact: &PublicIdentity) {
-        self.ephemeral.remove(contact);
     }
 }

@@ -112,6 +112,12 @@ pub enum DmPayload {
     Message(SignedMessage),
     /// The message with this key is stored on the other side.
     Delivered(MessageKey),
+    /// The ephemeral message with this key was not stored, and will not be.
+    /// `clock`: it is dated too far ahead of the clock of the other side.
+    Refused {
+        key: MessageKey,
+        clock: bool,
+    },
 }
 
 /// The buffer holds the text in clear: full capacity at once, wiped on drop.

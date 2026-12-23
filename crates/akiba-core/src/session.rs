@@ -10,7 +10,7 @@ use std::fmt;
 use std::time::Duration;
 
 use akiba_messages::clock::Clock;
-use akiba_messages::ephemeral::{EphemeralStore, InsertOutcome};
+use akiba_messages::ephemeral::{EphemeralError, EphemeralStore, InsertOutcome};
 use akiba_messages::permanent::{AppendOutcome, PermanentError, PermanentLog};
 use akiba_mls::MlsError;
 use akiba_mls::checks::DmPair;
@@ -296,6 +296,14 @@ pub enum SessionOut {
     Deliver(SignedMessage),
     /// The contact has this message.
     Delivered(MessageKey),
+    /// The contact did not take this ephemeral message, and never will.
+    Refused {
+        key: MessageKey,
+        /// It is dated too far ahead of their clock.
+        clock: bool,
+    },
+    /// An ephemeral message was refused: it is dated too far ahead of this clock.
+    ClockDiffers,
     /// The two sides had diverged: the conversation goes on in a new group.
     GroupRecreated,
     /// The last output: send what precedes, then close the connection.
@@ -747,6 +755,14 @@ impl DmSession {
                         }
                         self.receive(env, message, out)
                     }
+                    // A permanent one waits: it can only be delivered.
+                    DmPayload::Refused { key, clock } => {
+                        if key.author == self.pair.me && env.outbox.refused(&self.pair.peer, &key) {
+                            self.in_flight.remove(&key);
+                            out.push(SessionOut::Refused { key, clock });
+                        }
+                        Ok(())
+                    }
                     DmPayload::Delivered(key) => {
                         self.in_flight.remove(&key);
                         if key.author == self.pair.me
@@ -761,8 +777,10 @@ impl DmSession {
         }
     }
 
-    /// Stores a message, then acknowledges it. A message that is not the
-    /// contact's own, for this conversation, is dropped without an answer.
+    /// Stores a message, then acknowledges it; an ephemeral one that cannot be
+    /// kept is refused, or its author would send it again for 12 h. A message
+    /// that is not the contact's own, for this conversation, is dropped without
+    /// an answer.
     fn receive<C: Clock + Clone>(
         &mut self,
         env: &mut Env<'_, C>,
@@ -779,8 +797,14 @@ impl DmSession {
         let new = match message.message.mode {
             MessageMode::Ephemeral => match env.ephemeral.insert(message.clone()) {
                 Ok(outcome) => outcome == InsertOutcome::Inserted,
-                // Expired, dated in the future, contradictory, or no room left.
-                Err(_) => return Ok(()),
+                // Dated too far ahead, expired, contradictory, or no room left.
+                Err(e) => {
+                    let clock = matches!(e, EphemeralError::TooFarInFuture);
+                    if clock {
+                        out.push(SessionOut::ClockDiffers);
+                    }
+                    return self.seal(env, &DmPayload::Refused { key, clock }, out);
+                }
             },
             MessageMode::Permanent => match PermanentLog::new(env.store).append(&message) {
                 Ok(outcome) => matches!(outcome, AppendOutcome::Appended(_)),

@@ -17,9 +17,10 @@ use akiba_core::phrase::{Phrase, VerificationCode};
 use akiba_core::runtime::{Runtime, RuntimeHandle};
 use akiba_core::session::{AuthStep, ClientAuth, ServerAuth};
 use akiba_messages::clock::{Clock, ManualClock};
+use akiba_messages::permanent::PermanentLog;
 use akiba_mls::dm::DmGroup;
 use akiba_proto::identity::{Identity, Nick, PublicIdentity};
-use akiba_proto::message::{Body, MessageKey, MessageMode, RoomId, Timestamp};
+use akiba_proto::message::{Body, MessageKey, MessageMode, RoomId, SignedMessage, Timestamp};
 use akiba_proto::phrase::AbortReason;
 use akiba_proto::session::{SessionBody, SessionFrame, decode_frame, encode_frame};
 use akiba_store::kdf::KdfParams;
@@ -689,6 +690,102 @@ async fn a_removed_contact_is_cut_off() {
         })
         .await;
     assert_eq!(kenji.error().await, UserError::UnknownContact);
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_waits_for_a_removed_contact_leaves_once_they_are_back() {
+    let (_net, mut kenji, lina) = friends().await;
+    let lina_id = lina.me();
+    let lina = lina.quit().await;
+    kenji.online(lina_id, false).await;
+    let mut waiting = Vec::new();
+    for (mode, text) in [
+        (MessageMode::Permanent, "kept"),
+        (MessageMode::Ephemeral, "brief"),
+    ] {
+        waiting.push((kenji.say(lina_id, mode, text).await, text));
+    }
+    kenji.send(Command::RemoveContact(lina_id)).await;
+    kenji.contacts(0).await;
+    let mut lina = lina.start(TokioClock(Instant::now()));
+    befriend(&mut kenji, &mut lina).await;
+    // Otherwise they would look delivered at the next start, and never arrive.
+    for (key, text) in waiting {
+        lina.message(text).await;
+        kenji.delivered(key).await;
+    }
+}
+
+/// A computer whose date is wrong.
+#[derive(Clone)]
+struct Ahead(TokioClock, Duration);
+
+impl Clock for Ahead {
+    fn wall(&self) -> Timestamp {
+        Timestamp(self.0.wall().0 + u64::try_from(self.1.as_millis()).unwrap())
+    }
+
+    fn mono(&self) -> Duration {
+        self.0.mono()
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn messages_lost_to_a_wrong_clock_are_told_once_to_both() {
+    let net = MemNetwork::new();
+    let clock = TokioClock(Instant::now());
+    let mut kenji = Home::new(net.transport(), "kenji").start(clock.clone());
+    let mut lina = Home::new(net.transport(), "lina").start(Ahead(clock, s(6 * 60)));
+    befriend(&mut kenji, &mut lina).await;
+    for node in [&mut kenji, &mut lina] {
+        node.seen.clear();
+    }
+    let refused = |key| move |e: &Event| matches!(e, Event::Refused(k) if *k == key).then_some(());
+    let lost = lina.say(kenji.me(), MessageMode::Ephemeral, "lost").await;
+    lina.wait("refused", refused(lost)).await;
+    let differs = |name| UserError::ClockDiffers { name: nick(name) };
+    assert_eq!(kenji.error().await, differs("lina"));
+    assert_eq!(lina.error().await, differs("kenji"));
+    let lost = lina
+        .say(kenji.me(), MessageMode::Ephemeral, "lost too")
+        .await;
+    lina.wait("refused", refused(lost)).await;
+    // Not said again, and the session does not close and open for these messages.
+    let again = |e: &Event| {
+        let offline = matches!(e, Event::ContactOnline { online: false, .. });
+        (offline || matches!(e, Event::Error(_))).then(|| format!("{e:?}"))
+    };
+    assert_eq!(kenji.within(s(1800), again).await, None);
+    assert_eq!(lina.within(s(0), again).await, None);
+    // The others get through.
+    let kept = lina.say(kenji.me(), MessageMode::Permanent, "kept").await;
+    kenji.message("kept").await;
+    lina.delivered(kept).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_history_shown_in_part_says_so() {
+    let (_net, kenji, lina) = friends().await;
+    let (kenji_id, lina_id) = (kenji.me(), lina.me());
+    let room = RoomId::direct(&kenji_id, &lina_id);
+    let mut home = kenji.quit().await;
+    let mut written = 0;
+    for (total, cut) in [(200, false), (201, true)] {
+        let (store, me) = home.unlock();
+        while written < total {
+            let body = Body::Text(format!("message {written}"));
+            let at = Timestamp(START + written);
+            let message = SignedMessage::sign(&me, room, at, MessageMode::Permanent, body);
+            PermanentLog::new(&store).append(&message.unwrap()).unwrap();
+            written += 1;
+        }
+        drop(store);
+        let mut node = home.start(TokioClock(Instant::now()));
+        node.message("message 199").await;
+        let older = |e: &Event| matches!(e, Event::OlderMessages(r) if *r == room).then_some(());
+        assert_eq!(node.within(s(1), older).await.is_some(), cut, "{total}");
+        home = node.quit().await;
+    }
 }
 
 #[tokio::test(start_paused = true)]

@@ -4,6 +4,7 @@
 //! panic the group is broken and refuses everything (it is then recreated).
 
 use std::fmt;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use akiba_proto::identity::{Identity, PublicIdentity};
 use akiba_proto::message::RoomId;
@@ -40,6 +41,10 @@ type Record<'a> = (
     Option<[u8; 32]>,
     &'a [u8],
 );
+const DAY: u64 = 24 * 3600;
+/// Clocks can differ by this much, in seconds: more than Tor accepts.
+const CLOCK_MARGIN: u64 = 7 * DAY;
+const KEY_PACKAGE_LIFE: u64 = 77 * DAY;
 /// Upper bound of a record's encoding without its snapshot.
 const RECORD_OVERHEAD: usize = 1 + 32 + 32 + 1 + GROUP_ID_LEN + 2 * 33 + 10;
 
@@ -54,6 +59,19 @@ fn join_config() -> MlsGroupJoinConfig {
 
 fn openmls(e: impl fmt::Debug) -> MlsError {
     MlsError::openmls(&e)
+}
+
+/// Of a KeyPackage. By default OpenMLS starts it 1 h ago, so a clock 1 h ahead
+/// of the other one was enough to be refused. It is used at once and only once:
+/// its dates protect nothing here. The whole range stays under OpenMLS's limit.
+fn lifetime() -> Lifetime {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |time| time.as_secs());
+    Lifetime::init(
+        now.saturating_sub(CLOCK_MARGIN),
+        now.saturating_add(KEY_PACKAGE_LIFE),
+    )
 }
 
 fn sha256(bytes: &[u8]) -> [u8; 32] {
@@ -265,6 +283,7 @@ impl DmGroup {
         guard(|| {
             let provider = Provider::new().map_err(|_| MlsError::Internal)?;
             let bundle = KeyPackage::builder()
+                .key_package_lifetime(lifetime())
                 .build(
                     CIPHERSUITE,
                     &provider,

@@ -85,6 +85,7 @@ fn payloads_roundtrip_within_8_kib() {
     for payload in [
         DmPayload::Message(message("é".repeat(2048))),
         DmPayload::Delivered(key),
+        DmPayload::Refused { key, clock: true },
     ] {
         let bytes = encode_payload(&payload);
         assert!(bytes.len() <= MAX_PAYLOAD_BYTES);

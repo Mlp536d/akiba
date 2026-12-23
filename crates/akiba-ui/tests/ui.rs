@@ -1122,6 +1122,40 @@ fn pending_message_explains_the_delivery_limit() {
 }
 
 #[test]
+fn a_message_the_contact_did_not_take_is_marked() {
+    let main = Main::with(&["lina"]);
+    main.app.click("lina, contact, offline");
+    let body = Body::Text("are you there?".into());
+    let key = main.message(0, MessageMode::Ephemeral, MessageState::Pending, body);
+    main.event(Event::Refused(key));
+    main.shows(&["are you there?, not delivered"]);
+    main.hides("pending");
+    main.hides(LIMIT);
+}
+
+#[test]
+fn a_conversation_shown_in_part_says_so() {
+    const OLDER: &str = "Older permanent messages are kept on this computer, but not shown yet.";
+    let main = Main::with(&["lina", "noor"]);
+    main.event(Event::OlderMessages(main.people[0].room));
+    main.app.click("noor, contact, offline");
+    main.hides(OLDER);
+    main.app.click("lina, contact, offline");
+    main.shows(&[OLDER]);
+}
+
+#[test]
+fn the_removal_question_says_what_becomes_of_the_messages() {
+    let main = Main::with(&["lina"]);
+    main.app.click("lina, contact, offline");
+    main.app.click("Remove contact");
+    main.shows(&[
+        "The permanent messages stay on this computer, encrypted.",
+        "Permanent messages still pending will be sent if you add this contact again.",
+    ]);
+}
+
+#[test]
 fn commands_are_parsed() {
     use ParsedInput::*;
     let msg = |to: &str, text: &str| Msg {

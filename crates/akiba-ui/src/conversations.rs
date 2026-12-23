@@ -31,6 +31,8 @@ impl Shown {
 pub struct Room {
     messages: Vec<Shown>,
     unread: usize,
+    /// It has older messages than the ones the core sent.
+    pub older: bool,
     /// Of the next message written here.
     pub mode: MessageMode,
     /// Typed, not sent.
@@ -120,10 +122,18 @@ impl Conversations {
     }
 
     pub fn delivered(&mut self, key: &MessageKey) {
+        self.set_state(key, MessageState::Delivered);
+    }
+
+    pub fn refused(&mut self, key: &MessageKey) {
+        self.set_state(key, MessageState::Refused);
+    }
+
+    fn set_state(&mut self, key: &MessageKey, state: MessageState) {
         let room = self.places.get(key).and_then(|id| self.rooms.get_mut(id));
         let messages = room.into_iter().flat_map(|r| r.messages.iter_mut().rev());
         for shown in messages.filter(|m| m.message.key == *key).take(1) {
-            shown.message.state = MessageState::Delivered;
+            shown.message.state = state;
         }
     }
 
@@ -213,7 +223,7 @@ impl Conversations {
             let message = &shown.message;
             let nick = match message.state {
                 MessageState::Received => &theirs,
-                MessageState::Pending | MessageState::Delivered => &mine,
+                MessageState::Pending | MessageState::Delivered | MessageState::Refused => &mine,
             };
             let (text, action) = match &message.body {
                 Body::Text(text) => (text.into(), false),
@@ -235,6 +245,7 @@ impl Conversations {
                 text,
                 action,
                 pending: message.state == MessageState::Pending,
+                refused: message.state == MessageState::Refused,
             }
         };
         room.messages.iter().map(row).collect()

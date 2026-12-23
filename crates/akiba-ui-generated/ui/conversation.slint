@@ -28,6 +28,8 @@ export struct MessageRow {
     // "lina waves"
     action: bool,
     pending: bool,
+    // It will not arrive.
+    refused: bool,
 }
 
 export enum Asking {
@@ -52,7 +54,9 @@ export global TalkView {
     in property <string> key;
     in property <bool> online;
     in property <[MessageRow]> messages;
-    // One of them is not delivered.
+    // It has older ones.
+    in property <bool> older;
+    // One of them is not delivered yet.
     in property <bool> waiting;
     in property <bool> permanent;
     in-out property <string> draft;
@@ -246,7 +250,7 @@ component MessageItem inherits VerticalLayout {
     Rectangle {
         background: root.current ? Theme.current-bg : transparent;
         accessible-role: list-item;
-        accessible-label: (root.message.action ? "" : root.message.nick + ", ") + root.message.time + ", " + (root.message.permanent ? "permanent" : "ephemeral, " + root.message.left + " left") + ": " + (root.message.action ? "* " : "") + root.message.text + (root.message.pending ? ", pending" : "");
+        accessible-label: (root.message.action ? "" : root.message.nick + ", ") + root.message.time + ", " + (root.message.permanent ? "permanent" : "ephemeral, " + root.message.left + " left") + ": " + (root.message.action ? "* " : "") + root.message.text + (root.message.pending ? ", pending" : "") + (root.message.refused ? ", not delivered" : "");
         HorizontalLayout {
             padding-left: 12px;
             padding-right: 16px;
@@ -293,11 +297,11 @@ component MessageItem inherits VerticalLayout {
                 font-size: root.font-size;
                 color: Theme.dim;
             }
-            if root.message.pending: Text {
-                text: "pending";
+            if root.message.pending || root.message.refused: Text {
+                text: root.message.refused ? "not delivered" : "pending";
                 font-size: 11px;
                 font-italic: true;
-                color: Theme.dim;
+                color: root.message.refused ? Theme.amber : Theme.dim;
                 accessible-role: none;
             }
         }
@@ -404,7 +408,7 @@ export component ConversationScreen inherits VerticalLayout {
         padding-top: 4px;
         spacing: 8px;
         Paragraph {
-            text: "Remove " + TalkView.label + " from your contacts? They will not be able to reach you any more. The permanent messages stay on this computer, encrypted.";
+            text: "Remove " + TalkView.label + " from your contacts? They will not be able to reach you any more. The permanent messages stay on this computer, encrypted. Permanent messages still pending will be sent if you add this contact again.";
             color: Theme.amber;
             accessible-live-region: assertive;
         }
@@ -433,6 +437,17 @@ export component ConversationScreen inherits VerticalLayout {
         vertical-stretch: 0;
         height: 1px;
         background: Theme.line;
+    }
+
+    if TalkView.older: VerticalLayout {
+        vertical-stretch: 0;
+        padding-left: 12px;
+        padding-right: 12px;
+        padding-top: 6px;
+        Paragraph {
+            text: "Older permanent messages are kept on this computer, but not shown yet.";
+            font-size: 12px;
+        }
     }
 
     // Tab reaches the messages, the arrows go from one to the next, which screen readers

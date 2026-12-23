@@ -16,7 +16,7 @@ use akiba_messages::permanent::{PermanentLog, StoredEntry};
 use akiba_mls::MlsError;
 use akiba_mls::dm::DmGroup;
 use akiba_proto::identity::{Nick, PublicIdentity};
-use akiba_proto::message::{Body, MessageKey, MessageMode, SignedMessage, Timestamp};
+use akiba_proto::message::{Body, MessageKey, MessageMode, RoomId, SignedMessage, Timestamp};
 use akiba_proto::phrase::{AbortReason, PhraseMsg};
 use akiba_proto::session::{SessionBody, SessionFrame, decode_frame, encode_frame};
 use akiba_store::kdf::{KdfError, KdfParams};
@@ -50,7 +50,7 @@ use crate::session::{
     Admission, AuthStep, ClientAuth, DmSession, Env, RATE_PERIOD, ServerAuth, SessionError,
     SessionOut, SessionRegistry,
 };
-use crate::settings::{load_bridges, save_bridges};
+use crate::settings::{change_bridges, load_bridges, save_bridges};
 
 /// Drives the sessions, the deadlines and the calls.
 const TICK: Duration = Duration::from_secs(1);
@@ -189,6 +189,7 @@ impl OpenProfile {
             probe,
             access_stale: false,
             shown: HashSet::new(),
+            wrong_clocks: HashSet::new(),
             next_purge: Duration::ZERO,
             registry: SessionRegistry::new(),
             sessions: HashMap::new(),
@@ -298,9 +299,13 @@ impl<C: Clock + Clone> Local<C> {
     }
 
     /// The conversation as stored: the end of the log, then the ephemeral messages.
-    fn conversation(&mut self, contact: &PublicIdentity) -> Result<Vec<MessageView>, UserError> {
+    /// Also the room, if its log holds older messages.
+    fn conversation(
+        &mut self,
+        contact: &PublicIdentity,
+    ) -> Result<(Vec<MessageView>, Option<RoomId>), UserError> {
         let Some(room) = self.book.get(contact).map(|c| c.room) else {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), None));
         };
         let me = self.me();
         let waiting: HashSet<MessageKey> = self
@@ -325,16 +330,18 @@ impl<C: Clock + Clone> Local<C> {
                 MessageState::Delivered
             }
         };
-        let logged = PermanentLog::new(&self.store).read_last(&room, HISTORY)?;
-        let logged = logged.iter().filter_map(|entry| match entry {
+        let logged = PermanentLog::new(&self.store).read_last(&room, HISTORY + 1)?;
+        let older = logged.len().saturating_sub(HISTORY);
+        let logged = logged[older..].iter().filter_map(|entry| match entry {
             StoredEntry::Message { message, .. } => Some(message),
             StoredEntry::Deleted { .. } => None,
         });
         let ephemeral = self.ephemeral.messages(&room);
-        Ok(logged
+        let messages = logged
             .chain(ephemeral)
             .map(|message| view(message, state(message)))
-            .collect())
+            .collect();
+        Ok((messages, (older > 0).then_some(room)))
     }
 }
 
@@ -455,6 +462,8 @@ struct Core<T: Transport, C: Clock + Clone> {
     access_stale: bool,
     /// Ephemeral messages the interface knows.
     shown: HashSet<MessageKey>,
+    /// Contacts whose clock was already said to differ.
+    wrong_clocks: HashSet<PublicIdentity>,
     next_purge: Duration,
     registry: SessionRegistry,
     sessions: HashMap<PublicIdentity, Session>,
@@ -558,10 +567,11 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
             }
             Command::RemoveContact(id) => self.remove_contact(&id)?,
             Command::UseBridges(bridges) => {
-                self.transport.set_bridges(bridges.as_ref())?;
-                let kind = bridges.as_ref().map(BridgeConfig::kind);
-                self.out.push_back(Event::Bridges(kind));
-                save_bridges(&self.local.store, bridges.as_ref())?;
+                let bridges = bridges.as_ref();
+                let apply = || Ok(self.transport.set_bridges(bridges)?);
+                change_bridges(&self.local.store, bridges, apply)?;
+                self.out
+                    .push_back(Event::Bridges(bridges.map(BridgeConfig::kind)));
             }
             // Handled by `run`.
             Command::Quit => {}
@@ -985,6 +995,13 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
                     self.show_message(view(&message, MessageState::Received));
                 }
                 SessionOut::Delivered(key) => self.out.push_back(Event::Delivered(key)),
+                SessionOut::Refused { key, clock } => {
+                    self.out.push_back(Event::Refused(key));
+                    if clock {
+                        self.show_clock_differs(contact);
+                    }
+                }
+                SessionOut::ClockDiffers => self.show_clock_differs(contact),
                 SessionOut::GroupRecreated => info!("conversation keys recreated"),
                 SessionOut::Close(reason) => {
                     info!(?reason, "session closed");
@@ -1100,9 +1117,22 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         self.out.push_back(Event::Message(message));
     }
 
+    fn show_clock_differs(&mut self, contact: &PublicIdentity) {
+        if let Some(contact) = self.local.book.get(contact)
+            && self.wrong_clocks.insert(contact.identity)
+        {
+            let name = contact.local_name.clone();
+            self.out
+                .push_back(Event::Error(UserError::ClockDiffers { name }));
+        }
+    }
+
     fn show_conversation(&mut self, contact: &PublicIdentity) {
         match self.local.conversation(contact) {
-            Ok(messages) => messages.into_iter().for_each(|m| self.show_message(m)),
+            Ok((messages, older)) => {
+                messages.into_iter().for_each(|m| self.show_message(m));
+                self.out.extend(older.map(Event::OlderMessages));
+            }
             Err(e) => self.out.push_back(Event::Error(e)),
         }
     }
@@ -1196,7 +1226,6 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         // One already confirmed here would bring the contact back.
         self.cancel_exchanges(|e| e.peer == Some(*id));
         self.local.book.remove(&self.local.store, id)?;
-        self.local.outbox.forget(id);
         self.calls.remove(id);
         self.forget_client_key(&onion);
         self.sync_access();

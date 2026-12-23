@@ -89,6 +89,8 @@ impl MainScreen {
             Event::ContactOnline { id, online } => self.talk.set_online(&id, online),
             Event::Message(message) => self.talk.add(message),
             Event::Delivered(key) => self.talk.delivered(&key),
+            Event::Refused(key) => self.talk.refused(&key),
+            Event::OlderMessages(room) => self.talk.room(room).older = true,
             Event::Expired(key) => self.talk.expired(&key),
             Event::Error(error) => self.phrase.failed(&error),
             // Of the Tor screen: see `bridge`.
@@ -282,6 +284,7 @@ impl MainScreen {
         }
         if let Some((_, room)) = open {
             self.talk.read(room);
+            view.set_older(self.talk.room(room).older);
             view.set_permanent(self.talk.room(room).mode == MessageMode::Permanent);
         }
         view.set_open(open.is_some());

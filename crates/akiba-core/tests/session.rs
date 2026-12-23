@@ -528,6 +528,43 @@ fn message_for_another_room_is_dropped() {
 }
 
 #[test]
+fn a_refused_ephemeral_message_stops_waiting_and_its_author_knows() {
+    let (mut kenji, mut lina, _) = pair();
+    let kenji_id = kenji.id.public();
+    // More than 5 min ahead.
+    lina.clock = ManualClock::new(Timestamp(1_800_000_000_000 + 6 * 60_000));
+    let key = lina.queue(&kenji_id, MessageMode::Ephemeral, "lost");
+    let mut link = Link::open(&mut kenji, &mut lina);
+    link.settle(&mut [&mut kenji, &mut lina]);
+    assert!(link.texts(0).is_empty() && link.delivered(1).is_empty());
+    let told = |e: &SessionOut| matches!(e, SessionOut::ClockDiffers);
+    assert!(link.events[0].iter().any(told));
+    let refused =
+        |e: &SessionOut| matches!(e, SessionOut::Refused { key: k, clock: true } if *k == key);
+    assert!(link.events[1].iter().any(refused));
+    assert!(lina.outbox.is_empty(&lina.store, &kenji_id).unwrap());
+}
+
+#[test]
+fn a_permanent_message_cannot_be_refused() {
+    let (mut kenji, mut lina, _) = pair();
+    let kenji_id = kenji.id.public();
+    let room = RoomId::direct(&kenji_id, &lina.id.public());
+    let mut group = DmGroup::load(&kenji.store, &room.0).unwrap().unwrap();
+    let mut link = Link::open(&mut kenji, &mut lina);
+    link.settle(&mut [&mut kenji, &mut lina]);
+    let key = lina.queue(&kenji_id, MessageMode::Permanent, "kept");
+    let refusal = DmPayload::Refused { key, clock: false };
+    let mls = group.seal(&kenji.id, &encode_payload(&refusal)).unwrap();
+    link.wires[0].push_back(SessionFrame::new(SessionBody::Mls(mls)));
+    assert!(link.step(&mut [&mut kenji, &mut lina], 0));
+    // Without its record it would look delivered.
+    assert!(!lina.outbox.is_empty(&lina.store, &kenji_id).unwrap());
+    let refused = |e: &SessionOut| matches!(e, SessionOut::Refused { .. });
+    assert!(!link.events[1].iter().any(refused));
+}
+
+#[test]
 fn pending_messages_are_delivered_when_the_session_opens() {
     let (mut kenji, mut lina, _) = pair();
     let lina_id = lina.id.public();

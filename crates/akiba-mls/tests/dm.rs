@@ -1,6 +1,7 @@
 mod common;
 
 use std::cell::RefCell;
+use std::time::{Duration, SystemTime};
 
 use akiba_mls::checks::{Refusal, check_key_package};
 use akiba_mls::dm::{DmGroup, MAX_PAST_EPOCHS, Opened, PADDING_SIZE};
@@ -484,4 +485,22 @@ fn commit_of_another_contact_with_the_same_group_id_is_not_merged() {
         Err(MlsError::WrongEpoch)
     ));
     assert!(!with_kenji.is_broken());
+}
+
+#[test]
+fn a_key_package_is_accepted_by_a_clock_days_off() {
+    let lina = Identity::generate();
+    let provider = Provider::new().unwrap();
+    let (_pending, bytes) = DmGroup::start_join(&lina).unwrap();
+    let key_package = KeyPackageIn::tls_deserialize_exact(bytes.as_slice())
+        .unwrap()
+        .validate(provider.crypto(), ProtocolVersion::Mls10)
+        .unwrap();
+    let lifetime = key_package.life_time();
+    assert!(lifetime.has_acceptable_range());
+    // Tor itself refuses to work when the date is further off.
+    let (now, off) = (SystemTime::now(), Duration::from_secs(3 * 24 * 3600));
+    for clock in [now - off, now + off] {
+        assert!(lifetime.validate_with_time(clock).is_ok(), "{lifetime:?}");
+    }
 }

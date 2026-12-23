@@ -44,3 +44,55 @@ pub(crate) fn save_bridges(
     store.put(Table::Settings, BRIDGES_KEY, text.as_bytes())?;
     Ok(())
 }
+
+/// Keeps the choice, then applies it: bridges in use but not kept would mean a direct
+/// connection at the next start, without a word. Refused, the previous choice is kept.
+pub(crate) fn change_bridges(
+    store: &EncryptedStore,
+    bridges: Option<&BridgeConfig>,
+    apply: impl FnOnce() -> Result<(), UserError>,
+) -> Result<(), UserError> {
+    let previous = load_bridges(store)?;
+    save_bridges(store, bridges)?;
+    apply().inspect_err(|_| {
+        // At worst the next start tries the new choice, and says if it fails.
+        let _ = save_bridges(store, previous.as_ref());
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use akiba_store::kdf::KdfParams;
+
+    fn bridges(kind: BridgeKind) -> BridgeConfig {
+        let line = format!("{} 192.0.2.1:443 {:040X}", kind.name(), 7);
+        BridgeConfig::pasted(kind, &line).unwrap()
+    }
+
+    #[test]
+    fn bridges_are_kept_before_they_are_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let fast = KdfParams {
+            m_cost_kib: 64,
+            t_cost: 1,
+            p_cost: 1,
+        };
+        let store = EncryptedStore::create(dir.path(), b"password", fast).unwrap();
+        let (first, second) = (bridges(BridgeKind::Obfs4), bridges(BridgeKind::Snowflake));
+        for chosen in [Some(&first), None, Some(&first)] {
+            let apply = || {
+                // Whatever happens from here on, the next start makes the same choice.
+                assert_eq!(load_bridges(&store), Ok(chosen.cloned()));
+                Ok(())
+            };
+            change_bridges(&store, chosen, apply).unwrap();
+        }
+        // Refused: the previous ones stay.
+        for chosen in [Some(&second), None] {
+            let refused = change_bridges(&store, chosen, || Err(UserError::OnionService));
+            assert_eq!(refused, Err(UserError::OnionService));
+            assert_eq!(load_bridges(&store), Ok(Some(first.clone())));
+        }
+    }
+}

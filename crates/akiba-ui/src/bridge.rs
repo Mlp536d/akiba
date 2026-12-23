@@ -84,6 +84,8 @@ fn apply(event: &Event, ui: &AppWindow) {
         | Event::ContactOnline { .. }
         | Event::Message(_)
         | Event::Delivered(_)
+        | Event::Refused(_)
+        | Event::OlderMessages(_)
         | Event::Expired(_) => {}
     }
 }
