@@ -194,22 +194,15 @@ name-resolution modules seen loaded: none
 - Les 14 connexions locales (127.0.0.1) viennent toutes de `ti-check` : `tor-interface` fait passer chaque flux onion par une socket TCP locale (voir étape 7). `spike-tor` n'en ouvre aucune.
 - Limites : un relevé toutes les 500 ms peut manquer une connexion très brève ; le cache DNS de Windows n'est pas lisible ici (`Get-DnsClientCache` renvoie 0 entrée), il n'a donc pas servi.
 
-Capture complète à faire plus tard par le porteur, dans un PowerShell **administrateur** (pktmon ne sait pas filtrer par processus : on capture tout, puis on compare aux connexions relevées par `watch-conns.ps1`) :
+Capture complète à faire par le porteur : `spikes/tor-onion/scripts/capture.ps1`, dans un PowerShell 7 **administrateur** (environ 5 min, navigateur et autres applications fermés). Le script capture tout le trafic des cartes réseau (pktmon ne sait pas filtrer par processus, 256 octets au plus par paquet), garde 30 s de référence sans Akiba, puis lance `host`, `ping`, `bulk` et `rd-sweep` avec `watch-conns.ps1`. Tout reste sur le PC, dans `run/capture-<date>/`, ignoré par git : `all.pcapng`, `conns.csv`, `phases.csv` (heure de chaque essai).
 
 ```
-pktmon filter remove
-pktmon filter add DNS-UDP -t UDP -p 53
-pktmon filter add DNS-TCP -t TCP -p 53
-pktmon filter add MDNS -t UDP -p 5353
-pktmon filter add LLMNR -t UDP -p 5355
-pktmon start --capture --pkt-size 0 --file-name C:\Temp\akiba-dns.etl
-# lancer dans un autre terminal : host, ping, bulk, rd-sweep, comme ci-dessus
-pktmon stop
-pktmon etl2txt C:\Temp\akiba-dns.etl --out C:\Temp\akiba-dns.txt
-pktmon etl2pcap C:\Temp\akiba-dns.etl --out C:\Temp\akiba-dns.pcapng
+pwsh -File spikes/tor-onion/scripts/capture.ps1
 ```
 
-Puis, pour tout le trafic : `pktmon filter remove`, `pktmon start --capture --pkt-size 128 --file-name C:\Temp\akiba-all.etl`, les mêmes tests, `pktmon stop`, `pktmon etl2pcap ...`, et comparer les adresses distantes de la capture à `run/conns.csv` et aux consensus. Sous Linux ou macOS : `sudo tcpdump -i any -n -w akiba.pcap 'not (src net 127.0.0.0/8 and dst net 127.0.0.0/8)'`.
+Analyse ensuite : comparer les adresses distantes de la capture à `conns.csv` et aux consensus, et vérifier qu'aucune requête DNS (ports 53 et 853), mDNS (5353) ou LLMNR (5355) ne vient des essais. L'option `-NoCapture` lance les mêmes essais sans droits administrateur (vérifié le 23/12/2026). Supprimer le dossier après l'analyse : il contient aussi le trafic des autres applications.
+
+Sous Linux ou macOS : `sudo tcpdump -i any -n -w akiba.pcap 'not (src net 127.0.0.0/8 and dst net 127.0.0.0/8)'`.
 
 ## Étape 6 - Linux et macOS
 
