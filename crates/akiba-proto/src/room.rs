@@ -185,7 +185,7 @@ pub enum Role {
 
 /// Order in which simultaneous changes are kept (design 6.4): smaller first.
 /// The owner, then moderators by order of appointment, then members.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Rank {
     Owner,
     Moderator(usize),
@@ -193,7 +193,7 @@ pub enum Rank {
 }
 
 /// Who is in charge at an epoch.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Authority {
     pub owner: Option<PublicIdentity>,
     pub moderators: Vec<PublicIdentity>,

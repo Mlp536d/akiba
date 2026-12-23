@@ -3,13 +3,17 @@
 //! epoch, the panic guard, a broken group never saved. The room state lives in
 //! the group context (extension `0xF1A0`), so every member of an epoch holds
 //! the same table of roles; each member's card is in its leaf (`0xF1A1`). Every
-//! commit received goes through [`crate::room_checks`] before it is applied.
+//! commit received goes through [`crate::room_checks`] before it is applied,
+//! and comes with a signed certificate ([`CommitCert`]) that must match it. A
+//! member left on a losing branch comes back by an external commit
+//! ([`RoomGroup::rejoin`]), the only public message a room accepts.
 
 use std::fmt;
 
+use akiba_proto::chain::{CertFields, CommitCert};
 use akiba_proto::identity::{Identity, PublicIdentity};
 use akiba_proto::message::{RoomId, Timestamp};
-use akiba_proto::room::{OpRecord, Role, RoomName, RoomOp, RoomState};
+use akiba_proto::room::{OpRecord, Rank, Role, RoomName, RoomOp, RoomState};
 use akiba_store::record::Table;
 use akiba_store::store::{EncryptedStore, StoreTxn};
 use openmls::prelude::tls_codec::{Deserialize as _, Serialize as _};
@@ -198,6 +202,12 @@ pub struct IncomingRoomCommit {
     pub removes_me: bool,
     /// SHA-256 of the group context after the commit.
     pub context_hash_after: [u8; 32],
+    /// A member coming back by an external commit: same state, a new leaf.
+    pub external: bool,
+    /// Its rank among the commits of its epoch ([`crate::room_epoch`]): the
+    /// committer's, by the authority of the epoch; a return by external commit
+    /// counts as a plain member.
+    pub rank: Rank,
     staged: Box<StagedCommit>,
     state: Box<RoomState>,
     group_id: [u8; GROUP_ID_LEN],
@@ -210,7 +220,31 @@ impl fmt::Debug for IncomingRoomCommit {
             .field("epoch", &self.epoch)
             .field("change", &self.change)
             .field("removes_me", &self.removes_me)
+            .field("external", &self.external)
+            .field("rank", &self.rank)
             .finish_non_exhaustive()
+    }
+}
+
+impl IncomingRoomCommit {
+    /// `cert` is this commit's: signed by its committer, for this room, this
+    /// epoch, its hash, the context after it, its rank and its kind, on top of
+    /// `parent` (the head of this member's chain). Anything else is refused.
+    pub fn check_cert(&self, cert: &CommitCert, parent: &[u8; 32]) -> Result<(), MlsError> {
+        let fits = cert.verify().is_ok()
+            && cert.room == RoomId::private(&self.group_id)
+            && cert.epoch == self.epoch
+            && cert.parent == *parent
+            && cert.hash == self.hash
+            && cert.context == self.context_hash_after
+            && cert.committer == self.committer
+            && cert.rank == self.rank
+            && cert.external == self.external;
+        if fits {
+            Ok(())
+        } else {
+            Err(Refusal::CertMismatch.into())
+        }
     }
 }
 
@@ -224,6 +258,31 @@ pub struct OwnRoomCommit {
     pub hash: [u8; 32],
     /// The Welcome of the member an Add brings in.
     pub welcome: Option<Vec<u8>>,
+    /// SHA-256 of the group context after the commit.
+    pub context: [u8; 32],
+    /// An external commit ([`RoomGroup::rejoin`]), already merged.
+    pub external: bool,
+    /// The committer's rank in `epoch`; `Member` for an external commit.
+    pub rank: Rank,
+}
+
+impl OwnRoomCommit {
+    /// The certificate of this commit, signed by `me`, on top of `parent` (the
+    /// head of the chain).
+    pub fn certify(&self, me: &Identity, room: RoomId, parent: [u8; 32]) -> CommitCert {
+        CommitCert::sign(
+            me,
+            CertFields {
+                room,
+                epoch: self.epoch,
+                parent,
+                hash: self.hash,
+                context: self.context,
+                rank: self.rank,
+                external: self.external,
+            },
+        )
+    }
 }
 
 /// What a received message turned out to be.
@@ -439,12 +498,20 @@ impl RoomGroup {
         let bytes = encode(bundle.commit())?;
         let welcome = bundle.to_welcome_msg().map(|w| encode(&w)).transpose()?;
         let hash = sha256(&bytes);
+        let context = self
+            .group
+            .pending_commit()
+            .map(|staged| context_hash_of(staged.group_context()))
+            .ok_or(MlsError::NoPendingCommit)?;
         self.own_pending = Some(hash);
         Ok(OwnRoomCommit {
             epoch,
             bytes,
             hash,
             welcome,
+            context,
+            external: false,
+            rank: self.state.authority().rank(&self.me),
         })
     }
 
@@ -606,13 +673,21 @@ impl RoomGroup {
     }
 
     fn open_inner(&mut self, bytes: &[u8]) -> Result<RoomOpened, MlsError> {
-        let MlsMessageBodyIn::PrivateMessage(message) = MlsMessageIn::tls_deserialize_exact(bytes)
+        let message = match MlsMessageIn::tls_deserialize_exact(bytes)
             .map_err(|_| MlsError::Malformed)?
             .extract()
-        else {
-            return Err(MlsError::Malformed);
+        {
+            MlsMessageBodyIn::PrivateMessage(message) => ProtocolMessage::from(message),
+            // The one public message of a room: the external commit of a
+            // member coming back, checked like any commit.
+            MlsMessageBodyIn::PublicMessage(message)
+                if *message.sender() == Sender::NewMemberCommit
+                    && message.content_type() == ContentType::Commit =>
+            {
+                ProtocolMessage::from(message)
+            }
+            _ => return Err(MlsError::Malformed),
         };
-        let message = ProtocolMessage::from(message);
         let epoch = self.group.epoch();
         if message.epoch() > epoch {
             return Err(MlsError::EarlyEpoch);
@@ -666,6 +741,7 @@ impl RoomGroup {
                     change,
                     removes_me,
                     state,
+                    external,
                 } = room_checks::check_room_commit(
                     &self.group,
                     self.provider.crypto(),
@@ -681,6 +757,12 @@ impl RoomGroup {
                     change,
                     removes_me,
                     context_hash_after: context_hash_of(staged.group_context()),
+                    external,
+                    rank: if external {
+                        Rank::Member
+                    } else {
+                        self.state.authority().rank(&committer)
+                    },
                     staged,
                     state: Box::new(state),
                     group_id: self.group_id,
@@ -740,6 +822,109 @@ impl RoomGroup {
                 .map_err(openmls)?;
             g.own_pending = None;
             Ok(())
+        })
+    }
+
+    /// A signed group info of the current epoch, with the ratchet tree, for a
+    /// member to come back by ([`Self::rejoin`]). It holds every card: it
+    /// goes only to members, over a room link.
+    pub fn group_info(&self, me: &Identity) -> Result<Vec<u8>, MlsError> {
+        if self.broken {
+            return Err(MlsError::Broken);
+        }
+        guard(|| {
+            let signer = signer(me, &self.me)?;
+            let info = self
+                .group
+                .export_group_info(self.provider.crypto(), &signer, true)
+                .map_err(openmls)?;
+            encode(&info)
+        })
+    }
+
+    /// Comes back into the room by an external commit that replaces the own
+    /// leaf, from the group info `info` of a member on the branch to keep, at
+    /// the head `expected` of its chain. Before anything is built: the cert
+    /// is signed and names this room, the epoch and the context of `info`; the
+    /// context is admitted and `me` is a member of its state. The resulting
+    /// group then passes the checks of a Welcome (tree against state). The
+    /// group is active at once, the commit already merged: if another commit
+    /// of the same epoch wins elsewhere, [`crate::branch::compare`] says so
+    /// and this member comes back again.
+    pub fn rejoin(
+        me: &Identity,
+        card: MemberCard,
+        info: &[u8],
+        expected: &CommitCert,
+    ) -> Result<(RoomGroup, OwnRoomCommit), MlsError> {
+        guard(|| {
+            let MlsMessageBodyIn::GroupInfo(info) = MlsMessageIn::tls_deserialize_exact(info)
+                .map_err(|_| MlsError::Malformed)?
+                .extract()
+            else {
+                return Err(MlsError::Malformed);
+            };
+            if info.ciphersuite() != CIPHERSUITE {
+                return Err(MlsError::Malformed);
+            }
+            let provider = Provider::new().map_err(|_| MlsError::Internal)?;
+            // Leaves never renewed still carry their KeyPackage's lifetime,
+            // checked once by whoever added them: see `open_inner`.
+            let verified = MlsGroup::external_commit_builder()
+                .with_config(join_config())
+                .leaf_node_lifetime_policy(LeafNodeLifetimePolicy::Skip)
+                .verify_group(&provider, info)
+                .map_err(openmls)?;
+            let context = verified.group_context();
+            let group_id: [u8; GROUP_ID_LEN] = context
+                .group_id()
+                .as_slice()
+                .try_into()
+                .map_err(|_| MlsError::Malformed)?;
+            let epoch = context.epoch().as_u64();
+            let fits = expected.verify().is_ok()
+                && expected.room == RoomId::private(&group_id)
+                && expected.epoch.checked_add(1) == Some(epoch)
+                && expected.context == context_hash_of(context);
+            if !fits {
+                return Err(Refusal::CertMismatch.into());
+            }
+            let state = room_checks::check_context(context.extensions())?;
+            if state.role(&me.public()).is_none() {
+                return Err(Refusal::UnexpectedMember.into());
+            }
+            let params = LeafNodeParameters::builder()
+                .with_capabilities(capabilities())
+                .with_extensions(leaf_extensions(&card)?)
+                .build();
+            let signer = IdentitySigner::new(me);
+            let (group, bundle) = verified
+                .build_group(&provider, credential(&me.public()))
+                .map_err(openmls)?
+                .leaf_node_parameters(params)
+                .load_psks(provider.storage())
+                .map_err(openmls)?
+                .build(provider.rand(), provider.crypto(), &signer, |_| true)
+                .map_err(openmls)?
+                .finalize(&provider)
+                .map_err(openmls)?;
+            let bytes = encode(bundle.commit())?;
+            let hash = sha256(&bytes);
+            let mut room = RoomGroup::new(provider, group, me.public())?;
+            if room.state != state || room.group_id != group_id {
+                return Err(Refusal::StateMismatch.into());
+            }
+            room.last_commit_hash = Some(hash);
+            let own = OwnRoomCommit {
+                epoch,
+                bytes,
+                hash,
+                welcome: None,
+                context: room.context_hash(),
+                external: true,
+                rank: Rank::Member,
+            };
+            Ok((room, own))
         })
     }
 

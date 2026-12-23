@@ -573,7 +573,7 @@ proptest! { #[test] fn room_state_decode_never_panics(..) }
   - Règle ajoutée à `check_room_commit` : expéditeur `NewMemberCommit` admis seulement avec `ExternalInit` et un `Remove` de la feuille qui porte la même identité que la nouvelle, état inchangé.
   - `JoinInfo { welcome: Vec<u8>, certs: Vec<CommitCert>, authorities: Vec<(u64, Authority)> }` : ce que reçoit un nouveau venu, 256 derniers certificats.
 
-- [ ] **Étape 1 : tests**
+- [x] **Étape 1 : tests**
 
 ```rust
 #[test] fn a_tampered_or_reordered_chain_is_invalid()
@@ -589,12 +589,25 @@ proptest! { #[test] fn room_state_decode_never_panics(..) }
 proptest! { #[test] fn cert_decode_never_panics(..) }
 ```
 
-- [ ] **Étape 2 : lancer** `cargo test -q --locked -p akiba-mls --test branch`. Attendu : échec de compilation.
-- [ ] **Étape 3 : implémenter.** API vérifiée : `MlsGroup::external_commit_builder().with_config(..).verify_group(..)`, puis `build_group(..)`, `leaf_node_parameters(..)`, `load_psks`, `build`, `finalize` ; OpenMLS ajoute lui-même le `Remove` de l'ancienne feuille et accepte ce commit public dans un groupe tout chiffré.
-- [ ] **Étape 4 : ADR 0014** (décisions 2, 4 à 8 et 10 de ce plan, avec les limites : un membre hors ligne garde de vieux secrets d'époque jusqu'à son retour ; un membre malveillant peut provoquer des retours en série, il est nommé par ses certificats) et ADR 0003 (points marqués « plan 3 »).
-- [ ] **Étape 5 : vérifier** les deux crates, clippy, fmt.
-- [ ] **Étape 6 : commit** `git commit -m "feat(mls): signed commit chain, branch choice and rejoin"`
+- [x] **Étape 2 : lancer** `cargo test -q --locked -p akiba-mls --test branch`. Attendu : échec de compilation.
+- [x] **Étape 3 : implémenter.** API vérifiée : `MlsGroup::external_commit_builder().with_config(..).verify_group(..)`, puis `build_group(..)`, `leaf_node_parameters(..)`, `load_psks`, `build`, `finalize` ; OpenMLS ajoute lui-même le `Remove` de l'ancienne feuille et accepte ce commit public dans un groupe tout chiffré.
+- [x] **Étape 4 : ADR 0014** (décisions 2, 4 à 8 et 10 de ce plan, avec les limites : un membre hors ligne garde de vieux secrets d'époque jusqu'à son retour ; un membre malveillant peut provoquer des retours en série, il est nommé par ses certificats) et ADR 0003 (points marqués « plan 3 »).
+- [x] **Étape 5 : vérifier** les deux crates, clippy, fmt.
+- [x] **Étape 6 : commit** `git commit -m "feat(mls): signed commit chain, branch choice and rejoin"`
 - [ ] **Étape 7 : `/security-review`.**
+
+**Écarts à l'exécution (23/12/2026)**
+
+- **Rang d'un commit dans le choix de branche.** Lu dans la seule autorité du point de séparation, un même commit pouvait compter comme owner vu d'une séparation ancienne et comme simple membre vu d'une séparation plus récente : trois branches pouvaient alors se battre en rond, et l'ordre des rencontres décidait (trouvé par le test proptest `both_sides_reach_the_same_verdict`). Désormais chaque certificat porte aussi le rang de son auteur dans son époque (`rank`, signé, vérifié par chaque membre qui fusionne le commit : `IncomingRoomCommit::rank`, `check_cert`), et le rang compté est **le moins bon** de ce rang et de celui que l'autorité du point de séparation donne à l'auteur. Personne ne compte donc plus haut qu'au moment de la séparation (un membre ne peut pas se donner un rôle), et un rôle perdu depuis ne compte plus. Test en plus : `a_role_lost_after_the_split_does_not_count`. Le test proptest tire des histoires qui suivent les règles des rôles (nomination et retrait par le owner, transmission, départ du owner avec succession, retrait d'un modérateur).
+- `CommitCert` porte aussi `version` (règle « un numéro de version dans chaque message réseau »), `rank` et `external` (retour par commit externe, rang `Member`). Signé sur le domaine `akiba/room/commit/v1` ; `CommitCert::sign(by, CertFields)`, `verify`, `encode`, `decode` (320 octets au plus, environ 240). `genesis(room)` = SHA-256(`akiba/room/genesis/v1` || salon).
+- `JoinInfo` est dans `akiba-proto/src/chain.rs`, avec `encode` et `decode` stricts (version, 256 certificats au plus et au moins un, Welcome de 512 Kio au plus). `Authority` et `Rank` deviennent sérialisables.
+- `Chain` : en plus de `push`, `head`, `at`, `authority_at`, `since` : `new(room)`, `from_join(room, certs, authorities)`, `room`, `next_epoch`, `last`, `export(from)` (certificats et autorités à envoyer), `join_info(welcome)`, `adopt(certs, authorities)` (le perdant prend la branche gagnante : il garde ce qui précède la séparation et l'autorité de ce point, prend les autorités des époques suivantes) et `fits(&RoomGroup)` (contexte promis par le dernier certificat, époque suivante). Erreurs : `ChainError { BadCert, NotNext, BadAuthorities, Empty }`.
+- `compare` : `Unrelated` aussi quand les certificats reçus commencent après ma tête ou ne se raccrochent pas à ma chaîne ; une liste vide donne `Same` si ma chaîne est vide, sinon `Unrelated`.
+- `OwnRoomCommit` porte aussi `context`, `external` et `rank`, et `certify(me, room, parent)` donne son certificat. `IncomingRoomCommit` porte `external` et `rank`, et `check_cert(cert, parent)` refuse (`Refusal::CertMismatch`) un certificat dont la signature, le salon, l'époque, le parent, l'empreinte, le contexte, l'auteur, le rang ou la sorte ne concordent pas.
+- `rejoin` : refus `CertMismatch` si le certificat attendu n'est pas signé ou ne nomme pas ce salon, l'époque du `GroupInfo` moins un et son contexte ; `UnexpectedMember` si je ne suis pas membre de l'état. Les contrôles de l'arbre sont faits sur le groupe obtenu, avant de le rendre (rien n'est gardé ailleurs qu'en mémoire). La durée de validité des feuilles n'est pas vérifiée (comme à la tâche 8).
+- `open` accepte un seul message public : un commit d'expéditeur `NewMemberCommit`. Une proposition d'adhésion reste refusée (`Malformed`). `check_room_commit` passe alors à `check_external_commit` : membre de l'état autre que moi, feuille X-Wing et carte valide, propositions toutes par valeur, exactement un `ExternalInit` et un `Remove` de la feuille de la même identité, état inchangé, arbre contrôlé.
+- OpenMLS refuse déjà lui-même (`InvalidCommit`) un commit externe qui retire aussi un autre membre, et ne sait pas en fabriquer un qui change le contexte : la règle de la salle reste une seconde barrière.
+- Cible de fuzzing en plus : `commit_chain` (certificat, `JoinInfo`, chaîne construite et comparée).
 
 ## Partie C - Liaisons entre membres
 

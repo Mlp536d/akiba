@@ -1,5 +1,6 @@
 //! Types and binary format of the Akiba protocol (no I/O).
 
+pub mod chain;
 pub mod deletion;
 pub mod identity;
 pub mod message;

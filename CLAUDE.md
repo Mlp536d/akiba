@@ -10,7 +10,7 @@
 
 - Cadrage : `docs/cadrage.md`, `docs/securite.md`.
 - **Conception validée** le 18/12/2026 : `docs/superpowers/specs/2026-12-18-akiba-conception.md`. Elle l'emporte sur le cadrage en cas d'écart.
-- Décisions : ADR 0001 à 0013 dans `docs/decisions/`.
+- Décisions : ADR 0001 à 0014 dans `docs/decisions/`.
 - **Code en cours** : phases 0 (spikes) et 1 (socle) terminées. Phase 2 (contacts et conversations privées) fusionnée dans `main` le 23/12/2026, sauf une partie des ponts (tâche 19). Suite : plan 3 (salons privés), rédigé, à exécuter sur la branche `phase-3-salons`.
 - Plans d'implémentation : `docs/superpowers/plans/` (feuille de route, puis un plan par phase).
 - Tâche exacte où reprendre : `git log --oneline -10` et le journal local `.superpowers/sdd/<plan>/progress.md` (non versionné : tâches finies, tâches reportées, décisions, points à reprendre). Les cases du plan ne sont pas cochées, ne pas s'y fier.

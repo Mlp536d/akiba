@@ -60,6 +60,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "commit_chain"
+path = "fuzz_targets/commit_chain.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "room_state"
 path = "fuzz_targets/room_state.rs"
 test = false

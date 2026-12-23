@@ -84,6 +84,10 @@ pub enum Refusal {
     AlreadyInTable,
     #[error("identity already in the group")]
     AlreadyInTree,
+    /// A commit certificate that is not signed by its committer, or does not
+    /// match its commit, the chain or the group info it comes with.
+    #[error("commit certificate does not match")]
+    CertMismatch,
 }
 
 pub fn kind_of(proposal: &Proposal) -> ProposalKind {

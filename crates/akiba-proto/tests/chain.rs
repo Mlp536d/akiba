@@ -1,0 +1,180 @@
+use akiba_proto::chain::{
+    CertError, CertFields, CommitCert, JOIN_CERTS, JoinInfo, MAX_CERT_BYTES, MAX_JOIN_INFO_BYTES,
+};
+use akiba_proto::identity::Identity;
+use akiba_proto::message::RoomId;
+use akiba_proto::room::{Authority, MAX_MODERATORS, Rank};
+use akiba_proto::wire::WireError;
+use proptest::prelude::*;
+
+const ROOM: RoomId = RoomId([9u8; 32]);
+
+fn kenji() -> Identity {
+    Identity::from_secret_bytes(&[1u8; 32])
+}
+
+fn fields() -> CertFields {
+    CertFields {
+        room: ROOM,
+        epoch: 3,
+        parent: CommitCert::genesis(ROOM),
+        hash: [4u8; 32],
+        context: [5u8; 32],
+        rank: Rank::Owner,
+        external: false,
+    }
+}
+
+fn cert() -> CommitCert {
+    CommitCert::sign(&kenji(), fields())
+}
+
+#[test]
+fn a_signed_cert_verifies_and_round_trips() {
+    let c = cert();
+    assert_eq!(c.version, akiba_proto::PROTOCOL_VERSION);
+    assert_eq!(c.committer, kenji().public());
+    assert_eq!(c.verify(), Ok(()));
+    let bytes = c.encode();
+    assert!(bytes.len() <= MAX_CERT_BYTES, "{}", bytes.len());
+    assert_eq!(CommitCert::decode(&bytes), Ok(c));
+}
+
+#[test]
+fn genesis_depends_on_the_room() {
+    assert_ne!(
+        CommitCert::genesis(ROOM),
+        CommitCert::genesis(RoomId([8u8; 32]))
+    );
+    assert_eq!(CommitCert::genesis(ROOM), CommitCert::genesis(ROOM));
+}
+
+#[test]
+fn a_tampered_cert_is_refused() {
+    let tampered: [fn(&mut CommitCert); 9] = [
+        |c| c.room = RoomId([8u8; 32]),
+        |c| c.epoch += 1,
+        |c| c.parent[0] ^= 1,
+        |c| c.hash[0] ^= 1,
+        |c| c.context[0] ^= 1,
+        |c| c.committer = Identity::from_secret_bytes(&[2u8; 32]).public(),
+        |c| c.rank = Rank::Moderator(0),
+        |c| c.external = !c.external,
+        |c| c.signature[0] ^= 1,
+    ];
+    for tamper in tampered {
+        let mut c = cert();
+        tamper(&mut c);
+        assert_eq!(c.verify(), Err(CertError::BadSignature));
+    }
+    let mut c = cert();
+    c.version = 1;
+    assert_eq!(c.verify(), Err(CertError::UnsupportedVersion(1)));
+}
+
+#[test]
+fn decode_is_strict() {
+    let bytes = cert().encode();
+    let mut long = bytes.clone();
+    long.push(0);
+    assert_eq!(CommitCert::decode(&long), Err(WireError::TrailingBytes));
+    assert_eq!(
+        CommitCert::decode(&bytes[..bytes.len() - 1]),
+        Err(WireError::Malformed)
+    );
+    assert_eq!(
+        CommitCert::decode(&vec![2u8; MAX_CERT_BYTES + 1]),
+        Err(WireError::TooLarge)
+    );
+    let mut old = bytes.clone();
+    old[0] = 1;
+    assert_eq!(
+        CommitCert::decode(&old),
+        Err(WireError::UnsupportedVersion(1))
+    );
+
+    // A moderator's place past the bound, an external commit ranked above a member.
+    let far = CertFields {
+        rank: Rank::Moderator(MAX_MODERATORS),
+        ..fields()
+    };
+    let far = CommitCert::sign(&kenji(), far).encode();
+    assert_eq!(CommitCert::decode(&far), Err(WireError::Malformed));
+    let external = CertFields {
+        external: true,
+        ..fields()
+    };
+    let external = CommitCert::sign(&kenji(), external).encode();
+    assert_eq!(CommitCert::decode(&external), Err(WireError::Malformed));
+    let external = CertFields {
+        external: true,
+        rank: Rank::Member,
+        ..fields()
+    };
+    let external = CommitCert::sign(&kenji(), external);
+    assert_eq!(CommitCert::decode(&external.encode()), Ok(external));
+}
+
+fn join_info() -> JoinInfo {
+    JoinInfo {
+        welcome: vec![7u8; 1000],
+        certs: vec![cert(), cert()],
+        authorities: vec![(
+            3,
+            Authority {
+                owner: Some(kenji().public()),
+                moderators: vec![Identity::from_secret_bytes(&[2u8; 32]).public()],
+            },
+        )],
+    }
+}
+
+#[test]
+fn join_info_round_trips_and_is_bounded() {
+    let info = join_info();
+    assert_eq!(JoinInfo::decode(&info.encode()), Ok(info.clone()));
+
+    let mut long = info.encode();
+    long.push(0);
+    assert_eq!(JoinInfo::decode(&long), Err(WireError::TrailingBytes));
+    assert_eq!(
+        JoinInfo::decode(&vec![2u8; MAX_JOIN_INFO_BYTES + 1]),
+        Err(WireError::TooLarge)
+    );
+
+    let mut many = info.clone();
+    many.certs = vec![cert(); JOIN_CERTS + 1];
+    assert_eq!(JoinInfo::decode(&many.encode()), Err(WireError::Malformed));
+
+    let mut no_cert = info.clone();
+    no_cert.certs.clear();
+    assert_eq!(
+        JoinInfo::decode(&no_cert.encode()),
+        Err(WireError::Malformed)
+    );
+
+    let mut too_many_moderators = info;
+    too_many_moderators.authorities[0].1.moderators = vec![kenji().public(); MAX_MODERATORS + 1];
+    assert_eq!(
+        JoinInfo::decode(&too_many_moderators.encode()),
+        Err(WireError::Malformed)
+    );
+}
+
+proptest! {
+    #[test]
+    fn cert_decode_never_panics(bytes in proptest::collection::vec(any::<u8>(), 0..400)) {
+        let _ = CommitCert::decode(&bytes);
+        let _ = JoinInfo::decode(&bytes);
+    }
+
+    #[test]
+    fn cert_mutations_never_panic(i in 0usize..MAX_CERT_BYTES, b in any::<u8>()) {
+        let mut bytes = cert().encode();
+        let i = i % bytes.len();
+        bytes[i] = b;
+        if let Ok(c) = CommitCert::decode(&bytes) {
+            let _ = c.verify();
+        }
+    }
+}

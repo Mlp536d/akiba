@@ -1,12 +1,14 @@
 //! MLS groups for Akiba: the X-Wing provider, the adapter that signs with the
 //! profile identity, sealed group storage, a panic guard, the checks on
-//! everything received, the conversation group ([`dm::DmGroup`]) and the group
-//! of a private room ([`room::RoomGroup`]).
+//! everything received, the conversation group ([`dm::DmGroup`]), the group
+//! of a private room ([`room::RoomGroup`]) and the chain of its commits
+//! ([`branch::Chain`]).
 #![cfg_attr(
     not(test),
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
 )]
 
+pub mod branch;
 pub mod card;
 pub mod checks;
 pub mod dm;

@@ -156,6 +156,8 @@ pub struct CheckedCommit {
     pub removes_me: bool,
     /// The state after the commit.
     pub state: RoomState,
+    /// A member coming back by an external commit ([`check_external_commit`]).
+    pub external: bool,
 }
 
 /// A staged commit, checked before `merge_staged_commit`:
@@ -169,6 +171,9 @@ pub struct CheckedCommit {
 ///    Kick, a Ban or a departure takes out, nothing else;
 /// 5. the resulting tree: X-Wing keys, no identity twice, a valid card in each
 ///    leaf, its members exactly those of the new state.
+///
+/// The only other sender admitted is a member coming back by an external
+/// commit: see [`check_external_commit`].
 pub fn check_room_commit(
     group: &MlsGroup,
     crypto: &impl OpenMlsCrypto,
@@ -177,6 +182,9 @@ pub fn check_room_commit(
     state: &RoomState,
     me: PublicIdentity,
 ) -> Result<CheckedCommit, MlsError> {
+    if *sender == Sender::NewMemberCommit {
+        return check_external_commit(group, crypto, staged, state, me);
+    }
     let committer = sender_identity(group, sender)?;
     if state.role(&committer).is_none() {
         return Err(Refusal::UnexpectedMember.into());
@@ -259,13 +267,7 @@ pub fn check_room_commit(
     };
 
     // Whatever OpenMLS asks the application to verify is a member after the commit.
-    for credential in staged.credentials_to_verify() {
-        let basic = BasicCredential::try_from(credential.clone())
-            .map_err(|_| Refusal::CredentialMismatch)?;
-        if next.role(&identity_from_key(basic.identity())?).is_none() {
-            return Err(Refusal::IdentityChanged.into());
-        }
-    }
+    check_credentials(staged, &next)?;
     let tree = staged
         .export_ratchet_tree(crypto, group.export_ratchet_tree())
         .map_err(|e| MlsError::openmls(&e))?;
@@ -287,6 +289,84 @@ pub fn check_room_commit(
         change,
         removes_me,
         state: next,
+        external: false,
+    })
+}
+
+/// Whatever OpenMLS asks the application to verify is a member of `next`.
+fn check_credentials(staged: &StagedCommit, next: &RoomState) -> Result<(), Refusal> {
+    for credential in staged.credentials_to_verify() {
+        let basic = BasicCredential::try_from(credential.clone())
+            .map_err(|_| Refusal::CredentialMismatch)?;
+        if next.role(&identity_from_key(basic.identity())?).is_none() {
+            return Err(Refusal::IdentityChanged);
+        }
+    }
+    Ok(())
+}
+
+/// An external commit (`Sender::NewMemberCommit`), checked before
+/// `merge_staged_commit`: a member of the room, other than this one, coming
+/// back with a new leaf (X-Wing key, valid card). Its proposals, all by value,
+/// are exactly one ExternalInit and one Remove of the leaf that carries the
+/// same identity as the new one: it adds nobody and takes nobody else out. The
+/// state is unchanged and the resulting tree is checked like any other.
+pub fn check_external_commit(
+    group: &MlsGroup,
+    crypto: &impl OpenMlsCrypto,
+    staged: &StagedCommit,
+    state: &RoomState,
+    me: PublicIdentity,
+) -> Result<CheckedCommit, MlsError> {
+    let leaf = staged
+        .update_path_leaf_node()
+        .ok_or(Refusal::WrongProposals)?;
+    let committer = crate::checks::leaf_identity(leaf)?;
+    if state.role(&committer).is_none() || committer == me {
+        return Err(Refusal::UnexpectedMember.into());
+    }
+    check_new_leaf(leaf, committer)?;
+    leaf_card(leaf)?;
+
+    let mut inits = 0usize;
+    let mut removed = Vec::new();
+    for proposal in staged.queued_proposals() {
+        if proposal.proposal_or_ref_type() != ProposalOrRefType::Proposal
+            || *proposal.sender() != Sender::NewMemberCommit
+        {
+            return Err(Refusal::WrongProposals.into());
+        }
+        match proposal.proposal() {
+            Proposal::ExternalInit(_) => inits += 1,
+            Proposal::Remove(remove) => removed.push(remove.removed()),
+            other => return Err(Refusal::Unsupported(kind_of(other)).into()),
+        }
+    }
+    let ([old_leaf], 1) = (removed.as_slice(), inits) else {
+        return Err(Refusal::WrongProposals.into());
+    };
+    if leaf_owner(group, *old_leaf)? != committer {
+        return Err(Refusal::WrongProposals.into());
+    }
+
+    let next = check_context(staged.group_context().extensions())?;
+    if next != *state {
+        return Err(Refusal::StateMismatch.into());
+    }
+    check_credentials(staged, &next)?;
+    let tree = staged
+        .export_ratchet_tree(crypto, group.export_ratchet_tree())
+        .map_err(|e| MlsError::openmls(&e))?
+        // No tree would mean this member is taken out, which only its own leaf's
+        // Remove does, and the committer is someone else.
+        .ok_or(Refusal::MembersMismatch)?;
+    check_room_tree(&tree, &next)?;
+    Ok(CheckedCommit {
+        committer,
+        change: None,
+        removes_me: false,
+        state: next,
+        external: true,
     })
 }
 

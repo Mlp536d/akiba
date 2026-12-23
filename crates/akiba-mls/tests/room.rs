@@ -1,14 +1,19 @@
 mod common;
 
 use akiba_mls::card::MemberCard;
+use akiba_mls::checks::Refusal;
+use akiba_mls::room::context_extensions;
 use akiba_mls::room::{PendingRoomJoin, RoomGroup, RoomOpened};
-use akiba_mls::{CIPHERSUITE, XWING_PUBLIC_KEY_LEN};
+use akiba_mls::{CIPHERSUITE, MlsError, XWING_PUBLIC_KEY_LEN};
 use akiba_proto::identity::{Identity, Nick};
 use akiba_proto::message::{RoomId, Timestamp};
 use akiba_proto::room::{OpRecord, Role, RoomOp, RoomState, Topic};
 use akiba_store::kdf::KdfParams;
 use akiba_store::store::EncryptedStore;
-use common::room::{Room, T0, card, expect_commit};
+use common::room::{
+    Room, T0, card, expect_commit, forge_external, remove_proposal, staged_proposals,
+};
+use openmls::prelude::Proposal;
 
 const FAST: KdfParams = KdfParams {
     m_cost_kib: 8,
@@ -280,4 +285,72 @@ fn sizes_at_100_members_fit_in_512_kib() {
         "largest add commit {} B, welcome {} B",
         largest.0, largest.1
     );
+}
+
+#[test]
+fn an_external_commit_cannot_remove_someone_else_or_change_the_state() {
+    let mut room = Room::new(&["lina", "noor", "sam"]);
+    let lina = room.index("lina");
+    let lina_id = Identity::from_secret_bytes(&room.people[lina].id.secret_bytes());
+    let info = {
+        let kenji = &mut room.people[0];
+        kenji.group.group_info(&kenji.id).unwrap()
+    };
+    let noor_key = room.who("noor").to_bytes();
+    let noor_leaf = room.people[0]
+        .group
+        .raw_parts()
+        .1
+        .members()
+        .find(|m| m.signature_key == noor_key)
+        .unwrap()
+        .index;
+
+    // lina comes back and takes noor out with the same commit.
+    let bytes = forge_external(
+        &lina_id,
+        card("lina"),
+        &info,
+        vec![remove_proposal(noor_leaf)],
+    )
+    .unwrap();
+    // OpenMLS already refuses it (`InvalidCommit`); the room's own rule (one
+    // Remove, of the committer's old leaf) is the second barrier.
+    for opened in room.deliver(lina, &bytes) {
+        assert!(
+            matches!(
+                opened,
+                Err(MlsError::Refused(Refusal::WrongProposals) | MlsError::OpenMls(_))
+            ),
+            "{opened:?}"
+        );
+    }
+    room.assert_agree();
+
+    // A change of the state cannot even be built: OpenMLS allows no
+    // GroupContextExtensions proposal in an external commit.
+    let mut next = room.people[0].group.state().clone();
+    next.topic = Topic::parse("mine now").unwrap();
+    let extensions = context_extensions(&next).unwrap();
+    let change: Vec<Proposal> = staged_proposals(&mut room.people[0], |b| {
+        b.propose_group_context_extensions(extensions).unwrap()
+    })
+    .into_iter()
+    .filter(|p| matches!(p, Proposal::GroupContextExtensions(_)))
+    .collect();
+    assert_eq!(change.len(), 1);
+    assert!(forge_external(&lina_id, card("lina"), &info, change).is_err());
+
+    // The plain return of lina passes: a new leaf for the same identity, the
+    // same state, ranked as a plain member.
+    let bytes = forge_external(&lina_id, card("lina"), &info, Vec::new()).unwrap();
+    let who = room.who("lina");
+    for opened in room.deliver(lina, &bytes) {
+        let incoming = expect_commit(opened);
+        assert!(incoming.external);
+        assert_eq!(incoming.committer, who);
+        assert_eq!(incoming.change, None);
+        assert!(!incoming.removes_me);
+    }
+    room.assert_agree();
 }

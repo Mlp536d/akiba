@@ -1,12 +1,12 @@
 //! Members of one private room exchanging bytes, as they would over their links.
 
-use akiba_mls::card::MemberCard;
+use akiba_mls::card::{MemberCard, capabilities, leaf_extensions};
 use akiba_mls::room::{OwnRoomCommit, RoomGroup, RoomOpened};
-use akiba_mls::{IdentitySigner, MlsError};
+use akiba_mls::{IdentitySigner, MlsError, Provider, credential};
 use akiba_proto::identity::{Identity, Nick, PublicIdentity};
 use akiba_proto::message::Timestamp;
 use akiba_proto::room::{RoomName, RoomOp};
-use openmls::prelude::tls_codec::Serialize as _;
+use openmls::prelude::tls_codec::{Deserialize as _, Serialize as _};
 use openmls::prelude::*;
 use openmls_traits::OpenMlsProvider;
 
@@ -185,4 +185,84 @@ pub fn forge_with(
         person.group.clear_own().unwrap();
     }
     (bytes, welcome)
+}
+
+/// An external commit `id` builds with OpenMLS directly from the group info
+/// `info`, with `extra` proposals by value and `card` in its new leaf.
+pub fn forge_external(
+    id: &Identity,
+    card: MemberCard,
+    info: &[u8],
+    extra: Vec<Proposal>,
+) -> Result<Vec<u8>, String> {
+    let provider = Provider::new().unwrap();
+    let MlsMessageBodyIn::GroupInfo(info) =
+        MlsMessageIn::tls_deserialize_exact(info).unwrap().extract()
+    else {
+        panic!("not a group info");
+    };
+    let params = LeafNodeParameters::builder()
+        .with_capabilities(capabilities())
+        .with_extensions(leaf_extensions(&card).unwrap())
+        .build();
+    let config = MlsGroupJoinConfig::builder()
+        .wire_format_policy(PURE_CIPHERTEXT_WIRE_FORMAT_POLICY)
+        .build();
+    let error = |e: &dyn std::fmt::Debug| format!("{e:?}");
+    let (_, bundle) = MlsGroup::external_commit_builder()
+        .with_config(config)
+        .skip_lifetime_validation()
+        .build_group(&provider, info, credential(&id.public()))
+        .map_err(|e| error(&e))?
+        .leaf_node_parameters(params)
+        .add_proposals(extra)
+        .load_psks(provider.storage())
+        .map_err(|e| error(&e))?
+        .build(
+            provider.rand(),
+            provider.crypto(),
+            &IdentitySigner::new(id),
+            |_| true,
+        )
+        .map_err(|e| error(&e))?
+        .finalize(&provider)
+        .map_err(|e| error(&e))?;
+    Ok(bundle.commit().tls_serialize_detached().unwrap())
+}
+
+/// A Remove of the leaf at `index`, by value.
+pub fn remove_proposal(index: LeafNodeIndex) -> Proposal {
+    let removal = RemoveProposal::tls_deserialize_exact(index.u32().to_be_bytes()).unwrap();
+    Proposal::Remove(Box::new(removal))
+}
+
+/// The proposals of a commit `person` stages with OpenMLS directly; the
+/// pending commit is then dropped.
+pub fn staged_proposals(
+    person: &mut Person,
+    f: impl FnOnce(CommitBuilder<'_, Initial>) -> CommitBuilder<'_, Initial>,
+) -> Vec<Proposal> {
+    let proposals = {
+        let (provider, group) = person.group.raw_parts();
+        f(group.commit_builder().consume_proposal_store(false))
+            .load_psks(provider.storage())
+            .unwrap()
+            .build(
+                provider.rand(),
+                provider.crypto(),
+                &IdentitySigner::new(&person.id),
+                |_| true,
+            )
+            .unwrap()
+            .stage_commit(provider)
+            .unwrap();
+        group
+            .pending_commit()
+            .unwrap()
+            .queued_proposals()
+            .map(|p| p.proposal().clone())
+            .collect()
+    };
+    person.group.clear_own().unwrap();
+    proposals
 }
