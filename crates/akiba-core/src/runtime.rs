@@ -47,8 +47,8 @@ use crate::link::{Link, Task};
 use crate::outbox::Outbox;
 use crate::phrase::{PHRASE_KDF, PHRASE_TTL, Phrase, PhraseKeys};
 use crate::session::{
-    Admission, AuthStep, ClientAuth, DmSession, Env, ServerAuth, SessionError, SessionOut,
-    SessionRegistry,
+    Admission, AuthStep, ClientAuth, DmSession, Env, RATE_PERIOD, ServerAuth, SessionError,
+    SessionOut, SessionRegistry,
 };
 
 /// Drives the sessions, the deadlines and the calls.
@@ -63,6 +63,9 @@ const COMPARE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// A contact only connects again when it lost the session: past this age (two
 /// connections crossing are younger), the new connection wins.
 const STALE_SESSION: Duration = Duration::from_secs(60);
+/// Between two sessions opened by the same contact: its message limits
+/// ([`crate::session::RATE_LIMIT`]) start again with each one.
+const SESSION_INTERVAL: Duration = RATE_PERIOD;
 /// Longest silence of a contact while messages wait for it.
 const SILENCE: Duration = Duration::from_secs(90);
 /// Pause between two calls to a contact: with messages waiting, or for a while
@@ -159,6 +162,7 @@ impl Runtime {
             next_purge: Duration::ZERO,
             registry: SessionRegistry::new(),
             sessions: HashMap::new(),
+            arrivals: HashMap::new(),
             calls: HashMap::new(),
             connections: HashMap::new(),
             next_id: 0,
@@ -339,6 +343,8 @@ struct Exchange {
     id: Option<ExchangeId>,
     /// The phrase, if issued here.
     invite: Option<InviteId>,
+    /// Known with the code.
+    peer: Option<PublicIdentity>,
     sealer: FrameSealer,
     opener: FrameOpener,
     side: Side,
@@ -422,6 +428,8 @@ struct Core<T: Transport, C: Clock + Clone> {
     next_purge: Duration,
     registry: SessionRegistry,
     sessions: HashMap<PublicIdentity, Session>,
+    /// When each contact last opened a session.
+    arrivals: HashMap<PublicIdentity, Duration>,
     calls: HashMap<PublicIdentity, Call>,
     connections: HashMap<u64, Connection>,
     /// Connections, calls and exchanges.
@@ -717,11 +725,17 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
     fn on_caller(&mut self, stream: T::Stream) {
         let callers = self
             .connections
-            .values()
-            .filter(|c| matches!(c.stage, Stage::Incoming(_)));
-        if callers.count() >= MAX_CALLERS {
-            warn!("too many callers: connection closed");
-            return;
+            .iter()
+            .filter(|(_, c)| matches!(c.stage, Stage::Incoming(_)))
+            .map(|(id, _)| *id);
+        // The oldest leaves its place: a contact proves who it is at once, and
+        // must get in even if someone else fills the queue.
+        let (count, oldest) = callers.fold((0, None), |(count, oldest), id| {
+            (count + 1, Some(oldest.map_or(id, |o: u64| o.min(id))))
+        });
+        if let Some(oldest) = oldest.filter(|_| count >= MAX_CALLERS) {
+            debug!("too many callers: the oldest is closed");
+            self.connections.remove(&oldest);
         }
         let deadline = self.now() + AUTH_TIMEOUT;
         let (id, link) = self.connect(stream, None);
@@ -731,8 +745,8 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
 
     // Calls to the contacts.
 
-    /// Calls the contacts without a session whose turn has come: first those with
-    /// messages waiting, then those left alone the longest.
+    /// Calls the contacts without a session whose turn has come: the most overdue
+    /// first, so that nobody is forgotten, then those with messages waiting.
     fn place_calls(&mut self, now: Duration) {
         let answering: HashSet<PublicIdentity> = self
             .connections
@@ -762,11 +776,13 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
             let idle = self.local.outbox.is_empty(&self.local.store, &id);
             let waiting = !idle.unwrap_or(false);
             let soon = waiting || now < call.soon_until;
-            if soon || call.ended.is_none_or(|ended| now >= ended + CALL_LATE) {
-                due.push((!waiting, call.ended, id, contact.onion));
+            let pause = if soon { CALL_SOON } else { CALL_LATE };
+            let turn = call.ended.map(|ended| ended + pause);
+            if turn.is_none_or(|turn| now >= turn) {
+                due.push((turn, !waiting, id, contact.onion));
             }
         }
-        due.sort_by_key(|(idle, ended, ..)| (*idle, *ended));
+        due.sort_by_key(|(turn, idle, ..)| (*turn, *idle));
         for (.., id, onion) in due.into_iter().take(free) {
             let number = self.new_id();
             let (transport, inbox) = (self.transport.clone(), self.inbox.clone());
@@ -830,6 +846,11 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         client: PublicIdentity,
     ) {
         let now = self.now();
+        let last = self.arrivals.get(&contact).filter(|_| client == contact);
+        if last.is_some_and(|last| now < *last + SESSION_INTERVAL) {
+            debug!("the contact reconnects too fast");
+            return send_close(&link);
+        }
         let stale = |s: &Session| now >= s.opened + STALE_SESSION;
         if self.sessions.get(&contact).is_some_and(stale) {
             self.registry.release(&contact);
@@ -841,10 +862,12 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
             }
             return;
         }
-        let replaced = self.sessions.remove(&contact);
-        if let Some(old) = &replaced
-            && let Some(old) = self.connections.remove(&old.connection)
-        {
+        if client == contact {
+            self.arrivals.insert(contact, now);
+        }
+        // Its copy of the group is dropped here, before the group is loaded.
+        let replaced = self.sessions.remove(&contact).map(|s| s.connection);
+        if let Some(old) = replaced.and_then(|id| self.connections.remove(&id)) {
             send_close(&old.link);
         }
         self.calls.insert(contact, Call::default());
@@ -1080,6 +1103,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         self.connections
             .retain(|_, c| !matches!(&c.stage, Stage::Outgoing(_, contact) if contact == id));
         self.calls.remove(id);
+        self.arrivals.remove(id);
     }
 
     fn forget_client_key(&self, onion: &OnionAddress) {
@@ -1121,6 +1145,8 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         let contact = self.local.book.get(id).ok_or(UserError::UnknownContact)?;
         let onion = contact.onion;
         self.forget_connections(id);
+        // One already confirmed here would bring the contact back.
+        self.cancel_exchanges(|e| e.peer == Some(*id));
         self.local.book.remove(&self.local.store, id)?;
         self.local.outbox.forget(id);
         self.calls.remove(id);
@@ -1223,6 +1249,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         let exchange = Exchange {
             id: None,
             invite: Some(invite),
+            peer: None,
             sealer,
             opener,
             side,
@@ -1240,20 +1267,21 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
 
     fn cancel_phrase(&mut self, invite: InviteId) {
         self.invites.cancel(invite);
-        let running = self.connections.iter().find_map(|(id, c)| match &c.stage {
-            Stage::Exchange(e) if e.invite == Some(invite) && e.id.is_some() => Some(*id),
-            _ => None,
-        });
-        if let Some(id) = running
-            && let Some(Connection {
-                link,
-                stage: Stage::Exchange(exchange),
-                ..
-            }) = self.connections.remove(&id)
-        {
-            self.abort(&link, exchange, AbortReason::Cancelled);
-        }
+        self.cancel_exchanges(|e| e.invite == Some(invite) && e.id.is_some());
         self.issued.remove(&invite);
+    }
+
+    fn cancel_exchanges(&mut self, which: impl Fn(&Exchange) -> bool) {
+        let cancelled: Vec<Connection> = self
+            .connections
+            .extract_if(|_, c| matches!(&c.stage, Stage::Exchange(e) if which(e)))
+            .map(|(_, connection)| connection)
+            .collect();
+        for Connection { link, stage, .. } in cancelled {
+            if let Stage::Exchange(exchange) = stage {
+                self.abort(&link, exchange, AbortReason::Cancelled);
+            }
+        }
     }
 
     /// Stops the services of expired phrases, except during their exchange.
@@ -1350,6 +1378,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         let exchange = Box::new(Exchange {
             id: Some(id),
             invite: None,
+            peer: None,
             sealer,
             opener,
             side: Side::Joiner(handshake),
@@ -1462,9 +1491,9 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
                     send_sealed(&link, &mut exchange.sealer, &send);
                     ExchangeOutcome::Added(contact)
                 }
+                // Closed without a word, as if the connection were lost: a reason
+                // could tell the other side who the contacts are.
                 Err(e) => {
-                    let reason = AbortReason::Cancelled;
-                    send_sealed(&link, &mut exchange.sealer, &[PhraseMsg::Abort { reason }]);
                     self.out.push_back(Event::Error(e));
                     ExchangeOutcome::Interrupted
                 }
@@ -1480,6 +1509,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         }
         if let (Some(Step::ShowCode { code, peer, nick }), Some(id)) = (event, exchange.id) {
             deadline = Some(self.now() + COMPARE_TIMEOUT);
+            exchange.peer = Some(peer);
             self.out.push_back(Event::ExchangeCode {
                 id,
                 code,

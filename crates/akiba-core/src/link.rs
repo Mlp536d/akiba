@@ -7,7 +7,7 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tokio::task::{JoinHandle, JoinSet};
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout, timeout_at};
 
 use crate::framing::{read_frame, write_frame};
 
@@ -55,8 +55,14 @@ impl Link {
         let (failed, wrap_failed) = (inbox.clone(), wrap.clone());
         writers.spawn(async move {
             let _keep = keep;
+            // Once the link is dropped, for the frames left all together.
+            let mut end = None;
             while let Some(frame) = queued.recv().await {
-                let written = timeout(WRITE_TIMEOUT, write_frame(&mut writing, &frame)).await;
+                let mut deadline = Instant::now() + WRITE_TIMEOUT;
+                if queued.is_closed() {
+                    deadline = *end.get_or_insert(deadline);
+                }
+                let written = timeout_at(deadline, write_frame(&mut writing, &frame)).await;
                 if !matches!(written, Ok(Ok(()))) {
                     let _ = failed.send(wrap_failed(None)).await;
                     return;
@@ -82,5 +88,30 @@ impl Link {
     /// Queues a frame; `false` if the connection is lost or stuck.
     pub(crate) fn send(&self, frame: Vec<u8>) -> bool {
         self.queue.try_send(frame).is_ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_reader_does_not_keep_a_dropped_link() {
+        let (ours, mut theirs) = tokio::io::duplex(64);
+        let (inbox, _messages) = mpsc::channel(8);
+        let mut writers = JoinSet::new();
+        let link = Link::open(ours, inbox, |frame| frame, &mut writers, None);
+        for _ in 0..100 {
+            assert!(link.send(vec![0; 60]));
+        }
+        drop(link);
+        let slow = async {
+            while read_frame(&mut theirs).await.is_ok() {
+                tokio::time::sleep(Duration::from_secs(20)).await;
+            }
+        };
+        let finished = timeout(Duration::from_secs(70), writers.join_next());
+        let (finished, ()) = tokio::join!(finished, slow);
+        assert!(finished.is_ok());
     }
 }

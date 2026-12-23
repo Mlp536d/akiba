@@ -24,6 +24,7 @@ use akiba_proto::phrase::AbortReason;
 use akiba_proto::session::{SessionBody, SessionFrame, decode_frame, encode_frame};
 use akiba_store::kdf::KdfParams;
 use akiba_store::profile::Profile;
+use akiba_store::record::Table;
 use akiba_store::store::EncryptedStore;
 use akiba_tor::mem::{MemNetwork, MemTransport};
 use akiba_tor::{
@@ -1015,6 +1016,108 @@ async fn a_contact_that_stops_answering_is_called_again() {
             .send
             .is_some()
     );
+}
+
+// Remarks of the security review.
+
+#[tokio::test(start_paused = true)]
+async fn a_removed_contact_does_not_return_through_a_running_exchange() {
+    let (net, mut kenji, mut lina) = friends().await;
+    let (_, kenji_id, lina_id) = exchange(&mut kenji, &mut lina).await;
+    kenji.send(Command::ConfirmCode(kenji_id)).await;
+    kenji.send(Command::RemoveContact(lina.me())).await;
+    kenji.contacts(0).await;
+    lina.send(Command::ConfirmCode(lina_id)).await;
+    assert_eq!(refused(&kenji.ended().await), Some(AbortReason::Cancelled));
+    let back = |e: &Event| matches!(e, Event::Contacts(l) if !l.is_empty()).then_some(());
+    assert!(kenji.within(s(60), back).await.is_none());
+    assert_eq!(
+        net.authorized_sizes(&kenji.home.onion).last(),
+        Some(&Some(1))
+    );
+}
+
+/// Each session counts messages from zero.
+#[tokio::test(start_paused = true)]
+async fn reconnecting_does_not_reset_the_rate_limit() {
+    let net = MemNetwork::new();
+    let (_kenji, noor, seen, transport) = with_stranger(&net);
+    let mut first = call(&transport, &noor, &seen.contact).await;
+    let answer = next_frame(&mut first).await.body;
+    assert!(matches!(answer, SessionBody::Sync { .. }));
+    let mut hurried = call(&transport, &noor, &seen.contact).await;
+    assert_eq!(next_frame(&mut hurried).await.body, SessionBody::Close);
+    tokio::time::sleep(s(11)).await;
+    let mut later = call(&transport, &noor, &seen.contact).await;
+    let answer = next_frame(&mut later).await.body;
+    assert!(matches!(answer, SessionBody::Sync { .. }));
+}
+
+/// sam gives noor's address as its own, to learn whether kenji knows noor.
+#[tokio::test(start_paused = true)]
+async fn a_conflict_is_told_here_and_not_to_the_other_side() {
+    let net = MemNetwork::new();
+    let (mut kenji, noor, _seen, _transport) = with_stranger(&net);
+    let sam = Home::new(net.transport(), "sam");
+    let (store, _) = sam.unlock();
+    let keys = [*noor.onion.seed(), *sam.probe.to_bytes()].concat();
+    store.put(Table::Onion, b"private", &keys).unwrap();
+    drop(store);
+    let mut sam = sam.start(TokioClock(Instant::now()));
+    let (_, sam_id, kenji_id) = exchange(&mut sam, &mut kenji).await;
+    sam.send(Command::ConfirmCode(sam_id)).await;
+    kenji.send(Command::ConfirmCode(kenji_id)).await;
+    let name = nick("noor");
+    assert_eq!(kenji.error().await, UserError::ContactConflict { name });
+    assert_eq!(kenji.ended().await, ExchangeOutcome::Interrupted);
+    // As if the connection had been lost.
+    assert_eq!(sam.ended().await, ExchangeOutcome::Interrupted);
+}
+
+#[tokio::test(start_paused = true)]
+async fn silent_callers_do_not_keep_a_contact_out() {
+    let net = MemNetwork::new();
+    let (mut kenji, noor, seen, transport) = with_stranger(&net);
+    let silent = net.transport();
+    silent
+        .set_client_key(&kenji.home.onion, Some(&kenji.home.probe))
+        .unwrap();
+    let mut callers = Vec::new();
+    for _ in 0..200 {
+        let connect = silent.connect_once(&kenji.home.onion, IsolationToken::fresh(), s(20));
+        callers.push(connect.await.unwrap());
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let _stream = tokio::time::timeout(s(5), call(&transport, &noor, &seen.contact))
+        .await
+        .unwrap();
+    kenji.online(noor.id.public(), true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn unreachable_contacts_do_not_take_every_call() {
+    let net = MemNetwork::new();
+    let home = Home::new(net.transport(), "kenji");
+    let (store, me) = home.unlock();
+    let mut book = ContactBook::load(&store).unwrap();
+    let strangers: Vec<Stranger> = (0..10).map(|_| Stranger::new()).collect();
+    for stranger in &strangers {
+        let (contact, _) = introduce(&me, &home, stranger);
+        book.upsert(&store, contact, Timestamp(START)).unwrap();
+    }
+    drop((store, book));
+    let mut kenji = home.start(TokioClock(Instant::now()));
+    for (i, stranger) in strangers.iter().enumerate().skip(1) {
+        let text = format!("waiting {i}");
+        kenji
+            .say(stranger.id.public(), MessageMode::Permanent, &text)
+            .await;
+    }
+    tokio::time::sleep(s(1800)).await;
+    let quiet = strangers[0].onion.address();
+    let before = net.attempts(&quiet).len();
+    tokio::time::sleep(s(3600)).await;
+    assert!(net.attempts(&quiet).len() > before);
 }
 
 // Opening the profile.
