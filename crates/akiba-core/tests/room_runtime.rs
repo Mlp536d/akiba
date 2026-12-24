@@ -15,7 +15,7 @@ use akiba_core::framing::{read_frame, write_frame};
 use akiba_core::room_link::RoomClientAuth;
 use akiba_core::rooms::{FormerRoom, RoomBook, RoomStatus};
 use akiba_core::runtime::{Runtime, RuntimeHandle};
-use akiba_messages::clock::Clock;
+use akiba_messages::clock::{Clock, SystemClock};
 use akiba_messages::permanent::PermanentLog;
 use akiba_proto::identity::{Identity, Nick, PublicIdentity};
 use akiba_proto::message::{Body, MessageKey, MessageMode, RoomId, Timestamp};
@@ -26,7 +26,9 @@ use akiba_store::profile::Profile;
 use akiba_store::record::Table;
 use akiba_store::store::{EncryptedStore, StoreError};
 use akiba_tor::mem::{MemNetwork, MemTransport};
-use akiba_tor::{ClientAuthSecret, ConnectError, IsolationToken, OnionAddress, Transport};
+use akiba_tor::{
+    ArtiTransport, ClientAuthSecret, ConnectError, IsolationToken, OnionAddress, Transport,
+};
 use tempfile::TempDir;
 use tokio::time::Instant;
 
@@ -68,21 +70,27 @@ impl Clock for TokioClock {
 }
 
 /// A profile and its place on the network, closed.
-struct Home {
+struct Home<T = MemTransport, C = TokioClock> {
     dir: TempDir,
-    transport: MemTransport,
+    transport: T,
     me: PublicIdentity,
-    clock: TokioClock,
+    clock: C,
 }
 
 impl Home {
     fn new(net: &MemNetwork, name: &str, clock: TokioClock) -> Home {
+        Home::with(net.transport(), name, clock)
+    }
+}
+
+impl<T: Transport + Clone, C: Clock + Clone + Send + 'static> Home<T, C> {
+    fn with(transport: T, name: &str, clock: C) -> Home<T, C> {
         let dir = tempfile::tempdir().unwrap();
         let (store, profile) = Profile::create(dir.path(), nick(name), PASSWORD, FAST).unwrap();
         OnionKeys::load_or_create(&store).unwrap();
         Home {
             dir,
-            transport: net.transport(),
+            transport,
             me: profile.identity.public(),
             clock,
         }
@@ -92,7 +100,7 @@ impl Home {
         Profile::unlock(self.dir.path(), PASSWORD).unwrap().0
     }
 
-    fn start(self) -> Node {
+    fn start(self) -> Node<T, C> {
         let profile = Runtime::open(self.dir.path(), PASSWORD).unwrap();
         let handle = profile
             .start_with(self.transport.clone(), self.clock.clone(), FAST)
@@ -107,8 +115,8 @@ impl Home {
 }
 
 /// A running runtime.
-struct Node {
-    home: Home,
+struct Node<T = MemTransport, C = TokioClock> {
+    home: Home<T, C>,
     handle: RuntimeHandle,
     /// Events received and not waited for yet.
     seen: Vec<Event>,
@@ -116,7 +124,7 @@ struct Node {
     rooms: Vec<RoomView>,
 }
 
-impl Node {
+impl<T: Transport + Clone, C: Clock + Clone + Send + 'static> Node<T, C> {
     fn me(&self) -> PublicIdentity {
         self.home.me
     }
@@ -287,7 +295,7 @@ impl Node {
     }
 
     /// Quits and waits until the profile is closed.
-    async fn quit(mut self) -> Home {
+    async fn quit(mut self) -> Home<T, C> {
         self.send(Command::Quit).await;
         while self.handle.events.recv().await.is_some() {}
         self.home
@@ -299,7 +307,11 @@ fn copy(phrase: &PhraseText) -> PhraseText {
 }
 
 /// `issuer` gives a phrase (for `room`, if any), `joiner` types it, both confirm.
-async fn exchange(issuer: &mut Node, joiner: &mut Node, room: Option<RoomId>) -> Option<RoomName> {
+async fn exchange<T: Transport + Clone, C: Clock + Clone + Send + 'static>(
+    issuer: &mut Node<T, C>,
+    joiner: &mut Node<T, C>,
+    room: Option<RoomId>,
+) -> Option<RoomName> {
     issuer.send(Command::CreatePhrase { room }).await;
     let phrase = issuer
         .wait("phrase", |e| match e {
@@ -332,7 +344,11 @@ async fn people(names: &[&str]) -> (MemNetwork, Vec<Node>) {
 }
 
 /// `host` invites `guest`, who accepts and comes in.
-async fn bring_in(host: &mut Node, guest: &mut Node, room: RoomId) {
+async fn bring_in<T: Transport + Clone, C: Clock + Clone + Send + 'static>(
+    host: &mut Node<T, C>,
+    guest: &mut Node<T, C>,
+    room: RoomId,
+) {
     host.send(Command::Invite {
         room,
         who: guest.me(),
@@ -1367,4 +1383,86 @@ async fn forgetting_a_room_leaves_no_record_of_it() {
     let home = lina.quit().await;
     no_record(&home, attic);
     drop(kenji);
+}
+
+// The real network.
+
+/// Three profiles on the real Tor network: a room passphrase, an invitation,
+/// one message from each, then a `/kick`.
+/// `cargo test -p akiba-core --test room_runtime -- --ignored --nocapture`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the Tor network"]
+async fn three_runtimes_in_a_room_over_real_tor() {
+    let clock = SystemClock::new();
+    let start = std::time::Instant::now();
+    let dirs = [(); 3].map(|_| tempfile::tempdir().unwrap());
+    let [kenji, lina, noor] =
+        [&dirs[0], &dirs[1], &dirs[2]].map(|dir| ArtiTransport::start(dir.path(), None));
+    let (kenji, lina, noor) = tokio::join!(kenji, lina, noor);
+    let mut kenji = Home::with(kenji.unwrap(), "kenji", clock).start();
+    let mut lina = Home::with(lina.unwrap(), "lina", clock).start();
+    let mut noor = Home::with(noor.unwrap(), "noor", clock).start();
+    println!("three runtimes after {:?}", start.elapsed());
+
+    let room = kenji.create_room("#den").await;
+    // A room passphrase: lina becomes a contact and a member.
+    let shown = exchange(&mut kenji, &mut lina, Some(room)).await;
+    assert_eq!(shown, Some(RoomName::parse("den").unwrap()));
+    let view = lina.linked(room, &[kenji.me()]).await;
+    let lina_there = view.members.iter().find(|m| m.identity == lina.me());
+    assert!(lina_there.is_some_and(|m| m.by_phrase));
+    kenji.linked(room, &[lina.me()]).await;
+    println!("lina in the room after {:?}", start.elapsed());
+    // A contact passphrase, then an invitation: noor.
+    assert_eq!(exchange(&mut kenji, &mut noor, None).await, None);
+    bring_in(&mut kenji, &mut noor, room).await;
+    let everyone = [kenji.me(), lina.me(), noor.me()];
+    for node in [&mut kenji, &mut lina, &mut noor] {
+        let others: Vec<_> = everyone.into_iter().filter(|o| *o != node.me()).collect();
+        node.linked(room, &others).await;
+    }
+    println!("noor in the room after {:?}", start.elapsed());
+
+    // One message from each, seen by the two others.
+    let words = [
+        "kenji-over-tor-6120",
+        "lina-over-tor-6120",
+        "noor-over-tor-6120",
+    ];
+    kenji.say_in(room, MessageMode::Permanent, words[0]).await;
+    lina.say_in(room, MessageMode::Ephemeral, words[1]).await;
+    noor.say_in(room, MessageMode::Permanent, words[2]).await;
+    for (i, node) in [&mut kenji, &mut lina, &mut noor].into_iter().enumerate() {
+        for (j, said) in words.iter().enumerate() {
+            if i != j {
+                assert_eq!(node.message_in(room, said).await.author, everyone[j]);
+            }
+        }
+    }
+    println!("messages after {:?}", start.elapsed());
+
+    // kenji removes noor: noor is told, lina sees it, noor reads nothing more.
+    let op = RoomOp::Kick(noor.me());
+    kenji.send(Command::ChangeRoom { room, op }).await;
+    let removed = RoomStatus::Removed {
+        by: Some(kenji.me()),
+        banned: false,
+    };
+    let view = noor.room(room, "told", |r| r.status == removed).await;
+    assert_eq!(view.my_role, None);
+    let me_noor = noor.me();
+    kenji.room(room, "noor out", |r| without(r, me_noor)).await;
+    lina.room(room, "noor out", |r| without(r, me_noor)).await;
+    println!("kick after {:?}", start.elapsed());
+    let after = "after-the-kick-6120";
+    lina.say_in(room, MessageMode::Permanent, after).await;
+    kenji.message_in(room, after).await;
+    let reached = noor
+        .within(s(60), |e| match e {
+            Event::Message(view) if text(&view.body) == after => Some(()),
+            _ => None,
+        })
+        .await;
+    assert!(reached.is_empty(), "a message reached the kicked member");
+    println!("done after {:?}", start.elapsed());
 }
