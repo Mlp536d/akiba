@@ -1472,9 +1472,9 @@ async fn refused_bridges_change_nothing() {
 fn bridges_that_cannot_be_read_are_never_taken_for_none() {
     // A direct connection could put the person at risk.
     let home = Home::new(MemNetwork::new().transport(), "kenji");
-    // No built-in obfs4 bridges yet, a line refused, an unknown kind, nothing.
+    // No built-in WebTunnel bridges, a line refused, an unknown kind, nothing.
     for (stored, error) in [
-        ("obfs4\n", UserError::Bridge(BridgeError::Empty)),
+        ("webtunnel\n", UserError::Bridge(BridgeError::Empty)),
         (
             "obfs4\nnonsense",
             UserError::Bridge(BridgeError::BadLine { line: 1 }),
@@ -1491,6 +1491,28 @@ fn bridges_that_cannot_be_read_are_never_taken_for_none() {
             .unwrap()
             .connection();
         assert_eq!(read, Err(error), "{stored:?}");
+    }
+}
+
+#[test]
+fn builtin_bridges_are_kept_by_kind_and_follow_the_application() {
+    // Only the kind is written: an update of Akiba brings the new lines.
+    let home = Home::new(MemNetwork::new().transport(), "kenji");
+    for kind in [BridgeKind::Obfs4, BridgeKind::Snowflake] {
+        let builtin = BridgeConfig::builtin(kind).unwrap();
+        let chosen = Connection::Bridges(builtin);
+        Runtime::open(home.dir.path(), PASSWORD)
+            .unwrap()
+            .set_connection(&chosen)
+            .unwrap();
+        let (store, _) = home.unlock();
+        let stored = store.get(Table::Settings, b"bridges").unwrap().unwrap();
+        assert_eq!(stored.as_slice(), format!("{}\n", kind.name()).as_bytes());
+        drop(store);
+        let read = Runtime::open(home.dir.path(), PASSWORD)
+            .unwrap()
+            .connection();
+        assert_eq!(read, Ok(Some(chosen)));
     }
 }
 

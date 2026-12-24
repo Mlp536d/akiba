@@ -19,7 +19,7 @@ Plan 0 exécuté le 19/12/2026, sous Windows seulement. Ce qui reste est repris 
   - [ ] la même chose sous macOS et Linux ;
   - [x] « restricted discovery » : fonctionnement et nombre maximal de clés autorisées (365 avec 3 points d'introduction, plafond retenu de 150) ;
   - [x] vanguards (mode « lite » fixé dans la configuration) ;
-  - [ ] ponts avec lyrebird : en attente de lyrebird et des lignes de ponts officielles, à récupérer par le porteur (le code du plan 2 est prêt, voir la phase 2) ;
+  - [ ] ponts avec lyrebird : amorçage par obfs4 et Snowflake vérifié le 24/12/2026 (lyrebird 0.10.0) ; reste la capture des connexions, dans un PowerShell administrateur ;
   - [x] latence, débit, fiabilité au démarrage et aux redémarrages, 100 connexions onion simultanées tenues ;
   - [x] capture réseau complète par pktmon (23/12/2026) : aucune requête DNS, uniquement des relais Tor ; à refaire sur l'application ;
   - [x] `tor-interface` évalué et écarté : trait maison.
@@ -44,7 +44,7 @@ Plan 0 exécuté le 19/12/2026, sous Windows seulement. Ce qui reste est repris 
 - [x] Service onion privé avec « restricted discovery », autorisations des contacts
 - [x] Conversations privées entre deux contacts (MLS à 2), éphémères ou permanentes
 - [x] Premiers écrans : profil, déverrouillage, Tor, contacts, conversations
-- [ ] **Ponts** : les ponts collés par l'utilisateur sont codés et testés avec un faux lyrebird. Il manque lyrebird, les lignes de ponts officielles (aucun pont intégré), les mesures réelles et les deux tests ignorés de `crates/akiba-tor/tests/bridges.rs`
+- [ ] **Ponts** : ponts collés et ponts intégrés (7 obfs4 et 2 Snowflake du Tor Expert Bundle 16.0.4, aucun WebTunnel). Les deux tests ignorés de `crates/akiba-tor/tests/bridges.rs` passent avec lyrebird 0.10.0 (24/12/2026). Reste la capture des connexions pendant l'amorçage
 - [ ] **Linux et macOS** : le code est compilé et testé par la CI, mais les tests sur le vrai réseau (`tor.yml`) n'ont jamais été lancés et l'interface n'y a jamais été vue
 
 Le reste est noté dans la [feuille de route](superpowers/plans/2026-12-18-akiba-feuille-de-route.md) (« Contraintes reportées du plan 2 »).

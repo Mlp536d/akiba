@@ -58,6 +58,15 @@ fn builtin_lines_parse() {
 }
 
 #[test]
+fn obfs4_and_snowflake_bridges_come_with_the_app() {
+    // Those of Tor Browser: 7 obfs4, 2 Snowflake. It has no WebTunnel bridge.
+    let count = |kind| BridgeConfig::builtin(kind).map(|config| config.lines().len());
+    assert_eq!(count(BridgeKind::Obfs4), Some(7));
+    assert_eq!(count(BridgeKind::Snowflake), Some(2));
+    assert_eq!(count(BridgeKind::WebTunnel), None);
+}
+
+#[test]
 fn pasted_lines_are_validated() {
     for kind in BridgeKind::ALL {
         let config = BridgeConfig::pasted(kind, line(kind)).unwrap();

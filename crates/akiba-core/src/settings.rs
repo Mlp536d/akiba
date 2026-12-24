@@ -154,8 +154,9 @@ mod tests {
             let read = load_connection(&store);
             assert_eq!(read, Err(UserError::ProfileDamaged), "{stored:?}");
         }
+        // The built-in bridges chosen, but the application has none of this kind.
         store
-            .put(Table::Settings, CONNECTION_KEY, b"obfs4\n")
+            .put(Table::Settings, CONNECTION_KEY, b"webtunnel\n")
             .unwrap();
         let read = load_connection(&store);
         assert_eq!(read, Err(UserError::Bridge(BridgeError::Empty)));
