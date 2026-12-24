@@ -747,7 +747,7 @@ impl MainScreen {
         }
         let room = self.phrase.room_name.as_ref().map(RoomName::to_string);
         view.set_room(room.unwrap_or_default().into());
-        view.set_inviting(self.phrase.room.is_some());
+        view.set_inviting(self.phrase.inviting());
         let mut words = SharedString::default();
         let mut code = SharedString::default();
         let step = match &self.phrase.step {

@@ -51,10 +51,13 @@ pub struct Peer {
 #[derive(Default)]
 pub struct PhrasePanel {
     pub step: Step,
-    /// This side gives a passphrase that also brings into this room.
-    pub room: Option<RoomId>,
-    /// The name of the room the passphrase brings into, on either side.
+    /// This side asked for a passphrase that also brings into this room.
+    pub room: Option<(RoomId, RoomName)>,
+    /// The room shown: the one asked, until the core names it with the code, on
+    /// either side.
     pub room_name: Option<RoomName>,
+    /// This side gives the passphrase.
+    issuer: bool,
 }
 
 impl PhrasePanel {
@@ -68,16 +71,23 @@ impl PhrasePanel {
 
     /// A passphrase that also brings into this room.
     pub fn create_for(&mut self, room: RoomId, name: RoomName) -> Vec<Command> {
-        self.room = Some(room);
-        self.room_name = Some(name);
+        self.room = Some((room, name));
         self.start_creating()
     }
 
     fn start_creating(&mut self) -> Vec<Command> {
         let mut commands: Vec<_> = self.give_up().into_iter().collect();
         self.step = Step::Creating;
-        commands.push(Command::CreatePhrase { room: self.room });
+        self.issuer = true;
+        self.room_name = self.room.as_ref().map(|(_, name)| name.clone());
+        let room = self.room.as_ref().map(|(id, _)| *id);
+        commands.push(Command::CreatePhrase { room });
         commands
+    }
+
+    /// This side gives a passphrase that also brings into a room.
+    pub fn inviting(&self) -> bool {
+        self.issuer && self.room_name.is_some()
     }
 
     /// Back at the start: the next passphrase is a contact's.
@@ -89,6 +99,7 @@ impl PhrasePanel {
     pub fn join(&mut self, phrase: PhraseText) -> Vec<Command> {
         let mut commands: Vec<_> = self.give_up().into_iter().collect();
         self.forget_room();
+        self.issuer = false;
         self.step = Step::Connecting;
         commands.push(Command::JoinWithPhrase(phrase));
         commands
@@ -153,7 +164,9 @@ impl PhrasePanel {
         cancel
     }
 
-    /// `room`: the room the passphrase also brings into, as the core says.
+    /// `room`: the room the passphrase also brings into, as the core says. It is the one
+    /// shown from then on, on both sides: a passphrase given up while it was made can
+    /// still come, and be taken for the one asked next.
     pub fn code(
         &mut self,
         exchange: ExchangeId,
@@ -163,15 +176,12 @@ impl PhrasePanel {
         room: Option<RoomName>,
     ) {
         let invite = match &self.step {
-            // The own room, named when the passphrase was made.
             Step::Issued(issued) => Some(issued.id),
-            Step::Connecting => {
-                self.room_name = room;
-                None
-            }
+            Step::Connecting => None,
             // Given up: the core ends it.
             _ => return,
         };
+        self.room_name = room;
         let peer = Peer {
             exchange,
             invite,

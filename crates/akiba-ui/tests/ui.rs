@@ -3327,8 +3327,15 @@ fn a_room_passphrase_names_the_room_and_asks_both_people() {
         "Never post it in a room.",
         "Cancel invitation",
     ]);
+    // The core names the room with the code, on this side too.
     let sam = Person::new(&main.me);
-    main.code(1, &sam, "sam");
+    main.event(Event::ExchangeCode {
+        id: ExchangeId(1),
+        code: VerificationCode(48_210_736),
+        peer: sam.id,
+        nick: nick("sam"),
+        room: Some(RoomName::parse("#family").unwrap()),
+    });
     main.shows(&["Invite to #family", CODE, "It matches", "It doesn't match"]);
     assert!(!main.has("It matches, add them"));
     main.app.click("It matches");
@@ -3584,4 +3591,61 @@ fn the_owner_and_moderators_may_delete_any_permanent_message() {
     set(Role::Member, RoomStatus::Left);
     main.choose("mine");
     main.hides("Delete for everyone");
+}
+
+// Security review of task 19.
+
+#[test]
+fn the_code_names_the_room_the_core_says() {
+    let main = Main::with(&["lina"]);
+    main.family();
+    main.app.click("#family, private room");
+    main.app.click("Invite someone to #family");
+    main.app.click("Create a passphrase");
+    assert!(matches!(
+        main.commands().as_slice(),
+        [Command::CreatePhrase { room: Some(_) }]
+    ));
+    // Given up while it is made: the room's passphrase may still come, and be taken
+    // for the contact's asked next.
+    main.app.click("Cancel");
+    main.app.click("Add a contact");
+    main.app.click("Create a passphrase");
+    assert!(matches!(
+        main.commands().as_slice(),
+        [Command::CreatePhrase { room: None }]
+    ));
+    main.event(Event::PhraseCreated {
+        id: InviteId(7),
+        phrase: PHRASE.to_owned().into(),
+        expires_at: Timestamp(main.app.clock.wall().0 + HOUR * 1000),
+    });
+    let sam = Person::new(&main.me);
+    main.event(Event::ExchangeCode {
+        id: ExchangeId(1),
+        code: VerificationCode(48_210_736),
+        peer: sam.id,
+        nick: nick("sam"),
+        room: Some(RoomName::parse("#family").unwrap()),
+    });
+    main.shows(&["Invite to #family", CODE, "It matches"]);
+    assert!(!main.has("It matches, add them"), "the room is not named");
+    main.app.click("It matches");
+    main.ended(1, ExchangeOutcome::Added(sam.view("sam", true)));
+    main.shows(&["sam is now one of your contacts. Akiba brings them into #family."]);
+    main.app.click("Open the conversation");
+
+    // The other way: a contact's passphrase taken for the room's.
+    main.app.click("#family, private room");
+    main.app.click("Invite someone to #family");
+    main.app.click("Create a passphrase");
+    main.commands();
+    main.event(Event::PhraseCreated {
+        id: InviteId(8),
+        phrase: PHRASE.to_owned().into(),
+        expires_at: Timestamp(main.app.clock.wall().0 + HOUR * 1000),
+    });
+    main.code(2, &Person::new(&main.me), "yuki");
+    main.shows(&["Add a contact", "It matches, add them"]);
+    assert!(!main.has("Invite to #family"));
 }
