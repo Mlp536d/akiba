@@ -1,4 +1,5 @@
-//! What the main screen shows and what it asks for: contacts, conversations, passphrases.
+//! What the main screen shows and what it asks for: contacts, conversations, rooms,
+//! passphrases.
 
 use std::rc::Rc;
 
@@ -17,6 +18,7 @@ use crate::commands::{ParsedInput, parse};
 use crate::conversations::{Conversations, Talk};
 use crate::flow::Request;
 use crate::phrase_panel::{PhrasePanel, Step};
+use crate::room_panel::RoomPanel;
 use crate::{
     AppWindow, Asking, ContactRow, MemberRow, MessageRow, PhraseStep, PhraseView, RoomRow, TalkView,
 };
@@ -32,6 +34,8 @@ pub struct MainScreen {
     phrase_open: bool,
     /// So does the panel that creates a room.
     create_open: bool,
+    /// Inviting into a room, its settings, its members' menus, the invitations received.
+    panel: RoomPanel,
     /// The conversation on screen, and where its messages are kept; the window holds
     /// its draft.
     shown: Option<(Talk, RoomId)>,
@@ -73,6 +77,7 @@ impl MainScreen {
             phrase: PhrasePanel::default(),
             phrase_open: false,
             create_open: false,
+            panel: RoomPanel::new(ui),
             shown: None,
             chosen: None,
             ask_erase: false,
@@ -108,8 +113,8 @@ impl MainScreen {
                 code,
                 peer,
                 nick,
-                ..
-            } => self.phrase.code(id, code, peer, nick),
+                room,
+            } => self.phrase.code(id, code, peer, nick, room),
             Event::ExchangeEnded { id, outcome } => {
                 let peer = self.phrase.peer().map(|peer| peer.identity);
                 let contact = peer.and_then(|id| self.talk.contact(&id));
@@ -144,8 +149,13 @@ impl MainScreen {
             Event::Rooms(rooms) => self.talk.set_rooms(rooms),
             Event::RoomsUnreadable(rooms) => self.talk.set_unreadable(rooms),
             Event::RoomNotice { room, at, notice } => self.talk.add_notice(room, at, notice),
-            // Invitations are shown with plan 3, task 19.
-            Event::RoomInvited { .. } | Event::RoomInviteOver(_) => {}
+            Event::RoomInvited {
+                id,
+                from,
+                name,
+                members,
+            } => self.panel.invited(id, from, name, members),
+            Event::RoomInviteOver(id) => self.panel.invite_over(&id),
         }
     }
 
@@ -161,6 +171,7 @@ impl MainScreen {
         self.talk.open(id);
         self.close_phrase();
         self.create_open = false;
+        self.panel.close();
     }
 
     pub fn open_room_at(&mut self, index: i32) {
@@ -168,11 +179,13 @@ impl MainScreen {
             self.talk.open_room(id);
             self.close_phrase();
             self.create_open = false;
+            self.panel.close();
         }
     }
 
     pub fn open_create(&mut self) {
         self.close_phrase();
+        self.panel.close();
         self.create_open = true;
     }
 
@@ -280,14 +293,18 @@ impl MainScreen {
                 if !self.talk.room_writable(&room) {
                     return Err("You are not in this room any more.".into());
                 }
-                match self.talk.leave_question(&room) {
-                    Some(_) => self.ask_leave = true,
-                    None => self.command([Command::LeaveRoom(room)]),
+                // Typed, it is meant: only the owner is asked what comes next.
+                match self.talk.owns(&room) {
+                    true => self.ask_leave = true,
+                    false => self.command([Command::LeaveRoom(room)]),
                 }
             }
             ParsedInput::Invite(None) => {
-                in_room("/invite")?;
-                return Err("Write: /invite nickname. Room passphrases come later.".into());
+                let room = in_room("/invite")?;
+                if !self.talk.staff(&room) {
+                    return Err("Only the owner and the moderators invite people here.".into());
+                }
+                self.open_invite();
             }
             ParsedInput::Invite(Some(who)) => {
                 let room = in_room("/invite")?;
@@ -434,6 +451,7 @@ impl MainScreen {
     pub fn open_phrase(&mut self) {
         self.phrase_open = true;
         self.create_open = false;
+        self.panel.close();
     }
 
     pub fn close_phrase(&mut self) {
@@ -460,7 +478,125 @@ impl MainScreen {
     }
 
     pub fn give_up_phrase(&mut self) {
+        // One that would have brought into a room goes back to it.
+        if self.phrase.room.is_some() {
+            self.phrase_open = false;
+        }
         let command = self.phrase.give_up();
+        self.command(command);
+    }
+
+    // A room's tools, about the room chosen on the left.
+
+    fn current_room(&self) -> Option<RoomId> {
+        match self.talk.talk() {
+            Some(Talk::Room(room)) => Some(room),
+            _ => None,
+        }
+    }
+
+    pub fn open_invite(&mut self) {
+        if let Some(room) = self.current_room() {
+            self.close_phrase();
+            self.create_open = false;
+            self.panel.open_invite(&self.talk, room);
+        }
+    }
+
+    pub fn close_invite(&mut self) {
+        self.panel.close_invite();
+    }
+
+    pub fn invite_at(&mut self, index: i32) {
+        let command = self.panel.invite_at(&self.talk, index);
+        self.command(command);
+    }
+
+    /// From "Invite to #family": the passphrase panel, named after the room.
+    pub fn create_room_phrase(&mut self) {
+        let Some(room) = self.panel.take_inviting() else {
+            return;
+        };
+        let Some(name) = self.talk.room_view(&room).map(|r| r.name.clone()) else {
+            return;
+        };
+        self.phrase_open = true;
+        let commands = self.phrase.create_for(room, name);
+        self.command(commands);
+    }
+
+    pub fn open_settings(&mut self) {
+        if let Some(room) = self.current_room() {
+            self.close_phrase();
+            self.create_open = false;
+            self.panel.open_settings(&self.talk, room);
+        }
+    }
+
+    pub fn close_settings(&mut self) {
+        self.panel.close_settings();
+    }
+
+    pub fn toggle_ephemeral(&mut self) {
+        let command = self.panel.toggle_ephemeral(&self.talk, self.clock.wall());
+        self.command(command);
+    }
+
+    pub fn toggle_history(&mut self) {
+        let command = self.panel.toggle_history(&self.talk);
+        self.command(command);
+    }
+
+    pub fn save_topic(&mut self, typed: &str) -> Result<(), String> {
+        let command = self.panel.save_topic(&self.talk, typed)?;
+        self.command(command);
+        Ok(())
+    }
+
+    pub fn unban_at(&mut self, index: i32) {
+        let command = self.panel.unban_at(&self.talk, index);
+        self.command(command);
+    }
+
+    /// The member at this place on the right, in the room on screen.
+    pub fn open_member(&mut self, index: i32) {
+        if let Some((Talk::Room(room), _)) = self.shown {
+            self.panel.open_member(&self.talk, room, index);
+        }
+    }
+
+    pub fn close_menu(&mut self) {
+        self.panel.close_menu();
+    }
+
+    pub fn act(&mut self, index: i32) {
+        if let Some((Talk::Room(room), _)) = self.shown {
+            let command = self.panel.act(&self.talk, room, index);
+            self.command(command);
+        }
+    }
+
+    pub fn confirmed(&mut self) {
+        match self.shown {
+            Some((Talk::Room(room), _)) => {
+                let command = self.panel.confirmed(&self.talk, room);
+                self.command(command);
+            }
+            _ => self.panel.kept(),
+        }
+    }
+
+    pub fn kept(&mut self) {
+        self.panel.kept();
+    }
+
+    pub fn join_invite(&mut self, index: i32) {
+        let command = self.panel.join_at(index);
+        self.command(command);
+    }
+
+    pub fn decline_invite(&mut self, index: i32) {
+        let command = self.panel.decline_at(index);
         self.command(command);
     }
 
@@ -512,7 +648,8 @@ impl MainScreen {
 
     fn refresh_talk(&mut self, ui: &AppWindow) {
         let view = ui.global::<TalkView>();
-        let covered = self.phrase_open || self.create_open;
+        self.panel.check(&self.talk, self.current_room());
+        let covered = self.phrase_open || self.create_open || self.panel.covers();
         let current = self.talk.talk().filter(|_| !covered);
         let open = current.and_then(|talk| Some((talk, self.talk.chat_of(talk)?)));
         if open != self.shown {
@@ -529,6 +666,7 @@ impl MainScreen {
             view.set_opened(view.get_opened().wrapping_add(1));
             self.shown = open;
             self.chosen = None;
+            self.panel.leave_room();
         }
         if std::mem::take(&mut self.ask_erase) && open.is_some() {
             view.set_asking(Asking::Erase);
@@ -598,11 +736,18 @@ impl MainScreen {
         update(&self.rooms, self.talk.room_rows(selected));
         update(&self.contacts, self.talk.contact_rows(selected));
         update(&self.members, members);
+        self.panel.refresh(ui, &self.talk, self.current_room());
     }
 
     fn refresh_phrase(&mut self, ui: &AppWindow) {
         let view = ui.global::<PhraseView>();
         view.set_open(self.phrase_open);
+        if matches!(self.phrase.step, Step::Start) {
+            self.phrase.forget_room();
+        }
+        let room = self.phrase.room_name.as_ref().map(RoomName::to_string);
+        view.set_room(room.unwrap_or_default().into());
+        view.set_inviting(self.phrase.room.is_some());
         let mut words = SharedString::default();
         let mut code = SharedString::default();
         let step = match &self.phrase.step {
@@ -651,7 +796,7 @@ impl MainScreen {
 }
 
 /// Only the rows that differ change: the others keep their place and their selection.
-fn update<T: Clone + PartialEq + 'static>(model: &VecModel<T>, rows: Vec<T>) {
+pub(crate) fn update<T: Clone + PartialEq + 'static>(model: &VecModel<T>, rows: Vec<T>) {
     while model.row_count() > rows.len() {
         model.remove(model.row_count() - 1);
     }
@@ -678,7 +823,7 @@ fn room_name_error(error: akiba_proto::room::RoomNameError) -> &'static str {
     }
 }
 
-fn topic_error(error: TopicError) -> &'static str {
+pub(crate) fn topic_error(error: TopicError) -> &'static str {
     match error {
         TopicError::TooLong => "The topic is too long: 200 characters at most.",
         TopicError::ControlChar => "A topic cannot hold control characters.",

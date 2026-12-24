@@ -991,7 +991,7 @@ proptest! { #[test] fn room_frame_decode_never_panics(..) }
   - Départ du owner : `lina becomes the owner.` ou `Nobody will be able to invite, remove or ban anyone after you leave.`
   - Menu d'un message permanent : `Delete for everyone` si l'auteur ou un rôle le permet.
 
-- [ ] **Étape 1 : tests**
+- [x] **Étape 1 : tests**
 
 ```rust
 #[test] fn only_allowed_actions_are_offered() // for each role
@@ -1002,11 +1002,12 @@ proptest! { #[test] fn room_frame_decode_never_panics(..) }
 #[test] fn settings_are_read_only_for_a_moderator()
 ```
 
-- [ ] **Étape 2 : lancer** `cargo test -q --locked -p akiba-ui`. Attendu : échecs.
-- [ ] **Étape 3 : implémenter.**
+- [x] **Étape 2 : lancer** `cargo test -q --locked -p akiba-ui`. Attendu : échecs.
+- [x] **Étape 3 : implémenter.**
 - [ ] **Étape 4 : essai réel**, trois profils sur le même PC, vrai réseau Tor : créer, inviter un contact, inviter par phrase, EPH et PERM, `/op`, `/kick`, `/ban`, `/part` du owner, fermeture et réouverture de chacun.
-- [ ] **Étape 5 : vérifier** le workspace, clippy, fmt, `cargo deny check`, `cargo audit`.
-- [ ] **Étape 6 : commit** `git commit -m "feat(ui): invitations, room settings and moderation"`
+  - Non faite le 24/12/2026 : elle demande de piloter trois profils protégés par mot de passe sur le vrai réseau Tor, avec les délais de publication des services onion, et le jugement du porteur sur ce qu'il voit. Reste au porteur, ou à l'essai à plusieurs de la tâche 20.
+- [x] **Étape 5 : vérifier** le workspace, clippy, fmt, `cargo deny check`, `cargo audit`.
+- [x] **Étape 6 : commit** `git commit -m "feat(ui): invitations, room settings and moderation"`
 
 ## Partie F - Fin de phase
 

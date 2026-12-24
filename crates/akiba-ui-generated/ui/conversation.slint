@@ -6,6 +6,7 @@ import { Field, Heading, Paragraph } from "form.slint";
 import { MemberRow, MembersColumn } from "members.slint";
 import { ActionText, MessageText } from "message.slint";
 import { PhraseStep, PhraseView } from "phrase.slint";
+import { InvitationList, RoomPanelView } from "room.slint";
 import { Theme } from "theme.slint";
 
 export struct ContactRow {
@@ -66,8 +67,10 @@ export enum Asking {
     deletion,
     // Whether to really forget the room on screen.
     forget,
-    // Whether to really leave the room on screen, as its owner.
+    // Whether to really leave the room on screen.
     leave,
+    // Whether to really kick, ban or hand the room over to a member: see RoomPanelView.
+    member,
 }
 
 export global TalkView {
@@ -300,6 +303,7 @@ component SectionTitle inherits Text {
 
 // Under the title: the sections, then what adds to them.
 export component SideColumn inherits VerticalLayout {
+    InvitationList { }
     if TalkView.rooms.length > 0: SectionTitle {
         text: "MY PRIVATE ROOMS";
         accessible-label: "My private rooms";
@@ -582,10 +586,93 @@ export component ConversationScreen inherits VerticalLayout {
             text: "Remove contact";
             clicked => { TalkView.asking = Asking.removal; }
         }
+        if TalkView.room && TalkView.writable && RoomPanelView.staff: Btn {
+            text: "Invite";
+            label: "Invite someone to " + TalkView.name;
+            clicked => { RoomPanelView.open-invite(); }
+        }
+        if TalkView.room && TalkView.writable && RoomPanelView.staff: Btn {
+            text: "Room settings";
+            clicked => { RoomPanelView.open-settings(); }
+        }
+        if TalkView.room && TalkView.writable: Btn {
+            text: "Leave";
+            label: "Leave the room";
+            accessible-description: "After a question";
+            clicked => { TalkView.asking = Asking.leave; }
+        }
         if TalkView.room && !root.wide && TalkView.member-count > 0: Btn {
             text: "Members (" + TalkView.member-count + ")";
             accessible-description: TalkView.members-open ? "Hides the members" : "Shows the members";
             clicked => { TalkView.members-open = !TalkView.members-open; }
+        }
+    }
+    if TalkView.room && RoomPanelView.menu != "" && TalkView.asking == Asking.nothing: VerticalLayout {
+        padding: 12px;
+        padding-top: 4px;
+        spacing: 6px;
+        Paragraph {
+            text: RoomPanelView.menu;
+            accessible-label: RoomPanelView.menu-label;
+            color: Theme.fg;
+        }
+        HorizontalLayout {
+            alignment: start;
+            spacing: 8px;
+            for action[i] in RoomPanelView.actions: Btn {
+                text: action.text;
+                label: action.label;
+                framed: true;
+                pad-y: 4px;
+                clicked => { RoomPanelView.act(i); }
+            }
+            // The focus comes here, never on an action.
+            Btn {
+                text: "Close";
+                label: "Close the menu";
+                framed: true;
+                pad-y: 4px;
+                init => { self.focus(); }
+                clicked => {
+                    RoomPanelView.close-menu();
+                    root.write();
+                }
+            }
+        }
+    }
+    if TalkView.asking == Asking.member: VerticalLayout {
+        padding: 12px;
+        padding-top: 4px;
+        spacing: 8px;
+        Paragraph {
+            text: RoomPanelView.question;
+            color: Theme.amber;
+            accessible-live-region: assertive;
+        }
+        HorizontalLayout {
+            alignment: start;
+            spacing: 8px;
+            Btn {
+                text: RoomPanelView.confirm;
+                framed: true;
+                pad-y: 4px;
+                clicked => {
+                    TalkView.asking = Asking.nothing;
+                    RoomPanelView.confirmed();
+                    root.write();
+                }
+            }
+            Btn {
+                text: RoomPanelView.keep;
+                framed: true;
+                pad-y: 4px;
+                init => { self.focus(); }
+                clicked => {
+                    TalkView.asking = Asking.nothing;
+                    RoomPanelView.kept();
+                    root.write();
+                }
+            }
         }
     }
     if TalkView.asking == Asking.name: HorizontalLayout {
@@ -915,6 +1002,7 @@ export component ConversationScreen inherits VerticalLayout {
     }
     if TalkView.room && (root.wide || TalkView.members-open): MembersColumn {
         members: TalkView.members;
+        chosen(i) => { RoomPanelView.open-member(i); }
     }
     }
 

@@ -13,15 +13,20 @@ export struct MemberRow {
     // "sam, member, online": the role and the presence in words too.
     label: string,
     online: bool,
+    // Enter or a click opens a menu of what this person may do to them.
+    menu: bool,
 }
 
 component MemberItem inherits Rectangle {
     in property <MemberRow> member;
+    callback clicked;
 
     accessible-role: list-item;
     accessible-label: root.member.label;
+    accessible-description: root.member.menu ? "Opens what you can do about this member" : "";
     accessible-item-selectable: true;
     accessible-item-selected: false;
+    accessible-action-default => { root.clicked(); }
 
     VerticalLayout {
         padding-left: 10px;
@@ -48,14 +53,27 @@ component MemberItem inherits Rectangle {
         border-width: focus.has-focus ? 1px : 0px;
         border-color: Theme.amber;
     }
+    TouchArea {
+        mouse-cursor: root.member.menu ? pointer : default;
+        clicked => { root.clicked(); }
+    }
     focus := FocusScope {
         // See Btn.
         focus-on-click: false;
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == " " {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
     }
 }
 
 export component MembersColumn inherits Rectangle {
     in property <[MemberRow]> members;
+    // The place of the row in `members`.
+    callback chosen(int);
     width: 160px;
 
     Rectangle {
@@ -76,7 +94,7 @@ export component MembersColumn inherits Rectangle {
             alignment: start;
             padding-top: 6px;
             padding-bottom: 6px;
-            for member in root.members: VerticalLayout {
+            for member[i] in root.members: VerticalLayout {
                 if member.heading != "": HorizontalLayout {
                     padding-left: 10px;
                     Text {
@@ -90,6 +108,7 @@ export component MembersColumn inherits Rectangle {
                 }
                 if member.heading == "": MemberItem {
                     member: member;
+                    clicked => { root.chosen(i); }
                 }
             }
         }

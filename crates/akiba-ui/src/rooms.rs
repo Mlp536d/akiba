@@ -193,6 +193,20 @@ impl Conversations {
 
     /// The members on the right, by role.
     pub fn member_rows(&self, id: &RoomId) -> Vec<MemberRow> {
+        self.member_list(id)
+            .into_iter()
+            .map(|(_, row)| row)
+            .collect()
+    }
+
+    /// The member at this place in [`Conversations::member_rows`]; `None` for a heading.
+    pub fn member_at(&self, id: &RoomId, index: i32) -> Option<PublicIdentity> {
+        let index = usize::try_from(index).ok()?;
+        self.member_list(id).into_iter().nth(index)?.0
+    }
+
+    /// The rows, with whom each one is about.
+    fn member_list(&self, id: &RoomId) -> Vec<(Option<PublicIdentity>, MemberRow)> {
         let Some(room) = self.room_view(id) else {
             return Vec::new();
         };
@@ -220,20 +234,23 @@ impl Conversations {
             if people.is_empty() {
                 continue;
             }
-            rows.push(MemberRow {
+            let row = MemberRow {
                 heading: heading.into(),
                 ..MemberRow::default()
-            });
+            };
+            rows.push((None, row));
             for m in people {
                 let name = self.who(room, &m.identity);
                 let online = if m.online { "online" } else { "offline" };
-                rows.push(MemberRow {
+                let row = MemberRow {
                     heading: SharedString::default(),
                     sign: sign.into(),
                     label: format!("{name}, {role}, {online}").into(),
                     name: name.into(),
                     online: m.online,
-                });
+                    menu: !self.member_actions(id, &m.identity).is_empty(),
+                };
+                rows.push((Some(m.identity), row));
             }
         }
         rows
@@ -410,11 +427,12 @@ impl Conversations {
             .is_some_and(|r| r.status == RoomStatus::Active)
     }
 
-    /// What happens next if this person leaves as the owner; `None` for anyone else.
+    /// What happens next if this person leaves.
     pub fn leave_question(&self, id: &RoomId) -> Option<String> {
         let room = self.room_view(id)?;
         if room.my_role != Some(Role::Owner) {
-            return None;
+            let back = "To come back, someone must invite you again.";
+            return Some(format!("Leave {}? {back}", room.name));
         }
         let alone = room.members.iter().all(|m| m.identity == room.me);
         let next = match room.moderators.first() {

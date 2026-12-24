@@ -4,9 +4,10 @@
 use std::collections::HashMap;
 
 use akiba_core::events::{ContactView, MessageState, MessageView, RoomView};
+use akiba_core::rooms::RoomStatus;
 use akiba_proto::identity::{Nick, PublicIdentity};
 use akiba_proto::message::{Body, MessageKey, MessageMode, RoomId, Timestamp};
-use akiba_proto::room::OpRecord;
+use akiba_proto::room::{OpRecord, Role};
 use slint::SharedString;
 use time::{OffsetDateTime, UtcOffset};
 
@@ -227,7 +228,7 @@ impl Conversations {
     pub fn deletable_at(&self, id: &RoomId, index: i32) -> Option<MessageKey> {
         let chat = self.chats.get(id)?;
         let message = chat.messages.get(usize::try_from(index).ok()?)?.message()?;
-        deletable(message).then_some(message.key)
+        self.deletable(id, message).then_some(message.key)
     }
 
     pub fn delivered(&mut self, key: &MessageKey) {
@@ -350,7 +351,10 @@ impl Conversations {
         now: Timestamp,
         chosen: Option<MessageKey>,
     ) -> Vec<MessageRow> {
-        let Some(chat) = self.chat_of(talk).and_then(|id| self.chats.get(&id)) else {
+        let Some((id, chat)) = self
+            .chat_of(talk)
+            .and_then(|id| Some((id, self.chats.get(&id)?)))
+        else {
             return Vec::new();
         };
         let mut names: HashMap<PublicIdentity, SharedString> = HashMap::new();
@@ -395,7 +399,7 @@ impl Conversations {
                         notice: false,
                         pending: message.state == MessageState::Pending,
                         refused: message.state == MessageState::Refused,
-                        deletable: deletable(message),
+                        deletable: self.deletable(&id, message),
                         chosen: chosen == Some(message.key),
                     }
                 }
@@ -418,9 +422,22 @@ impl Conversations {
     }
 }
 
-/// One of the own permanent messages, which the core can delete for everyone.
-fn deletable(message: &MessageView) -> bool {
-    message.mode == MessageMode::Permanent && message.state != MessageState::Received
+impl Conversations {
+    /// A permanent message the core can delete for everyone: one of the own, or in a
+    /// room this person is still in, anyone's as its owner or one of its moderators.
+    fn deletable(&self, chat: &RoomId, message: &MessageView) -> bool {
+        if message.mode != MessageMode::Permanent {
+            return false;
+        }
+        match self.room_view(chat) {
+            Some(room) => {
+                room.status == RoomStatus::Active
+                    && (message.author == room.me
+                        || matches!(room.my_role, Some(Role::Owner | Role::Moderator)))
+            }
+            None => !self.is_unreadable(chat) && message.state != MessageState::Received,
+        }
+    }
 }
 
 fn with_key(contact: &ContactView) -> String {

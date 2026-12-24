@@ -1,5 +1,6 @@
 //! Adding a contact with a passphrase, on both sides, step by step. One phrase at a time:
-//! whoever starts again gives up the previous one.
+//! whoever starts again gives up the previous one. A room passphrase is the same, and
+//! also brings the other person into a room.
 
 use std::time::Duration;
 
@@ -7,8 +8,9 @@ use akiba_core::events::{Command, ExchangeId, ExchangeOutcome, PhraseText, UserE
 use akiba_core::handshake::InviteId;
 use akiba_core::phrase::{PHRASE_TTL, VerificationCode};
 use akiba_proto::identity::{Nick, PublicIdentity};
-use akiba_proto::message::Timestamp;
+use akiba_proto::message::{RoomId, Timestamp};
 use akiba_proto::phrase::AbortReason;
+use akiba_proto::room::RoomName;
 
 #[derive(Default)]
 pub enum Step {
@@ -49,18 +51,44 @@ pub struct Peer {
 #[derive(Default)]
 pub struct PhrasePanel {
     pub step: Step,
+    /// This side gives a passphrase that also brings into this room.
+    pub room: Option<RoomId>,
+    /// The name of the room the passphrase brings into, on either side.
+    pub room_name: Option<RoomName>,
 }
 
 impl PhrasePanel {
+    /// From the start, a contact's; once one failed, the same kind again.
     pub fn create(&mut self) -> Vec<Command> {
+        if matches!(self.step, Step::Start) {
+            self.forget_room();
+        }
+        self.start_creating()
+    }
+
+    /// A passphrase that also brings into this room.
+    pub fn create_for(&mut self, room: RoomId, name: RoomName) -> Vec<Command> {
+        self.room = Some(room);
+        self.room_name = Some(name);
+        self.start_creating()
+    }
+
+    fn start_creating(&mut self) -> Vec<Command> {
         let mut commands: Vec<_> = self.give_up().into_iter().collect();
         self.step = Step::Creating;
-        commands.push(Command::CreatePhrase { room: None });
+        commands.push(Command::CreatePhrase { room: self.room });
         commands
+    }
+
+    /// Back at the start: the next passphrase is a contact's.
+    pub fn forget_room(&mut self) {
+        self.room = None;
+        self.room_name = None;
     }
 
     pub fn join(&mut self, phrase: PhraseText) -> Vec<Command> {
         let mut commands: Vec<_> = self.give_up().into_iter().collect();
+        self.forget_room();
         self.step = Step::Connecting;
         commands.push(Command::JoinWithPhrase(phrase));
         commands
@@ -125,16 +153,22 @@ impl PhrasePanel {
         cancel
     }
 
+    /// `room`: the room the passphrase also brings into, as the core says.
     pub fn code(
         &mut self,
         exchange: ExchangeId,
         code: VerificationCode,
         identity: PublicIdentity,
         nick: Nick,
+        room: Option<RoomName>,
     ) {
         let invite = match &self.step {
+            // The own room, named when the passphrase was made.
             Step::Issued(issued) => Some(issued.id),
-            Step::Connecting => None,
+            Step::Connecting => {
+                self.room_name = room;
+                None
+            }
             // Given up: the core ends it.
             _ => return,
         };

@@ -4,11 +4,12 @@ import { ConversationScreen, CreateRoomPanel, SideColumn, TalkView } from "conve
 import { Notice, Paragraph } from "form.slint";
 import { PhrasePanel, PhraseView } from "phrase.slint";
 import { CreateProfileScreen, UnlockScreen } from "profile.slint";
+import { ActionRow, InvitationRow, InvitePanel, RoomPanelView, RoomSettingsPanel } from "room.slint";
 import { StatusBar } from "status.slint";
 import { AkibaWindow, Theme } from "theme.slint";
 import { BridgeOption, ConnectionScreen, TorScreen } from "tor.slint";
 
-export { AboutWindow, BridgeOption, PhraseView, TalkView }
+export { AboutWindow, ActionRow, BridgeOption, InvitationRow, PhraseView, RoomPanelView, TalkView }
 
 export enum Screen {
     // Before the profile is found, or after a failure: only the notice.
@@ -56,6 +57,9 @@ export component AppWindow inherits AkibaWindow {
     // Of the status bar.
     in property <string> service;
     in property <int> peers;
+
+    // A panel takes the place of the conversation.
+    property <bool> covered: PhraseView.open || TalkView.creating || RoomPanelView.inviting || RoomPanelView.settings-open;
 
     property <bool> unlocked: root.screen == Screen.connection || root.screen == Screen.tor || root.screen == Screen.main;
 
@@ -203,6 +207,22 @@ export component AppWindow inherits AkibaWindow {
                                 width: content.column;
                             }
                         }
+                        if !PhraseView.open && !TalkView.creating && RoomPanelView.inviting: Rectangle {
+                            vertical-stretch: 1;
+                            InvitePanel {
+                                x: 24px;
+                                y: 16px;
+                                width: content.column;
+                            }
+                        }
+                        if !PhraseView.open && !TalkView.creating && !RoomPanelView.inviting && RoomPanelView.settings-open: Rectangle {
+                            vertical-stretch: 1;
+                            RoomSettingsPanel {
+                                x: 24px;
+                                y: 16px;
+                                width: content.column;
+                            }
+                        }
                         if !PhraseView.open && TalkView.creating: Rectangle {
                             vertical-stretch: 1;
                             CreateRoomPanel {
@@ -211,12 +231,12 @@ export component AppWindow inherits AkibaWindow {
                                 width: content.column;
                             }
                         }
-                        if !PhraseView.open && !TalkView.creating && TalkView.open: ConversationScreen {
+                        if !root.covered && TalkView.open: ConversationScreen {
                             vertical-stretch: 1;
                             font-size: root.default-font-size;
                             wide: root.width >= 900px;
                         }
-                        if !PhraseView.open && !TalkView.creating && !TalkView.open: Rectangle {
+                        if !root.covered && !TalkView.open: Rectangle {
                             vertical-stretch: 1;
                             Paragraph {
                                 x: 24px;

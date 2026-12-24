@@ -13,8 +13,8 @@ use akiba_proto::identity::Nick;
 use akiba_tor::problems::TorProblems;
 use akiba_tor::{BridgeConfig, BridgeKind, bridges};
 pub use akiba_ui_generated::{
-    AboutWindow, AppWindow, Asking, BridgeOption, ContactRow, MemberRow, MessageRow, PhraseStep,
-    PhraseView, RoomRow, Screen, TalkView,
+    AboutWindow, ActionRow, AppWindow, Asking, BridgeOption, ContactRow, InvitationRow, MemberRow,
+    MessageRow, PhraseStep, PhraseView, RoomPanelView, RoomRow, Screen, TalkView,
 };
 use slint::{
     CloseRequestResponse, ComponentHandle, ModelRc, PlatformError, SharedString, Timer, TimerMode,
@@ -30,6 +30,7 @@ mod main_screen;
 mod password;
 mod phrase_panel;
 pub mod profile_dir;
+mod room_panel;
 mod rooms;
 
 use bridge::Update;
@@ -144,6 +145,17 @@ fn wire_main(app: &AppWindow, main: &Rc<RefCell<MainScreen>>) {
             accepted
         }
     };
+    // The same for a place in a list.
+    let at = |weak: slint::Weak<AppWindow>, action: fn(&mut MainScreen, i32)| {
+        let main = main.clone();
+        move |index: i32| {
+            if let Some(app) = weak.upgrade() {
+                let mut main = main.borrow_mut();
+                action(&mut main, index);
+                main.refresh(&app);
+            }
+        }
+    };
     let weak = || app.as_weak();
 
     let talk = app.global::<TalkView>();
@@ -212,6 +224,25 @@ fn wire_main(app: &AppWindow, main: &Rc<RefCell<MainScreen>>) {
     phrase.on_other_code(act(weak(), |main| main.answer_code(false)));
     phrase.on_give_up(act(weak(), MainScreen::give_up_phrase));
     phrase.on_open_added(act(weak(), MainScreen::open_added));
+
+    let room = app.global::<RoomPanelView>();
+    room.on_open_invite(act(weak(), MainScreen::open_invite));
+    room.on_invite(at(weak(), MainScreen::invite_at));
+    room.on_create_phrase(act(weak(), MainScreen::create_room_phrase));
+    room.on_close_invite(act(weak(), MainScreen::close_invite));
+    room.on_open_settings(act(weak(), MainScreen::open_settings));
+    room.on_close_settings(act(weak(), MainScreen::close_settings));
+    room.on_toggle_ephemeral(act(weak(), MainScreen::toggle_ephemeral));
+    room.on_toggle_history(act(weak(), MainScreen::toggle_history));
+    room.on_save_topic(take(weak(), MainScreen::save_topic));
+    room.on_unban(at(weak(), MainScreen::unban_at));
+    room.on_open_member(at(weak(), MainScreen::open_member));
+    room.on_act(at(weak(), MainScreen::act));
+    room.on_close_menu(act(weak(), MainScreen::close_menu));
+    room.on_confirmed(act(weak(), MainScreen::confirmed));
+    room.on_kept(act(weak(), MainScreen::kept));
+    room.on_join(at(weak(), MainScreen::join_invite));
+    room.on_decline(at(weak(), MainScreen::decline_invite));
 }
 
 fn wire_profile(app: &AppWindow, ask: Rc<dyn Fn(Request)>) {
