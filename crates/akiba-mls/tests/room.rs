@@ -354,3 +354,27 @@ fn an_external_commit_cannot_remove_someone_else_or_change_the_state() {
     }
     room.assert_agree();
 }
+
+#[test]
+fn a_member_never_builds_two_commits_in_one_epoch() {
+    let mut room = Room::new(&["lina"]);
+    let kenji = &mut room.people[0];
+    let topic = |t: &str| RoomOp::Topic(Topic::parse(t).unwrap());
+    let own = kenji
+        .group
+        .commit_op(&kenji.id, topic("tides"), None)
+        .unwrap();
+    for second in [
+        kenji.group.commit_op(&kenji.id, topic("reefs"), None),
+        kenji.group.renew(&kenji.id, None),
+    ] {
+        assert!(matches!(second, Err(MlsError::PendingCommit)), "{second:?}");
+    }
+    // The first one is still the one pending, and once dropped another may be built.
+    assert_eq!(kenji.group.pending_commit_hash(), Some(own.hash));
+    kenji.group.clear_own().unwrap();
+    kenji
+        .group
+        .commit_op(&kenji.id, topic("reefs"), None)
+        .unwrap();
+}

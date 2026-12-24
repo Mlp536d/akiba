@@ -232,7 +232,8 @@ impl IncomingRoomCommit {
     /// epoch, its hash, the context and the state after it, its rank and its
     /// kind, on top of `parent` (the head of this member's chain); for a
     /// departure, with the leaver's note for this epoch, and none otherwise.
-    /// Anything else is refused.
+    /// Anything else is refused. The member it takes out cannot check the
+    /// context.
     pub fn check_cert(&self, cert: &CommitCert, parent: &[u8; 32]) -> Result<(), MlsError> {
         let room = RoomId::private(&self.group_id);
         let leave = match &self.change {
@@ -251,7 +252,8 @@ impl IncomingRoomCommit {
             && cert.epoch == self.epoch
             && cert.parent == *parent
             && cert.hash == self.hash
-            && cert.context == self.context_hash_after
+            // Taken out, this member cannot derive the next context.
+            && (self.removes_me || cert.context == self.context_hash_after)
             && cert.committer == self.committer
             && cert.rank == self.rank
             && cert.external == self.external;
@@ -506,6 +508,10 @@ impl RoomGroup {
         stored: Option<openmls::ciphersuite::hash_ref::ProposalRef>,
         renewal: Option<LeafNodeParameters>,
     ) -> Result<OwnRoomCommit, MlsError> {
+        // A second commit of an epoch, sent after the first, would split the room.
+        if self.own_pending.is_some() {
+            return Err(MlsError::PendingCommit);
+        }
         let signer = signer(me, &self.me)?;
         let epoch = self.group.epoch().as_u64();
         let mut builder = self
@@ -986,6 +992,11 @@ impl RoomGroup {
     /// `RoomId::private` of the group id: also the record key.
     pub fn room(&self) -> RoomId {
         self.room
+    }
+
+    /// The member this group is that of.
+    pub fn me(&self) -> PublicIdentity {
+        self.me
     }
 
     /// Random per room.

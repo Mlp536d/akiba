@@ -195,8 +195,54 @@ impl Chain {
         })
     }
 
+    /// A chain read back from its own parts, as saved: certs that follow each
+    /// other, none for a room just created, and sorted authorities and states.
+    /// Signatures are not checked again: the parts come from the sealed
+    /// profile, never from a member ([`Chain::from_join`]).
+    pub fn restore(
+        room: RoomId,
+        certs: Vec<CommitCert>,
+        authorities: Vec<(u64, Authority)>,
+        states: Vec<(u64, RoomState)>,
+    ) -> Result<Chain, ChainError> {
+        let linked = certs.iter().all(|c| c.room == room)
+            && certs
+                .windows(2)
+                .all(|w| w[0].epoch.checked_add(1) == Some(w[1].epoch) && w[1].parent == w[0].hash);
+        if !linked {
+            return Err(ChainError::NotNext);
+        }
+        if !sorted(&authorities) {
+            return Err(ChainError::BadAuthorities);
+        }
+        if !states.windows(2).all(|w| w[0].0 < w[1].0) {
+            return Err(ChainError::BadState);
+        }
+        let (start, base) = certs
+            .first()
+            .map_or((0, CommitCert::genesis(room)), |c| (c.epoch, c.parent));
+        Ok(Chain {
+            room,
+            start,
+            base,
+            certs,
+            authorities,
+            states,
+        })
+    }
+
     pub fn room(&self) -> RoomId {
         self.room
+    }
+
+    /// Each authority kept, from the epoch it holds.
+    pub fn authorities(&self) -> &[(u64, Authority)] {
+        &self.authorities
+    }
+
+    /// Each state kept, from the epoch it holds.
+    pub fn states(&self) -> &[(u64, RoomState)] {
+        &self.states
     }
 
     /// Hash of the last commit, or the base of a chain with no cert yet.

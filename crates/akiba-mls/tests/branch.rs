@@ -1361,3 +1361,70 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn a_chain_read_back_from_its_parts_is_the_same_chain() {
+    let mut p = found(&["lina", "sam"]);
+    let topic = RoomOp::Topic(Topic::parse("tides").unwrap());
+    let own = p[0].commit(topic, None);
+    spread(&mut p, 0, &own, &[1, 2]);
+    // The creator's chain starts at 0, sam's when it was added.
+    for person in &p {
+        let chain = &person.chain;
+        let restore =
+            |certs, authorities, states| Chain::restore(chain.room(), certs, authorities, states);
+        let certs = chain.since(0).to_vec();
+        let (authorities, states) = (chain.authorities().to_vec(), chain.states().to_vec());
+        let back = restore(certs.clone(), authorities.clone(), states.clone()).unwrap();
+        assert_eq!(&back, chain, "{}", person.nick);
+        assert!(back.fits(&person.group));
+
+        if certs.len() > 1 {
+            let mut reversed = certs.clone();
+            reversed.reverse();
+            assert_eq!(
+                restore(reversed, authorities.clone(), states.clone()),
+                Err(ChainError::NotNext)
+            );
+        }
+        let twice = [authorities.clone(), authorities.clone()].concat();
+        if !authorities.is_empty() {
+            assert_eq!(
+                restore(certs.clone(), twice, states),
+                Err(ChainError::BadAuthorities)
+            );
+        }
+    }
+    // A room just created: nothing yet but its state.
+    let alone = found(&[]);
+    let chain = &alone[0].chain;
+    let back = Chain::restore(
+        chain.room(),
+        Vec::new(),
+        Vec::new(),
+        chain.states().to_vec(),
+    );
+    assert_eq!(back.as_ref(), Ok(chain));
+}
+
+#[test]
+fn the_removed_member_accepts_the_certificate_of_its_removal() {
+    let mut p = found(&["lina", "sam"]);
+    let sam = p[2].who();
+    let own = p[0].commit(RoomOp::Kick(sam), None);
+    let cert = spread(&mut p, 0, &own, &[1]);
+    let person = &mut p[2];
+    let incoming = expect_commit(person.group.open(&own.bytes));
+    assert!(incoming.removes_me);
+    // It has no secrets of the next epoch: the context cannot be checked, all
+    // the rest still is.
+    incoming.check_cert(&cert, &person.chain.head()).unwrap();
+    let mut fields = fields_of(&cert);
+    fields.hash[0] ^= 1;
+    let other = CommitCert::sign(&p[0].id, fields);
+    let person = &p[2];
+    assert!(matches!(
+        incoming.check_cert(&other, &person.chain.head()),
+        Err(MlsError::Refused(Refusal::CertMismatch))
+    ));
+}

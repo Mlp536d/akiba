@@ -72,6 +72,9 @@ pub enum MlsError {
     /// No own commit is pending.
     #[error("no pending commit")]
     NoPendingCommit,
+    /// An own commit is already pending: one per epoch.
+    #[error("a commit is already pending")]
+    PendingCommit,
 }
 
 impl From<Refusal> for MlsError {
