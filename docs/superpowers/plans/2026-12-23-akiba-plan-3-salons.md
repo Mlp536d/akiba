@@ -726,7 +726,7 @@ proptest! { #[test] fn room_frame_decode_never_panics(..) }
   - limites par liaison : 30 messages et 120 trames par 10 s, hors réponses demandées ; 20 commits par 10 min et par auteur, au-delà la liaison est fermée ;
   - la base est écrite avant que les trames ne soient rendues.
 
-- [ ] **Étape 1 : tests** (banc en mémoire `Bench` : N hubs, liaisons ouvertes et coupées à la demande, horloge manuelle)
+- [x] **Étape 1 : tests** (banc en mémoire `Bench` : N hubs, liaisons ouvertes et coupées à la demande, horloge manuelle)
 
 ```rust
 #[test] fn four_members_see_each_others_messages()
@@ -741,11 +741,25 @@ proptest! { #[test] fn room_frame_decode_never_panics(..) }
 #[test] fn a_long_renewal_schedule_converges() // 5 members, 7 simulated days, random cuts: one epoch, one state
 ```
 
-- [ ] **Étape 2 : lancer** `cargo test -q --locked -p akiba-core --test room_session`. Attendu : échec de compilation.
-- [ ] **Étape 3 : implémenter.**
-- [ ] **Étape 4 : vérifier** la crate, clippy, fmt.
-- [ ] **Étape 5 : commit** `git commit -m "feat(core): room sessions, commit relay and branch recovery"`
-- [ ] **Étape 6 : `/security-review`.**
+- [x] **Étape 2 : lancer** `cargo test -q --locked -p akiba-core --test room_session`. Attendu : échec de compilation.
+- [x] **Étape 3 : implémenter.**
+- [x] **Étape 4 : vérifier** la crate, clippy, fmt.
+- [x] **Étape 5 : commit** `git commit -m "feat(core): room sessions, commit relay and branch recovery"`
+- [x] **Étape 6 : `/security-review`.** Fait le 24/12/2026 : un défaut grave et plusieurs moindres, corrigés (voir les écarts ci-dessous).
+
+**Écarts à l'exécution (24/12/2026)**
+
+- `link_up`, `on_frame`, `on_tick` et `leave` rendent `Result<Outs, RoomError>` : un échec d'écriture doit remonter, après quoi le hub refuse tout (`Broken`). En plus : `renew`, `access(who, now)`, `room`, `into_room`.
+- L'accès d'une liaison est redéduit de l'état à chaque trame : celui donné à l'ouverture ne peut que refuser.
+- Changements hors des deux fichiers listés : dans `akiba-mls`, `check_winner` accepte aussi un membre seulement en retard (commits plus gardés) et `RoomGroup::{can_seal, opened_departure}` ; dans `akiba-core`, `Room::{take_branch, keep_departure, keep_own_departure}`, `RoomBook::{into_rooms, departure_bytes}`, la file d'un salon dans `Outbox` et de nouvelles erreurs.
+- Départ : la demande du partant est nécessaire pour lire le commit (RFC 9420). Elle part avant lui et reste gardée avec ses octets ; à défaut, le membre revient par commit externe. Sa note est vérifiée avant de l'ouvrir, car l'ouvrir retient les messages jusqu'au commit ; après 60 s sans commit, un renouvellement débloque.
+- Un membre retiré reçoit l'en-tête tronqué, puis les certificats, états et commits jusqu'à son retrait : c'est aussi ainsi que l'apprend celui qui était sur la branche perdante. Personne ne reçoit les états d'avant son arrivée.
+- Messages : 15 envois par 10 s et par liaison ; ceux en attente ne vont qu'à qui était membre à leur écriture (ou voit l'historique, pour les permanents). `Deliver` est aussi rendu pour ses propres messages.
+- Autres limites : 60 demandes par 10 s et par liaison, au plus 20 commits propres par 10 min (`TooFast`). En-tête répété toutes les 5 min.
+- Un changement refait après un retour attend qu'un autre membre ait ce retour : refait trop tôt, il donnait à la branche écartée le meilleur rang (test de scission instable, 2 échecs sur 4).
+- **Revue de sécurité : un commit rejoué laissait sa victime à l'ancienne époque.** Lire un commit consomme sa clé : présenté avant l'heure dans une autre trame (`Live`, `Leave`, `Commit` sous un autre certificat), il devenait illisible, et un exclu gardait sa victime en ligne avec les anciennes clés. Un redémarrage pendant la fenêtre faisait de même sans attaquant. Le type d'une trame est maintenant lu sans l'ouvrir (`frame_kind`, `akiba-mls`), un commit lu sous un certificat qui ne concorde pas est gardé pour le bon, et un commit illisible sous un certificat valide fait revenir par commit externe (`a_commit_replayed_in_any_frame_is_still_followed`, `a_restart_during_the_window_leaves_no_member_behind`).
+- Trois défauts moindres corrigés avec : un commit annoncé comme déjà appliqué ne passe plus devant un commit mieux classé de la fenêtre (un renouvellement propre non confirmé ne compte pas, sinon un membre isolé ne rattrapait jamais : `a_long_renewal_schedule_converges`) ; un membre retiré des deux côtés d'une scission ne reçoit rien après son retrait de la branche gagnante ; le commit de retour ne part pas vers qui a été retiré de cette branche.
+- Limites connues : un ajout perdu avec sa branche n'est pas refait (KeyPackage neuf : tâche 15) ; une scission de plus de 1024 certificats ou 256 états ne se répare pas ; la limite d'un changement de branche par 10 min est oubliée au redémarrage.
 
 ### Task 14: Rattrapage, historique, éphémère imposé, suppression
 
