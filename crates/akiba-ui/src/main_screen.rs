@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 
-use akiba_core::events::{Command, Event, PhraseText};
+use akiba_core::events::{Command, Event, PhraseText, Target};
 use akiba_core::phrase::Phrase;
 use akiba_messages::clock::Clock;
 use akiba_proto::identity::{Nick, PublicIdentity};
@@ -123,6 +123,12 @@ impl MainScreen {
             Event::Error(error) => self.phrase.failed(&error),
             // Of the Tor screen: see `bridge`.
             Event::TorProgress(_) | Event::Bridges(_) => {}
+            // Rooms are shown with plan 3, task 18.
+            Event::Rooms(_)
+            | Event::RoomsUnreadable(_)
+            | Event::RoomNotice { .. }
+            | Event::RoomInvited { .. }
+            | Event::RoomInviteOver(_) => {}
         }
     }
 
@@ -204,7 +210,11 @@ impl MainScreen {
             return Err("The message is too long.".into());
         }
         let mode = self.talk.room(room).mode;
-        self.command([Command::Send { to, mode, body }]);
+        self.command([Command::Send {
+            to: Target::Contact(to),
+            mode,
+            body,
+        }]);
         Ok(())
     }
 

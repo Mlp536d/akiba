@@ -19,12 +19,17 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
 
     /// Also when the list is full: the end of the exchange decides, once it knows
     /// whether the other person is a contact already.
-    pub(super) fn create_phrase(&mut self) -> Result<(), UserError> {
+    /// `room`: a room phrase, which only its owner and moderators may give.
+    pub(super) fn create_phrase(&mut self, room: Option<RoomId>) -> Result<(), UserError> {
+        if let Some(room) = &room {
+            self.phrase_room(room)?;
+        }
         let (wall, mono) = (self.local.clock.wall(), self.now());
         let (id, phrase) = self.invites.issue(wall, mono);
         let ttl = u64::try_from(PHRASE_TTL.as_millis()).unwrap_or(0);
         let new = NewPhrase {
             id,
+            room,
             text: PhraseText::new(phrase.canonical()),
             mono_end: mono + PHRASE_TTL,
             wall_end: Timestamp(wall.0.saturating_add(ttl)),
@@ -59,6 +64,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         }));
         let issued = Issued {
             keys,
+            room: new.room,
             mono_end: new.mono_end,
             wall_end: new.wall_end,
             service,
@@ -85,12 +91,20 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         }
         let (sealer, opener) = FrameKeys::issuer(issued.keys.handshake_key()).split();
         let card = self.new_card();
-        let side = Side::Issuer(IssuerHandshake::new(
+        let mut handshake = IssuerHandshake::new(
             &issued.keys,
             self.local.me(),
             self.local.profile.nick.clone(),
             card,
-        ));
+        );
+        if let Some(room) = &issued.room {
+            // Its rights are checked again when the invitation is made.
+            match self.phrase_room(room) {
+                Ok(name) => handshake = handshake.for_room(name),
+                Err(_) => return,
+            }
+        }
+        let side = Side::Issuer(handshake);
         let service = issued.service.clone();
         let deadline = self.now() + AUTH_TIMEOUT;
         let (id, link) = self.connect(stream, Some(service));
@@ -347,14 +361,27 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         };
         if let Some(Step::Done(new)) = event {
             let contact = new.identity;
+            let shown = new.room.clone();
+            let issued_room = exchange
+                .invite
+                .and_then(|invite| self.issued.get(&invite))
+                .and_then(|issued| issued.room);
+            let joiner = matches!(exchange.side, Side::Joiner(_));
             // Kept here before the other side is told it can keep us. A full list
             // refuses only someone new.
             match self.add_contact(*new) {
                 Ok(view) => {
+                    // Before the session opens: its invitation may come at once.
+                    if joiner {
+                        self.phrase_room_done(contact, shown.clone());
+                    }
                     let sent = send_sealed(&link, &mut exchange.sealer, &send);
                     self.exchange_over(&exchange, ExchangeOutcome::Added(view));
                     if sent {
                         self.go_on_as_session(connection, link, exchange, contact);
+                    }
+                    if let (Some(room), Some(_)) = (issued_room, shown) {
+                        self.invite_by_phrase(room, contact);
                     }
                 }
                 // Closed without a word, as if the connection were lost: a reason

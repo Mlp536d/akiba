@@ -4,7 +4,8 @@ use std::{cell::RefCell, rc::Rc, time::Duration};
 
 use akiba_core::Connection;
 use akiba_core::events::{
-    Command, ContactView, Event, ExchangeId, ExchangeOutcome, MessageState, MessageView, UserError,
+    Command, ContactView, Event, ExchangeId, ExchangeOutcome, MessageState, MessageView, Target,
+    UserError,
 };
 use akiba_core::handshake::InviteId;
 use akiba_core::phrase::VerificationCode;
@@ -1164,7 +1165,7 @@ fn pending_message_explains_the_delivery_limit() {
     main.say("are you there?");
     match main.commands().as_slice() {
         [Command::Send { to, mode, body }] => {
-            assert_eq!(*to, main.people[0].id);
+            assert_eq!(*to, Target::Contact(main.people[0].id));
             assert_eq!(*mode, MessageMode::Ephemeral);
             assert_eq!(*body, Body::Text("are you there?".into()));
         }
@@ -1313,7 +1314,7 @@ fn duplicate_nicks_show_fingerprints() {
     assert!(main.notice().contains(&format!("lina#{}", key(0))));
     main.say(&format!("/msg lina#{} hi", &key(1)[..6]));
     match main.commands().as_slice() {
-        [Command::Send { to, .. }] => assert_eq!(*to, main.people[1].id),
+        [Command::Send { to, .. }] => assert_eq!(*to, Target::Contact(main.people[1].id)),
         other => panic!("{other:?}"),
     }
 }
@@ -1351,7 +1352,7 @@ fn a_look_alike_contact_shows_its_key_in_the_left_column() {
     );
     main.say(&format!("/msg cop#{} hi", &key(0)[..6]));
     match main.commands().as_slice() {
-        [Command::Send { to, .. }] => assert_eq!(*to, main.people[0].id),
+        [Command::Send { to, .. }] => assert_eq!(*to, Target::Contact(main.people[0].id)),
         other => panic!("{other:?}"),
     }
 
@@ -1603,7 +1604,7 @@ fn each_conversation_keeps_its_mode() {
     main.say("/msg lina hi");
     match main.commands().as_slice() {
         [Command::Send { to, mode, .. }] => {
-            assert_eq!(*to, main.people[0].id);
+            assert_eq!(*to, Target::Contact(main.people[0].id));
             assert_eq!(*mode, MessageMode::Permanent);
         }
         other => panic!("{other:?}"),

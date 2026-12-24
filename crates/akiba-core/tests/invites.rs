@@ -504,6 +504,7 @@ impl Bench {
             .unwrap()
             .waiting()
             .into_iter()
+            .map(|(id, from, name, _)| (id, from, name))
             .collect();
         if let Some(room) = RoomBook::load(store).unwrap().into_rooms().pop() {
             node.hub = Some(RoomHub::open(room));

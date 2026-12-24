@@ -399,12 +399,12 @@ impl Invites {
     }
 
     /// The invitations to show to the person, at a start.
-    pub fn waiting(&self) -> Vec<(RoomInviteId, PublicIdentity, RoomName)> {
+    pub fn waiting(&self) -> Vec<(RoomInviteId, PublicIdentity, RoomName, u16)> {
         self.record
             .received
             .iter()
             .filter(|r| matches!(r.step, ReceivedStep::Asked))
-            .map(|r| (r.id, r.from, r.name.clone()))
+            .map(|r| (r.id, r.from, r.name.clone(), r.members))
             .collect()
     }
 

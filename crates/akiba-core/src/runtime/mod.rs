@@ -7,6 +7,7 @@
 
 mod contacts;
 mod phrases;
+mod rooms;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
@@ -44,16 +45,19 @@ use tracing::{debug, info, warn};
 use crate::contacts::{ContactBook, OnionKeys};
 use crate::events::{
     Command, ContactView, Event, ExchangeId, ExchangeOutcome, MessageState, MessageView,
-    PhraseText, UserError,
+    PhraseText, Target, UserError,
 };
 use crate::framing::{FrameCryptoError, FrameKeys, FrameOpener, FrameSealer};
 use crate::handshake::{
     Event as Step, HandshakeError, InviteId, IssuerHandshake, JoinerHandshake, MyCard, NewContact,
     Outcome, PhraseInvites,
 };
+use crate::invites::Invites;
 use crate::link::{Link, Task};
 use crate::outbox::Outbox;
 use crate::phrase::{PHRASE_KDF, PHRASE_TTL, Phrase, PhraseKeys};
+use crate::room_link::{RoomClientAuth, RoomLink, RoomServerAuth};
+use crate::rooms::RoomBook;
 use crate::session::{
     Admission, AuthStep, ClientAuth, DmSession, Env, RATE_PERIOD, ServerAuth, SessionError,
     SessionOut, SessionRegistry,
@@ -83,7 +87,8 @@ const PONG_WITHIN: Duration = Duration::from_secs(30);
 /// after an exchange or a lost session; otherwise.
 const CALL_SOON: Duration = Duration::from_secs(2 * 60);
 const CALL_LATE: Duration = Duration::from_secs(10 * 60);
-const MAX_CALLS: usize = 4;
+/// Calls at a time, to contacts and to the members of the rooms.
+const MAX_CALLS: usize = 8;
 /// Incoming connections that have not proven who they are, on the private
 /// service and on each phrase's.
 const MAX_CALLERS: usize = 64;
@@ -183,6 +188,8 @@ impl OpenProfile {
         } = self;
         let book = ContactBook::load(&store)?;
         finish_erases(&store, &book, clock.wall())?;
+        let rooms = RoomBook::load(&store)?;
+        let room_invites = Invites::load(&store)?;
         let keys = OnionKeys::load_or_create(&store)?;
         let own = keys.service.address();
         let probe = keys.probe.public();
@@ -232,12 +239,20 @@ impl OpenProfile {
             invites: PhraseInvites::new(),
             issued: HashMap::new(),
             joining: None,
+            rooms: Vec::new(),
+            unreadable: Vec::new(),
+            room_invites,
+            room_registry: SessionRegistry::new(),
+            room_clocks: HashSet::new(),
+            room_arrivals: HashMap::new(),
+            joining_services: HashMap::new(),
             writers: JoinSet::new(),
             inbox,
             out: VecDeque::from([Event::Bridges(bridges)]),
             _helpers: helpers,
         };
         core.sync_access();
+        core.open_rooms(rooms);
         core.show_everything();
         let (commands, received) = mpsc::channel(CHANNEL);
         let (sender, events) = mpsc::channel(CHANNEL);
@@ -258,6 +273,11 @@ enum Inbox<S> {
     Joined(ExchangeId, Result<S, ConnectError>),
     /// The end of the call with this number.
     Called(PublicIdentity, u64, Result<S, ConnectError>),
+    /// Someone reached the service of this room.
+    RoomCaller(RoomId, S),
+    RoomServiceDown(RoomId),
+    /// The end of the call to this member of the room.
+    RoomCalled(RoomId, PublicIdentity, u64, Result<S, ConnectError>),
 }
 
 type Sender<T> = mpsc::Sender<Inbox<<T as Transport>::Stream>>;
@@ -471,6 +491,11 @@ enum Stage {
     Outgoing(Box<ClientAuth>, PublicIdentity),
     Session(PublicIdentity),
     Exchange(Box<Exchange>),
+    /// Someone reached the service of a room.
+    RoomIncoming(RoomId, RoomServerAuth),
+    /// This side reached a member's service for a room.
+    RoomOutgoing(RoomId, Box<RoomClientAuth>, PublicIdentity),
+    RoomLinked(RoomId, PublicIdentity, Box<RoomLink>),
 }
 
 /// A phrase exchange, on either side.
@@ -512,6 +537,8 @@ fn send_close(link: &Link) {
 /// A phrase whose keys are being derived.
 struct NewPhrase {
     id: InviteId,
+    /// A room phrase: the room it also brings into.
+    room: Option<RoomId>,
     text: PhraseText,
     /// Whichever comes first, as for [`PhraseInvites`].
     mono_end: Duration,
@@ -521,6 +548,7 @@ struct NewPhrase {
 /// A phrase that can be used, or whose exchange is running.
 struct Issued {
     keys: PhraseKeys,
+    room: Option<RoomId>,
     mono_end: Duration,
     wall_end: Timestamp,
     /// Accepts on the temporary service, and stops it when dropped.
@@ -582,6 +610,18 @@ struct Core<T: Transport, C: Clock + Clone> {
     invites: PhraseInvites,
     issued: HashMap<InviteId, Issued>,
     joining: Option<Joining>,
+    rooms: Vec<rooms::RoomRun>,
+    /// Rooms of the profile that do not read back, left as they are.
+    unreadable: Vec<RoomId>,
+    room_invites: Invites,
+    /// One link per room and member.
+    room_registry: SessionRegistry<(RoomId, PublicIdentity)>,
+    /// Members whose clock was already said to differ.
+    room_clocks: HashSet<(RoomId, PublicIdentity)>,
+    /// When each member last opened a link to a room, as for the contacts.
+    room_arrivals: HashMap<(RoomId, PublicIdentity), Duration>,
+    /// Services of the rooms being joined.
+    joining_services: HashMap<RoomId, rooms::RoomService>,
     writers: JoinSet<()>,
     inbox: Sender<T>,
     /// Events the interface has not taken yet.
@@ -654,17 +694,31 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
 
     fn on_command(&mut self, command: Command) -> Result<(), UserError> {
         match command {
-            // No room is kept here yet (plan 3, task 16): none can be invited into.
-            Command::CreatePhrase { room: Some(_) } => return Err(UserError::NotInRoom),
-            Command::CreatePhrase { room: None } => self.create_phrase()?,
+            Command::CreatePhrase { room } => self.create_phrase(room)?,
             Command::CancelPhrase(id) => self.cancel_phrase(id),
             Command::JoinWithPhrase(text) => self.join(&text)?,
             Command::CancelJoin => self.cancel_join(),
             Command::ConfirmCode(id) => self.answer(id, true),
             Command::RejectCode(id) => self.answer(id, false),
-            Command::Send { to, mode, body } => self.send_message(to, mode, body)?,
+            Command::Send {
+                to: Target::Contact(to),
+                mode,
+                body,
+            } => self.send_message(to, mode, body)?,
+            Command::Send {
+                to: Target::Room(room),
+                mode,
+                body,
+            } => self.send_to_room(room, mode, body)?,
+            Command::CreateRoom(name) => self.create_room(name)?,
+            Command::Invite { room, who } => self.invite(room, who)?,
+            Command::AnswerInvite { id, accept } => self.answer_invite(id, accept)?,
+            Command::ChangeRoom { room, op } => self.change_room(room, op)?,
+            Command::LeaveRoom(room) => self.leave_room(room)?,
+            Command::ForgetRoom(room) => self.forget_room(room)?,
             Command::SetNick(nick) => {
                 self.local.profile.set_nick(&self.local.store, nick)?;
+                self.nick_to_rooms();
                 self.show_nick();
             }
             Command::RenameContact(id, name) => {
@@ -678,10 +732,17 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
                 let contact = self.contact_of(&room)?;
                 self.erase_conversation(&contact)?;
             }
+            Command::DeleteMessage { room, key } if self.is_room(&room) => {
+                self.delete_in_room(room, key)?;
+            }
             Command::DeleteMessage { room, key } => self.delete_message(room, key)?,
             Command::ReadOlder { room } => {
-                let contact = self.contact_of(&room)?;
-                let (messages, more) = self.local.older(&contact, room)?;
+                let (messages, more) = if self.is_room(&room) {
+                    self.local.room_older(room)?
+                } else {
+                    let contact = self.contact_of(&room)?;
+                    self.local.older(&contact, room)?
+                };
                 self.out.push_back(Event::History {
                     room,
                     messages,
@@ -712,6 +773,11 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
             Inbox::JoinKeys(id, keys) => self.on_join_keys(id, keys),
             Inbox::Joined(id, stream) => self.on_joined(id, stream),
             Inbox::Called(contact, call, stream) => self.on_called(contact, call, stream),
+            Inbox::RoomCaller(room, stream) => self.on_room_caller(room, stream),
+            Inbox::RoomServiceDown(room) => self.on_room_service_down(room),
+            Inbox::RoomCalled(room, who, call, stream) => {
+                self.on_room_called(room, who, call, stream);
+            }
         }
     }
 
@@ -747,6 +813,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
                 self.with_session(&contact, |session, env| session.on_tick(env));
             }
         }
+        self.tick_rooms();
         self.place_calls(now);
     }
 
@@ -899,6 +966,15 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
                     self.exchange_over(&exchange, outcome);
                 }
             },
+            Stage::RoomIncoming(room, auth) => {
+                self.on_room_incoming(id, link, deadline, room, auth, frame);
+            }
+            Stage::RoomOutgoing(room, auth, who) => {
+                self.on_room_outgoing(id, link, deadline, room, auth, who, frame);
+            }
+            Stage::RoomLinked(room, who, room_link) => {
+                self.on_room_frame(id, link, deadline, room, who, room_link, frame);
+            }
         }
     }
 
@@ -911,6 +987,9 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
             Stage::Outgoing(_, contact) => self.call_ended(contact),
             Stage::Exchange(exchange) => {
                 self.abort(&connection.link, exchange, AbortReason::Expired);
+            }
+            stage @ (Stage::RoomIncoming(..) | Stage::RoomOutgoing(..) | Stage::RoomLinked(..)) => {
+                self.on_room_deadline(stage)
             }
         }
     }

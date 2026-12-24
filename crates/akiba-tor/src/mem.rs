@@ -20,6 +20,8 @@ const STREAM_BUFFER: usize = 64 * 1024;
 
 struct Entry {
     id: u64,
+    /// The node that launched it.
+    owner: u64,
     incoming: mpsc::UnboundedSender<DuplexStream>,
     authorized: Option<Vec<ClientAuthPublic>>,
 }
@@ -31,7 +33,10 @@ struct Net {
     hanging: HashSet<OnionAddress>,
     attempts: HashMap<OnionAddress, Vec<IsolationToken>>,
     authorized_sizes: HashMap<OnionAddress, Vec<Option<usize>>>,
+    /// Pairs of nodes that cannot reach each other's services, lower first.
+    apart: HashSet<(u64, u64)>,
     next_id: u64,
+    next_node: u64,
 }
 
 impl Net {
@@ -59,8 +64,14 @@ impl MemNetwork {
 
     /// A new node on the network, with its own client keys; its clones share them.
     pub fn transport(&self) -> MemTransport {
+        let node = {
+            let mut net = lock(&self.net);
+            net.next_node += 1;
+            net.next_node
+        };
         MemTransport {
             net: self.net.clone(),
+            node,
             keys: Arc::default(),
             progress: Arc::new(watch::Sender::new(BootstrapProgress {
                 percent: 100,
@@ -77,6 +88,18 @@ impl MemNetwork {
             net.down.insert(*address);
         } else {
             net.down.remove(address);
+        }
+    }
+
+    /// While apart, neither node reaches a service the other launched
+    /// (`NotFound`). Connections already made stay.
+    pub fn set_apart(&self, a: &MemTransport, b: &MemTransport, apart: bool) {
+        let pair = (a.node.min(b.node), a.node.max(b.node));
+        let mut net = lock(&self.net);
+        if apart {
+            net.apart.insert(pair);
+        } else {
+            net.apart.remove(&pair);
         }
     }
 
@@ -113,6 +136,7 @@ impl MemNetwork {
 #[derive(Clone)]
 pub struct MemTransport {
     net: Arc<Mutex<Net>>,
+    node: u64,
     /// Public part of the key this node presents to each restricted service.
     keys: Arc<Mutex<HashMap<OnionAddress, ClientAuthPublic>>>,
     progress: Arc<watch::Sender<BootstrapProgress>>,
@@ -161,6 +185,10 @@ impl MemTransport {
         let Some(entry) = net.services.get(to) else {
             return Attempt::Done(Err(ConnectError::NotFound));
         };
+        let pair = (self.node.min(entry.owner), self.node.max(entry.owner));
+        if net.apart.contains(&pair) {
+            return Attempt::Done(Err(ConnectError::NotFound));
+        }
         if let Some(authorized) = &entry.authorized {
             let key = lock(&self.keys).get(to).copied();
             if !key.is_some_and(|key| authorized.contains(&key)) {
@@ -224,6 +252,7 @@ impl Transport for MemTransport {
             address,
             Entry {
                 id,
+                owner: self.node,
                 incoming,
                 authorized: authorized.map(<[_]>::to_vec),
             },

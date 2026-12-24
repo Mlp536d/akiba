@@ -1,0 +1,1213 @@
+//! Private rooms: one onion service per room, links to every other member
+//! online, the session of each room, and the invitations, which travel in the
+//! conversations with the contacts.
+//!
+//! A room is never named in the logs, nor its members, its address or what is
+//! written in it.
+
+use akiba_mls::branch::Chain;
+use akiba_mls::room::RoomGroup;
+use akiba_proto::chain::JoinInfo;
+use akiba_proto::room::{OpRefusal, Role, RoomName, RoomOp, RoomState};
+use akiba_proto::room_link::RoomBody;
+use akiba_proto::session::{DmPayload, RoomInviteId};
+use akiba_tor::AuthorizedClients;
+
+use super::*;
+use crate::events::{RoomMember, RoomView};
+use crate::invites::{InviteEnv, InviteError, InviteOut, may_invite};
+use crate::room_link::{Access, RoomAuthStep, RoomClientAuth, RoomLink, RoomServerAuth};
+use crate::room_session::{Outs, RoomHub, RoomOut};
+use crate::rooms::{Room, RoomBook, RoomError, RoomKeys, RoomStatus};
+
+/// Calls to a member: after a failed one, then once 3 have failed, for
+/// [`ROOM_BURST`] after an entry or a lost link; past it.
+const ROOM_RETRY: [Duration; 3] = [
+    Duration::from_secs(15),
+    Duration::from_secs(30),
+    Duration::from_secs(60),
+];
+const ROOM_SOON: Duration = Duration::from_secs(2 * 60);
+const ROOM_LATE: Duration = Duration::from_secs(10 * 60);
+const ROOM_BURST: Duration = Duration::from_secs(10 * 60);
+/// One attempt per call: the pauses above are the retries.
+const ROOM_CALL: RetryPolicy = RetryPolicy {
+    attempt_timeout: Duration::from_secs(20),
+    first_pause: Duration::from_secs(20),
+    max_pause: Duration::from_secs(20),
+    deadline: Duration::from_secs(20),
+};
+/// Callers of one room's service that have not proven who they are.
+const MAX_ROOM_CALLERS: usize = 16;
+
+/// Accepts on a room's service, and gives it who may call: stops it when
+/// dropped.
+pub(super) struct RoomService {
+    control: mpsc::UnboundedSender<Vec<ClientAuthPublic>>,
+    _task: Task,
+}
+
+#[derive(Default)]
+pub(super) struct RoomCall {
+    /// End of the last attempt or link.
+    ended: Option<Duration>,
+    /// Attempts failed in a row.
+    failures: usize,
+    soon_until: Duration,
+    running: Option<(u64, Task)>,
+}
+
+impl RoomCall {
+    fn fresh(now: Duration) -> RoomCall {
+        RoomCall {
+            soon_until: now + ROOM_BURST,
+            ..RoomCall::default()
+        }
+    }
+
+    /// When to call again, if ever called.
+    fn turn(&self, now: Duration) -> Option<Duration> {
+        let pause = match ROOM_RETRY.get(self.failures.saturating_sub(1)) {
+            Some(pause) => *pause,
+            None if now < self.soon_until => ROOM_SOON,
+            None => ROOM_LATE,
+        };
+        self.ended.map(|ended| ended + pause)
+    }
+}
+
+/// One room and what runs for it.
+pub(super) struct RoomRun {
+    hub: RoomHub,
+    /// `None` while out of the room, or while it must be launched again.
+    service: Option<RoomService>,
+    service_retry: Duration,
+    /// Addresses given a client key, taken back once they leave the room.
+    keyed: HashSet<OnionAddress>,
+    calls: HashMap<PublicIdentity, RoomCall>,
+    /// Linked members: the connection, and when it was linked.
+    links: HashMap<PublicIdentity, (u64, Duration)>,
+}
+
+impl RoomRun {
+    fn id(&self) -> RoomId {
+        self.hub.room().id
+    }
+
+    fn active(&self) -> bool {
+        let room = self.hub.room();
+        room.group.is_member() && matches!(room.status, RoomStatus::Active | RoomStatus::Leaving)
+    }
+}
+
+/// A call due: when its turn came, and whom.
+pub(super) enum Due {
+    Contact(PublicIdentity, OnionAddress),
+    Room(RoomId, PublicIdentity, OnionAddress),
+}
+
+/// What the invitations work with.
+fn invite_env<C: Clock + Clone>(local: &Local<C>) -> InviteEnv<'_> {
+    InviteEnv {
+        me: &local.profile.identity,
+        nick: &local.profile.nick,
+        store: &local.store,
+        now: local.clock.wall(),
+    }
+}
+
+fn nick_in(room: &Room, who: &PublicIdentity) -> Option<Nick> {
+    let cards = room.group.cards();
+    cards
+        .into_iter()
+        .find(|(w, _)| w == who)
+        .map(|(_, card)| card.nick)
+}
+
+/// A refusal of the rules, as the person is told.
+fn refused(state: &RoomState, op: &RoomOp, refusal: OpRefusal) -> UserError {
+    match (refusal, op) {
+        (OpRefusal::Banned, RoomOp::Add { who, .. }) => state
+            .bans
+            .iter()
+            .find(|ban| ban.who == *who)
+            .map_or(UserError::RoomRight, |ban| UserError::BannedHere {
+                nick: ban.nick.clone(),
+            }),
+        (refusal, _) => refusal.into(),
+    }
+}
+
+impl<C: Clock + Clone> Local<C> {
+    /// What a room session works with: a room's own space limits.
+    pub(super) fn room_env(&mut self) -> Env<'_, C> {
+        Env {
+            me: &self.profile.identity,
+            store: &self.store,
+            ephemeral: &mut self.ephemeral,
+            outbox: &mut self.outbox,
+            clock: &self.clock,
+            quota: Quota::ROOM,
+        }
+    }
+
+    /// The messages of `entries`, deletions left out; the oldest is noted. Own
+    /// ones read back are shown delivered: the room keeps no list of them.
+    fn room_logged(&mut self, room: RoomId, entries: &[StoredEntry]) -> Vec<MessageView> {
+        if let Some(first) = entries.first() {
+            self.oldest.insert(room, seq(first));
+        }
+        let me = self.me();
+        entries
+            .iter()
+            .filter_map(|entry| match entry {
+                StoredEntry::Message { message, .. } => Some(view(message, own(&me, message))),
+                StoredEntry::Deleted { .. } => None,
+            })
+            .collect()
+    }
+
+    /// The end of the room's log, then its ephemeral messages; and whether older
+    /// ones are left.
+    pub(super) fn room_conversation(
+        &mut self,
+        room: RoomId,
+    ) -> Result<(Vec<MessageView>, bool), UserError> {
+        self.oldest.remove(&room);
+        let (entries, more) = PermanentLog::new(&self.store).read_before(&room, None, HISTORY)?;
+        let mut messages = self.room_logged(room, &entries);
+        let me = self.me();
+        let ephemeral = self.ephemeral.messages(&room).into_iter();
+        messages.extend(ephemeral.map(|message| view(message, own(&me, message))));
+        Ok((messages, more))
+    }
+
+    pub(super) fn room_older(
+        &mut self,
+        room: RoomId,
+    ) -> Result<(Vec<MessageView>, bool), UserError> {
+        let before = self.oldest.get(&room).copied();
+        let (entries, more) = PermanentLog::new(&self.store).read_before(&room, before, HISTORY)?;
+        Ok((self.room_logged(room, &entries), more))
+    }
+}
+
+fn own(me: &PublicIdentity, message: &SignedMessage) -> MessageState {
+    if message.message.author == *me {
+        MessageState::Delivered
+    } else {
+        MessageState::Received
+    }
+}
+
+impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
+    // Rooms and their services.
+
+    /// At the start: the rooms of the profile, and the invitations waiting.
+    pub(super) fn open_rooms(&mut self, book: RoomBook) {
+        self.unreadable = book.unreadable().to_vec();
+        for room in book.into_rooms() {
+            self.add_run(room, None);
+        }
+        self.sync_joining();
+    }
+
+    fn run_index(&self, room: &RoomId) -> Option<usize> {
+        self.rooms.iter().position(|r| r.id() == *room)
+    }
+
+    pub(super) fn is_room(&self, room: &RoomId) -> bool {
+        self.run_index(room).is_some()
+    }
+
+    fn add_run(&mut self, room: Room, service: Option<RoomService>) {
+        let id = room.id;
+        let mut hub = RoomHub::open(room);
+        hub.set_nick(self.local.profile.nick.clone());
+        self.rooms.push(RoomRun {
+            hub,
+            service,
+            service_retry: Duration::ZERO,
+            keyed: HashSet::new(),
+            calls: HashMap::new(),
+            links: HashMap::new(),
+        });
+        let now = self.now();
+        if let Some(run) = self.rooms.last_mut() {
+            for (who, _) in run.hub.room().addresses() {
+                run.calls.insert(who, RoomCall::fresh(now));
+            }
+        }
+        self.sync_room(&id);
+    }
+
+    fn launch_room_service(
+        &self,
+        room: RoomId,
+        identity: &OnionIdentity,
+        clients: &[ClientAuthPublic],
+    ) -> Result<RoomService, UserError> {
+        let mut service = self.transport.launch(identity, Some(clients))?;
+        let (control, mut orders) = mpsc::unbounded_channel::<Vec<ClientAuthPublic>>();
+        let inbox = self.inbox.clone();
+        let task = Task::spawn(async move {
+            loop {
+                tokio::select! {
+                    stream = service.accept() => match stream {
+                        Some(stream) => {
+                            if inbox.send(Inbox::RoomCaller(room, stream)).await.is_err() {
+                                return;
+                            }
+                        }
+                        None => {
+                            let _ = inbox.send(Inbox::RoomServiceDown(room)).await;
+                            return;
+                        }
+                    },
+                    keys = orders.recv() => match keys {
+                        Some(keys) => {
+                            if service.set_authorized(Some(&keys)).is_err() {
+                                let _ = inbox.send(Inbox::RoomServiceDown(room)).await;
+                                return;
+                            }
+                        }
+                        None => return,
+                    },
+                }
+            }
+        });
+        Ok(RoomService {
+            control,
+            _task: task,
+        })
+    }
+
+    /// Gives the room's service who may call, and the transport the keys to call
+    /// the others with; hangs up whoever may no longer be linked. Out of the room,
+    /// its service stops.
+    fn sync_room(&mut self, room: &RoomId) {
+        let Some(i) = self.run_index(room) else {
+            return;
+        };
+        let (wall, now) = (self.local.clock.wall(), self.now());
+        let active = self.rooms[i].active();
+        let mut keyed = HashSet::new();
+        if active {
+            for (address, key) in self.rooms[i].hub.room().client_keys() {
+                if self.transport.set_client_key(&address, Some(key)).is_err() {
+                    warn!("a room client key could not be set");
+                }
+                keyed.insert(address);
+            }
+        }
+        let run = &mut self.rooms[i];
+        for gone in run.keyed.difference(&keyed) {
+            if self.transport.set_client_key(gone, None).is_err() {
+                warn!("a room client key could not be removed");
+            }
+        }
+        run.keyed = keyed;
+        let unwelcome: Vec<PublicIdentity> = run
+            .links
+            .keys()
+            .filter(|who| !active || run.hub.access(who, wall) != Access::Member)
+            .copied()
+            .collect();
+        if !active {
+            run.service = None;
+        } else {
+            let clients = run.hub.room().authorized(wall).keys();
+            let stopped = run
+                .service
+                .as_ref()
+                .is_some_and(|service| service.control.send(clients.clone()).is_err());
+            if stopped {
+                run.service = None;
+            }
+            if run.service.is_none() && now >= run.service_retry {
+                run.service_retry = now + SERVICE_RETRY;
+                let identity = &self.rooms[i].hub.room().keys.service;
+                match self.launch_room_service(*room, identity, &clients) {
+                    Ok(service) => self.rooms[i].service = Some(service),
+                    Err(e) => self.out.push_back(Event::Error(e)),
+                }
+            }
+        }
+        for who in unwelcome {
+            debug!("room link closed: no longer a member");
+            self.room_link_over(*room, &who, None);
+        }
+    }
+
+    pub(super) fn on_room_service_down(&mut self, room: RoomId) {
+        if let Some(run) = self.rooms.iter_mut().find(|r| r.id() == room) {
+            warn!("a room service stopped");
+            run.service = None;
+            run.service_retry = self.local.clock.mono() + SERVICE_RETRY;
+        } else {
+            self.joining_services.remove(&room);
+        }
+    }
+
+    /// The services of the rooms being joined, so that they are published by the
+    /// time the room is entered; those no longer joined stop.
+    fn sync_joining(&mut self) {
+        let joining = self.room_invites.joining();
+        self.joining_services
+            .retain(|room, _| joining.iter().any(|(r, _)| r == room));
+        for (room, keys) in joining {
+            if self.joining_services.contains_key(&room) || self.is_room_active(&room) {
+                continue;
+            }
+            let clients = AuthorizedClients::new(keys.probe.public()).keys();
+            match self.launch_room_service(room, &keys.service, &clients) {
+                Ok(service) => {
+                    self.joining_services.insert(room, service);
+                }
+                Err(e) => self.out.push_back(Event::Error(e)),
+            }
+        }
+    }
+
+    fn is_room_active(&self, room: &RoomId) -> bool {
+        self.run_index(room).is_some_and(|i| self.rooms[i].active())
+    }
+
+    // The sessions of the rooms.
+
+    /// Runs `f` on the hub of `room`, then carries out what it returns.
+    fn with_hub_raw(
+        &mut self,
+        room: RoomId,
+        f: impl FnOnce(&mut RoomHub, &mut Env<'_, C>) -> Result<Outs, RoomError>,
+    ) -> Result<(), RoomError> {
+        let Some(i) = self.run_index(&room) else {
+            return Err(RoomError::NotMember);
+        };
+        let outs = {
+            let mut env = self.local.room_env();
+            f(&mut self.rooms[i].hub, &mut env)?
+        };
+        self.carry_room(room, outs);
+        Ok(())
+    }
+
+    fn with_hub(
+        &mut self,
+        room: RoomId,
+        f: impl FnOnce(&mut RoomHub, &mut Env<'_, C>) -> Result<Outs, RoomError>,
+    ) -> Result<(), UserError> {
+        self.with_hub_raw(room, f).map_err(UserError::from)
+    }
+
+    /// For what the network or the clock started: nobody waits for an answer.
+    fn hub_background(
+        &mut self,
+        room: RoomId,
+        f: impl FnOnce(&mut RoomHub, &mut Env<'_, C>) -> Result<Outs, RoomError>,
+    ) {
+        if let Err(e) = self.with_hub_raw(room, f) {
+            warn!("room session failed: {e}");
+            if matches!(e, RoomError::Store(_) | RoomError::Damaged) {
+                self.out.push_back(Event::Error(e.into()));
+            }
+        }
+    }
+
+    fn carry_room(&mut self, room: RoomId, outs: Outs) {
+        let mut changed = false;
+        let mut access = false;
+        let mut invites = Vec::new();
+        for out in outs {
+            match out {
+                RoomOut::Send { to, body } => self.room_send(room, to, &body),
+                RoomOut::Hangup { to, .. } => {
+                    debug!("room link closed by its session");
+                    self.room_link_over(room, &to, None);
+                }
+                RoomOut::Deliver(message) => {
+                    let me = self.local.me();
+                    let state = if message.message.author == me {
+                        MessageState::Pending
+                    } else {
+                        MessageState::Received
+                    };
+                    self.show_message(view(&message, state));
+                }
+                RoomOut::Delivered(key) => self.out.push_back(Event::Delivered(key)),
+                RoomOut::Changed(notice) => {
+                    if let Some(notice) = notice {
+                        let at = self.local.clock.wall();
+                        self.out.push_back(Event::RoomNotice { room, at, notice });
+                    }
+                    changed = true;
+                }
+                RoomOut::Joined { who, info } => {
+                    invites.extend(self.on_joined_room(room, who, &info));
+                }
+                RoomOut::MeRemoved { .. } | RoomOut::AccessChanged => {
+                    changed = true;
+                    access = true;
+                }
+                RoomOut::BranchChanged => {
+                    info!("room branch changed");
+                    changed = true;
+                }
+                RoomOut::AddLost { who, by_phrase } => {
+                    let Some(i) = self.run_index(&room) else {
+                        continue;
+                    };
+                    let env = invite_env(&self.local);
+                    let hub_room = self.rooms[i].hub.room();
+                    match self.room_invites.add_lost(&env, hub_room, who, by_phrase) {
+                        Ok(more) => invites.extend(more),
+                        Err(e) => self.out.push_back(Event::Error(e.into())),
+                    }
+                }
+                RoomOut::Lost => {
+                    changed = true;
+                    access = true;
+                    let Some(i) = self.run_index(&room) else {
+                        continue;
+                    };
+                    let env = invite_env(&self.local);
+                    let hub_room = self.rooms[i].hub.room();
+                    match self.room_invites.room_lost(&env, hub_room) {
+                        Ok(more) => invites.extend(more),
+                        Err(e) => self.out.push_back(Event::Error(e.into())),
+                    }
+                }
+                RoomOut::StorageFull => {
+                    self.out.push_back(Event::StorageFull {
+                        room,
+                        theirs: false,
+                    });
+                }
+                RoomOut::Deleted(key) => self.out.push_back(Event::Deleted { room, key }),
+                RoomOut::ClockDiffers { who } => self.show_room_clock(room, who),
+            }
+        }
+        if access {
+            self.sync_room(&room);
+        }
+        if changed {
+            self.show_rooms();
+        }
+        self.carry_invites(invites);
+    }
+
+    fn on_joined_room(
+        &mut self,
+        room: RoomId,
+        who: PublicIdentity,
+        info: &JoinInfo,
+    ) -> Vec<InviteOut> {
+        let env = invite_env(&self.local);
+        match self.room_invites.joined(&env, room, who, info) {
+            Ok(out) => out,
+            Err(e) => {
+                self.out.push_back(Event::Error(e.into()));
+                Vec::new()
+            }
+        }
+    }
+
+    /// Once per member of a room and launch.
+    fn show_room_clock(&mut self, room: RoomId, who: PublicIdentity) {
+        let Some(i) = self.run_index(&room) else {
+            return;
+        };
+        if let Some(name) = nick_in(self.rooms[i].hub.room(), &who)
+            && self.room_clocks.insert((room, who))
+        {
+            self.out
+                .push_back(Event::Error(UserError::ClockDiffers { name }));
+        }
+    }
+
+    /// Over the link to `to`, if there is one; a body that does not leave ends it.
+    fn room_send(&mut self, room: RoomId, to: PublicIdentity, body: &RoomBody) {
+        let Some(i) = self.run_index(&room) else {
+            return;
+        };
+        let Some((connection, _)) = self.rooms[i].links.get(&to).copied() else {
+            return;
+        };
+        let sent = match self.connections.get_mut(&connection) {
+            Some(Connection {
+                link,
+                stage: Stage::RoomLinked(_, _, room_link),
+                ..
+            }) => room_link
+                .seal(body)
+                .is_ok_and(|frames| frames.into_iter().all(|frame| link.send(frame))),
+            _ => false,
+        };
+        if !sent {
+            debug!("room link lost while sending");
+            self.room_link_over(room, &to, Some(connection));
+        }
+    }
+
+    /// The link to `who` is over; `connection`: only if it is that one.
+    fn room_link_over(&mut self, room: RoomId, who: &PublicIdentity, connection: Option<u64>) {
+        let Some(i) = self.run_index(&room) else {
+            return;
+        };
+        let run = &mut self.rooms[i];
+        let Some((current, _)) = run.links.get(who).copied() else {
+            return;
+        };
+        if connection.is_some_and(|c| c != current) {
+            return;
+        }
+        run.links.remove(who);
+        run.hub.link_down(who);
+        let now = self.local.clock.mono();
+        let call = run.calls.entry(*who).or_default();
+        call.ended = Some(now);
+        call.failures = 0;
+        call.soon_until = now + ROOM_BURST;
+        self.connections.remove(&current);
+        self.room_registry.release(&(room, *who));
+        info!("room link down");
+        self.show_rooms();
+    }
+
+    pub(super) fn tick_rooms(&mut self) {
+        let now = self.now();
+        let ids: Vec<RoomId> = self.rooms.iter().map(RoomRun::id).collect();
+        for room in ids {
+            self.hub_background(room, |hub, env| hub.on_tick(env));
+            let relaunch = self.run_index(&room).is_some_and(|i| {
+                let run = &self.rooms[i];
+                run.active() && run.service.is_none() && now >= run.service_retry
+            });
+            if relaunch {
+                self.sync_room(&room);
+            }
+        }
+        let env = invite_env(&self.local);
+        match self.room_invites.on_tick(&env) {
+            Ok(out) => self.carry_invites(out),
+            Err(e) => warn!("invitations not updated: {e}"),
+        }
+    }
+
+    // Calls and links between members.
+
+    /// The members of every room to call now, with when their turn came.
+    pub(super) fn due_room_calls(
+        &mut self,
+        now: Duration,
+        answering: &HashSet<(RoomId, PublicIdentity)>,
+    ) -> Vec<(Option<Duration>, Due)> {
+        let mut due = Vec::new();
+        for run in self.rooms.iter_mut().filter(|r| r.active()) {
+            let room = run.id();
+            for (who, address) in run.hub.room().addresses() {
+                if run.links.contains_key(&who) || answering.contains(&(room, who)) {
+                    continue;
+                }
+                let call = run.calls.entry(who).or_insert_with(|| RoomCall::fresh(now));
+                if call.running.is_some() {
+                    continue;
+                }
+                let turn = call.turn(now);
+                if turn.is_none_or(|turn| now >= turn) {
+                    due.push((turn, Due::Room(room, who, address)));
+                }
+            }
+        }
+        due
+    }
+
+    pub(super) fn ringing_rooms(&self) -> usize {
+        let calls = self.rooms.iter().flat_map(|r| r.calls.values());
+        calls.filter(|c| c.running.is_some()).count()
+    }
+
+    pub(super) fn call_member(&mut self, room: RoomId, who: PublicIdentity, address: OnionAddress) {
+        let number = self.new_id();
+        let (transport, inbox) = (self.transport.clone(), self.inbox.clone());
+        let task = Task::spawn(async move {
+            let stream = connect_with_retry(&*transport, &address, &ROOM_CALL).await;
+            let _ = inbox
+                .send(Inbox::RoomCalled(room, who, number, stream))
+                .await;
+        });
+        if let Some(i) = self.run_index(&room) {
+            self.rooms[i].calls.entry(who).or_default().running = Some((number, task));
+        }
+    }
+
+    fn room_call_failed(&mut self, room: RoomId, who: PublicIdentity) {
+        let now = self.now();
+        if let Some(i) = self.run_index(&room) {
+            let call = self.rooms[i].calls.entry(who).or_default();
+            call.failures += 1;
+            call.ended = Some(now);
+        }
+    }
+
+    pub(super) fn on_room_called(
+        &mut self,
+        room: RoomId,
+        who: PublicIdentity,
+        number: u64,
+        stream: Result<T::Stream, ConnectError>,
+    ) {
+        let Some(i) = self.run_index(&room) else {
+            return;
+        };
+        let run = &mut self.rooms[i];
+        let current = run
+            .calls
+            .get_mut(&who)
+            .and_then(|call| call.running.take_if(|(running, _)| *running == number));
+        if current.is_none() {
+            return;
+        }
+        let address = run
+            .hub
+            .room()
+            .addresses()
+            .into_iter()
+            .find(|(w, _)| *w == who);
+        let (stream, Some((_, address))) = (stream, address) else {
+            return self.room_call_failed(room, who);
+        };
+        let stream = match stream {
+            Ok(stream) => stream,
+            Err(e) => {
+                debug!(reason = connect_error_kind(&e), "room member not reached");
+                return self.room_call_failed(room, who);
+            }
+        };
+        let (auth, hello) = match RoomClientAuth::new(&self.local.profile.identity, who, address) {
+            Ok(started) => started,
+            Err(_) => return self.room_call_failed(room, who),
+        };
+        let deadline = self.now() + AUTH_TIMEOUT;
+        let (id, link) = self.connect(stream, None);
+        link.send(hello);
+        self.keep(
+            id,
+            link,
+            Some(deadline),
+            Stage::RoomOutgoing(room, Box::new(auth), who),
+        );
+    }
+
+    /// Someone reached the service of `room`: a member, or anyone with its key.
+    pub(super) fn on_room_caller(&mut self, room: RoomId, stream: T::Stream) {
+        let Some(i) = self.run_index(&room) else {
+            return;
+        };
+        if self.rooms[i].service.is_none() {
+            return;
+        }
+        let callers = self
+            .connections
+            .iter()
+            .filter(|(_, c)| matches!(&c.stage, Stage::RoomIncoming(r, _) if *r == room))
+            .map(|(id, _)| *id);
+        let (count, oldest) = callers.fold((0, None), |(count, oldest), id| {
+            (count + 1, Some(oldest.map_or(id, |o: u64| o.min(id))))
+        });
+        if let Some(oldest) = oldest.filter(|_| count >= MAX_ROOM_CALLERS) {
+            debug!("too many room callers: the oldest is closed");
+            self.connections.remove(&oldest);
+        }
+        let address = self.rooms[i].hub.room().keys.service.address();
+        let deadline = self.now() + AUTH_TIMEOUT;
+        let (id, link) = self.connect(stream, None);
+        let auth = RoomServerAuth::new(address);
+        self.keep(id, link, Some(deadline), Stage::RoomIncoming(room, auth));
+    }
+
+    pub(super) fn on_room_incoming(
+        &mut self,
+        id: u64,
+        link: Link,
+        deadline: Option<Duration>,
+        room: RoomId,
+        mut auth: RoomServerAuth,
+        frame: Option<Vec<u8>>,
+    ) {
+        let (Some(frame), Some(i)) = (frame, self.run_index(&room)) else {
+            return;
+        };
+        let wall = self.local.clock.wall();
+        let hub = &self.rooms[i].hub;
+        let step = auth.on_frame(&self.local.profile.identity, &frame, |who| {
+            hub.access(who, wall)
+        });
+        match step {
+            Ok(RoomAuthStep { send, link: linked }) => {
+                // Before its proof: the limits of a link start again with each one.
+                let last = linked
+                    .as_ref()
+                    .and_then(|l| self.room_arrivals.get(&(room, l.peer)));
+                if last.is_some_and(|last| self.now() < *last + SESSION_INTERVAL) {
+                    debug!("a room member links again too fast");
+                    return;
+                }
+                if !send.is_none_or(|frame| link.send(frame)) {
+                    return;
+                }
+                match linked {
+                    Some(room_link) => {
+                        let client = room_link.peer;
+                        self.room_linked(id, link, room, room_link, client);
+                    }
+                    None => self.keep(id, link, deadline, Stage::RoomIncoming(room, auth)),
+                }
+            }
+            Err(reason) => debug!(?reason, "room caller refused"),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn on_room_outgoing(
+        &mut self,
+        id: u64,
+        link: Link,
+        deadline: Option<Duration>,
+        room: RoomId,
+        mut auth: Box<RoomClientAuth>,
+        who: PublicIdentity,
+        frame: Option<Vec<u8>>,
+    ) {
+        let step = frame.and_then(|f| auth.on_frame(&self.local.profile.identity, &f).ok());
+        let Some(RoomAuthStep { send, link: linked }) = step else {
+            debug!("the member's room service did not accept the link");
+            return self.room_call_failed(room, who);
+        };
+        if !send.is_none_or(|frame| link.send(frame)) {
+            return self.room_call_failed(room, who);
+        }
+        match linked {
+            Some(room_link) => {
+                let me = self.local.me();
+                self.room_linked(id, link, room, room_link, me);
+            }
+            None => self.keep(id, link, deadline, Stage::RoomOutgoing(room, auth, who)),
+        }
+    }
+
+    /// A member is authenticated on this connection, which `client` opened.
+    fn room_linked(
+        &mut self,
+        id: u64,
+        link: Link,
+        room: RoomId,
+        room_link: RoomLink,
+        client: PublicIdentity,
+    ) {
+        let peer = room_link.peer;
+        let now = self.now();
+        let Some(i) = self.run_index(&room) else {
+            return;
+        };
+        let stale = |(_, at): &(u64, Duration)| now >= *at + STALE_SESSION;
+        if self.rooms[i].links.get(&peer).is_some_and(stale) {
+            self.room_registry.release(&(room, peer));
+        }
+        if self.room_registry.admit(&(room, peer), client) == Admission::RejectNew {
+            if client == self.local.me() {
+                self.room_call_failed(room, peer);
+            }
+            return;
+        }
+        if client == peer {
+            self.room_arrivals.insert((room, peer), now);
+        }
+        let run = &mut self.rooms[i];
+        if let Some((old, _)) = run.links.remove(&peer) {
+            run.hub.link_down(&peer);
+            self.connections.remove(&old);
+        }
+        run.links.insert(peer, (id, now));
+        let call = run.calls.entry(peer).or_default();
+        call.running = None;
+        call.failures = 0;
+        let access = room_link.access;
+        self.keep(
+            id,
+            link,
+            None,
+            Stage::RoomLinked(room, peer, Box::new(room_link)),
+        );
+        info!(connection = id, "room link up");
+        self.hub_background(room, |hub, env| hub.link_up(env, peer, access));
+        self.show_rooms();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn on_room_frame(
+        &mut self,
+        id: u64,
+        link: Link,
+        deadline: Option<Duration>,
+        room: RoomId,
+        who: PublicIdentity,
+        mut room_link: Box<RoomLink>,
+        frame: Option<Vec<u8>>,
+    ) {
+        let Some(frame) = frame else {
+            return self.room_link_over(room, &who, Some(id));
+        };
+        match room_link.open(&frame) {
+            Ok(body) => {
+                self.keep(id, link, deadline, Stage::RoomLinked(room, who, room_link));
+                if let Some(body) = body {
+                    self.hub_background(room, |hub, env| hub.on_frame(env, who, body));
+                }
+            }
+            Err(_) => {
+                debug!("room link sent what does not open");
+                self.room_link_over(room, &who, Some(id));
+            }
+        }
+    }
+
+    pub(super) fn on_room_deadline(&mut self, stage: Stage) {
+        if let Stage::RoomOutgoing(room, _, who) = stage {
+            self.room_call_failed(room, who);
+        }
+    }
+
+    // Commands.
+
+    pub(super) fn create_room(&mut self, name: RoomName) -> Result<(), UserError> {
+        let (local, now) = (&self.local, self.local.clock.wall());
+        let keys = RoomKeys::generate();
+        let card = keys.card(local.profile.nick.clone());
+        let group = RoomGroup::create(&local.profile.identity, card, name, now)?;
+        let chain = Chain::new(group.room());
+        let room = Room::new(keys, group, chain, now)?;
+        let room = self.save_room(room)?;
+        self.add_run(room, None);
+        self.show_rooms();
+        Ok(())
+    }
+
+    /// Saves a room just created or entered, in place of an older copy of it.
+    fn save_room(&mut self, room: Room) -> Result<Room, UserError> {
+        let (store, now) = (&self.local.store, self.local.clock.wall());
+        let id = room.id;
+        let mut book = RoomBook::load(store)?;
+        book.remove(store, &id)?;
+        book.insert(store, room, now)?;
+        let room = book.into_rooms().into_iter().find(|r| r.id == id);
+        room.ok_or(UserError::Internal)
+    }
+
+    /// Stops what runs for `room` and forgets its session, saved as it is.
+    fn close_run(&mut self, room: &RoomId) {
+        let Some(i) = self.run_index(room) else {
+            return;
+        };
+        let run = self.rooms.remove(i);
+        for (who, (connection, _)) in run.links {
+            self.connections.remove(&connection);
+            self.room_registry.release(&(*room, who));
+        }
+        for address in run.keyed {
+            self.forget_client_key(&address);
+        }
+    }
+
+    pub(super) fn invite(&mut self, room: RoomId, who: PublicIdentity) -> Result<(), UserError> {
+        if self.local.book.get(&who).is_none() {
+            return Err(UserError::UnknownContact);
+        }
+        let i = self.run_index(&room).ok_or(UserError::NotInRoom)?;
+        let env = invite_env(&self.local);
+        let hub_room = self.rooms[i].hub.room();
+        let op = RoomOp::Add {
+            who,
+            at: env.now,
+            by_phrase: false,
+        };
+        let out = match self.room_invites.invite(&env, hub_room, who, false) {
+            Ok(out) => out,
+            Err(InviteError::Refused(refusal)) => {
+                return Err(refused(hub_room.group.state(), &op, refusal));
+            }
+            Err(e) => return Err(e.into()),
+        };
+        self.carry_invites(out);
+        Ok(())
+    }
+
+    pub(super) fn answer_invite(
+        &mut self,
+        id: RoomInviteId,
+        accept: bool,
+    ) -> Result<(), UserError> {
+        let env = invite_env(&self.local);
+        match self.room_invites.answer(&env, id, accept) {
+            Ok(out) => self.carry_invites(out),
+            // Over in the meantime.
+            Err(InviteError::Unknown) => self.out.push_back(Event::RoomInviteOver(id)),
+            Err(e) => return Err(e.into()),
+        }
+        self.sync_joining();
+        Ok(())
+    }
+
+    pub(super) fn change_room(&mut self, room: RoomId, op: RoomOp) -> Result<(), UserError> {
+        let i = self.run_index(&room).ok_or(UserError::NotInRoom)?;
+        let (me, hub) = (self.local.me(), &self.rooms[i].hub);
+        if !self.rooms[i].active() {
+            return Err(UserError::NotInRoom);
+        }
+        match hub.room().group.state().apply(me, &op) {
+            Ok(_) => {}
+            Err(OpRefusal::NothingToDo) => return Ok(()),
+            Err(refusal) => return Err(refused(hub.room().group.state(), &op, refusal)),
+        }
+        self.with_hub(room, |hub, env| hub.request(env, op, None))
+    }
+
+    pub(super) fn leave_room(&mut self, room: RoomId) -> Result<(), UserError> {
+        if !self.is_room(&room) {
+            return Err(UserError::NotInRoom);
+        }
+        self.with_hub(room, |hub, env| hub.leave(env))?;
+        self.show_rooms();
+        Ok(())
+    }
+
+    /// Only a room this member is out of: its keys, group and messages go.
+    pub(super) fn forget_room(&mut self, room: RoomId) -> Result<(), UserError> {
+        let i = self.run_index(&room).ok_or(UserError::NotInRoom)?;
+        if self.rooms[i].active() {
+            return Err(UserError::RoomRight);
+        }
+        self.close_run(&room);
+        let (store, now) = (&self.local.store, self.local.clock.wall());
+        PermanentLog::new(store).erase(&room, now)?;
+        RoomBook::load(store)?.remove(store, &room)?;
+        store.request_compaction()?;
+        self.local.oldest.remove(&room);
+        self.forget_ephemeral(&room, false);
+        self.out.push_back(Event::Erased(room));
+        self.show_rooms();
+        Ok(())
+    }
+
+    pub(super) fn send_to_room(
+        &mut self,
+        room: RoomId,
+        mode: MessageMode,
+        body: Body,
+    ) -> Result<(), UserError> {
+        if !self.is_room(&room) {
+            return Err(UserError::NotInRoom);
+        }
+        self.with_hub(room, |hub, env| hub.send(env, mode, body))
+    }
+
+    pub(super) fn delete_in_room(
+        &mut self,
+        room: RoomId,
+        key: MessageKey,
+    ) -> Result<(), UserError> {
+        self.with_hub(room, |hub, env| hub.delete(env, key))
+    }
+
+    /// The new nickname reaches each room with the next renewal.
+    pub(super) fn nick_to_rooms(&mut self) {
+        let nick = self.local.profile.nick.clone();
+        for run in &mut self.rooms {
+            run.hub.set_nick(nick.clone());
+        }
+    }
+
+    /// The name of `room` if a phrase may bring someone into it.
+    pub(super) fn phrase_room(&self, room: &RoomId) -> Result<RoomName, UserError> {
+        let i = self.run_index(room).ok_or(UserError::NotInRoom)?;
+        let hub_room = self.rooms[i].hub.room();
+        may_invite(hub_room, &self.local.me(), None).map_err(|_| UserError::NotInRoom)?;
+        Ok(hub_room.group.state().name.clone())
+    }
+
+    // Invitations.
+
+    /// The other side of a room phrase is a contact now: it is invited, and comes
+    /// in without being asked.
+    pub(super) fn invite_by_phrase(&mut self, room: RoomId, contact: PublicIdentity) {
+        let Some(i) = self.run_index(&room) else {
+            return;
+        };
+        let env = invite_env(&self.local);
+        let hub_room = self.rooms[i].hub.room();
+        match self.room_invites.invite(&env, hub_room, contact, true) {
+            Ok(out) => self.carry_invites(out),
+            Err(e) => self.out.push_back(Event::Error(e.into())),
+        }
+    }
+
+    /// On the side that typed the phrase: what the issuer may bring it into.
+    pub(super) fn phrase_room_done(&mut self, issuer: PublicIdentity, room: Option<RoomName>) {
+        let env = invite_env(&self.local);
+        if let Err(e) = self.room_invites.phrase_done(&env, issuer, room) {
+            self.out.push_back(Event::Error(e.into()));
+        }
+    }
+
+    /// A payload of an invitation, from the conversation with `from`.
+    pub(super) fn on_room_payload(&mut self, from: PublicIdentity, payload: DmPayload) {
+        let env = invite_env(&self.local);
+        let rooms: Vec<&Room> = self.rooms.iter().map(|r| r.hub.room()).collect();
+        match self.room_invites.on_payload(&env, &rooms, from, payload) {
+            Ok(out) => self.carry_invites(out),
+            Err(e) => warn!("invitation not taken: {e}"),
+        }
+        self.sync_joining();
+    }
+
+    /// The conversation with `contact` opened: what the invitations owe it.
+    pub(super) fn resume_invites(&mut self, contact: PublicIdentity) {
+        let env = invite_env(&self.local);
+        match self.room_invites.resume(&env, &contact) {
+            Ok(out) => self.carry_invites(out),
+            Err(e) => warn!("invitations not resumed: {e}"),
+        }
+    }
+
+    fn carry_invites(&mut self, outs: Vec<InviteOut>) {
+        for out in outs {
+            match out {
+                InviteOut::Send { to, payload } => {
+                    self.with_session(&to, |session, env| session.send_room(env, payload));
+                }
+                InviteOut::Invited {
+                    id,
+                    from,
+                    name,
+                    members,
+                } => self.out.push_back(Event::RoomInvited {
+                    id,
+                    from,
+                    name,
+                    members,
+                }),
+                InviteOut::Add {
+                    room,
+                    who,
+                    op,
+                    key_package,
+                } => {
+                    let added =
+                        self.with_hub_raw(room, |hub, env| hub.request(env, op, Some(key_package)));
+                    let env = invite_env(&self.local);
+                    let next = match added {
+                        Ok(()) => self
+                            .room_invites
+                            .adding(&env, room, who)
+                            .map(|()| Vec::new()),
+                        Err(e) => self.room_invites.add_failed(&env, room, who, &e),
+                    };
+                    match next {
+                        Ok(out) => self.carry_invites(out),
+                        Err(e) => self.out.push_back(Event::Error(e.into())),
+                    }
+                }
+                InviteOut::Enter { id, room } => {
+                    if let Err(e) = self.enter_room(id, *room) {
+                        self.out.push_back(Event::Error(e));
+                    }
+                }
+                InviteOut::Over(id) => {
+                    self.out.push_back(Event::RoomInviteOver(id));
+                    self.sync_joining();
+                }
+            }
+        }
+    }
+
+    /// The join info came: the room replaces any older copy of it.
+    fn enter_room(&mut self, id: RoomInviteId, room: Room) -> Result<(), UserError> {
+        let room_id = room.id;
+        self.close_run(&room_id);
+        let room = self.save_room(room)?;
+        let service = self.joining_services.remove(&room_id);
+        self.add_run(room, service);
+        info!("room entered");
+        let env = invite_env(&self.local);
+        let out = self.room_invites.entered(&env, id)?;
+        self.carry_invites(out);
+        self.show_rooms();
+        Ok(())
+    }
+
+    // What the interface is shown.
+
+    fn room_view(&self, run: &RoomRun) -> RoomView {
+        let room = run.hub.room();
+        let state = room.group.state();
+        let me = self.local.me();
+        let cards = room.group.cards();
+        // A member without a card is in a group that does not read: none.
+        let members = state
+            .members
+            .iter()
+            .filter_map(|m| Some((m, cards.iter().find(|(who, _)| *who == m.who)?)))
+            .map(|(m, (_, card))| RoomMember {
+                identity: m.who,
+                nick: card.nick.clone(),
+                role: state.role(&m.who).unwrap_or(Role::Member),
+                online: m.who == me || run.links.contains_key(&m.who),
+                joined_at: m.joined_at,
+                invited_by: m.invited_by,
+                by_phrase: m.by_phrase,
+            })
+            .collect();
+        RoomView {
+            room: room.id,
+            name: state.name.clone(),
+            topic: state.topic.clone(),
+            settings: state.settings.clone(),
+            status: room.status,
+            my_role: run.active().then(|| state.role(&me)).flatten(),
+            members,
+        }
+    }
+
+    pub(super) fn show_rooms(&mut self) {
+        let views = self.rooms.iter().map(|run| self.room_view(run)).collect();
+        self.out.push_back(Event::Rooms(views));
+    }
+
+    /// At the start: the rooms, those set aside, their messages and the
+    /// invitations to answer.
+    pub(super) fn show_rooms_at_start(&mut self) {
+        self.show_rooms();
+        self.out
+            .push_back(Event::RoomsUnreadable(self.unreadable.clone()));
+        let ids: Vec<RoomId> = self.rooms.iter().map(RoomRun::id).collect();
+        for room in ids {
+            match self.local.room_conversation(room) {
+                Ok((messages, more)) => {
+                    messages.into_iter().for_each(|m| self.show_message(m));
+                    if more {
+                        self.out.push_back(Event::OlderMessages(room));
+                    }
+                }
+                Err(e) => self.out.push_back(Event::Error(e)),
+            }
+        }
+        for (id, from, name, members) in self.room_invites.waiting() {
+            self.out.push_back(Event::RoomInvited {
+                id,
+                from,
+                name,
+                members,
+            });
+        }
+    }
+}

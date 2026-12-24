@@ -34,6 +34,7 @@ use akiba_messages::permanent::{
 };
 use akiba_mls::MlsError;
 use akiba_mls::branch::{Verdict, compare};
+use akiba_mls::card::MemberCard;
 use akiba_mls::checks::Refusal;
 use akiba_mls::room::{
     FrameKind, IncomingRoomCommit, LeaveRequest, OwnRoomCommit, RoomGroup, RoomOpened, frame_kind,
@@ -43,7 +44,7 @@ use akiba_mls::room_epoch::{
 };
 use akiba_proto::chain::{CommitCert, JoinInfo, LeaveNote, state_digest};
 use akiba_proto::deletion::SignedDeletion;
-use akiba_proto::identity::PublicIdentity;
+use akiba_proto::identity::{Nick, PublicIdentity};
 use akiba_proto::message::{Body, MessageKey, MessageMode, SignedMessage, Timestamp};
 use akiba_proto::room::{OpRecord, Role, RoomOp, RoomState};
 use akiba_proto::room_link::{
@@ -337,6 +338,8 @@ pub struct RoomHub {
     /// Received items that can never be taken.
     refused: HashSet<MessageKey>,
     started: bool,
+    /// The nickname this member's card must show, once a renewal carries it.
+    nick: Option<Nick>,
     /// The room changed since it was last saved.
     dirty: bool,
     broken: bool,
@@ -382,6 +385,7 @@ impl RoomHub {
             reach: Reach::default(),
             refused: HashSet::new(),
             started: false,
+            nick: None,
             dirty: false,
             broken: false,
             full: false,
@@ -493,6 +497,27 @@ impl RoomHub {
     pub fn renew<C: Clock + Clone>(&mut self, env: &mut Env<'_, C>) -> Result<Outs, RoomError> {
         self.ensure_in()?;
         self.call(env, RoomHub::commit_renewal)
+    }
+
+    /// The nickname this member shows the room: a renewal carries it to the
+    /// others when their card is older. To give at the start and after each
+    /// change; a renewal that does not pass is made again.
+    pub fn set_nick(&mut self, nick: Nick) {
+        let shown = self.own_card().map(|card| card.nick);
+        if self.active() && shown.as_ref() != Some(&nick) {
+            self.renew = true;
+        }
+        self.nick = Some(nick);
+    }
+
+    /// The card of this member in the group.
+    fn own_card(&self) -> Option<MemberCard> {
+        let me = self.me();
+        let cards = self.room.group.cards();
+        cards
+            .into_iter()
+            .find(|(who, _)| *who == me)
+            .map(|(_, card)| card)
     }
 
     /// Writes a message to the room.
@@ -1603,7 +1628,11 @@ impl RoomHub {
         if self.too_fast(env.clock.mono()) {
             return Err(RoomError::TooFast);
         }
-        let built = self.room.group.renew(env.me, None)?;
+        let shown = self.own_card().map(|card| card.nick);
+        let card = (self.nick.is_some() && self.nick != shown)
+            .then(|| self.nick.clone().map(|nick| self.room.keys.card(nick)))
+            .flatten();
+        let built = self.room.group.renew(env.me, card)?;
         self.renew = false;
         self.renewed_at = Some(env.clock.mono());
         self.stage_own(env, built, OwnKind::Renewal, None, out);

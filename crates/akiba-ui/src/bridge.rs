@@ -90,7 +90,12 @@ fn apply(event: &Event, ui: &AppWindow) {
         | Event::Erased(_)
         | Event::Deleted { .. }
         | Event::StorageFull { .. }
-        | Event::Expired(_) => {}
+        | Event::Expired(_)
+        | Event::Rooms(_)
+        | Event::RoomsUnreadable(_)
+        | Event::RoomNotice { .. }
+        | Event::RoomInvited { .. }
+        | Event::RoomInviteOver(_) => {}
     }
 }
 

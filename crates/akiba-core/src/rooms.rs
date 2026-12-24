@@ -382,6 +382,18 @@ impl Room {
             .collect()
     }
 
+    /// The other members to call, at the address of the card that counts.
+    pub fn addresses(&self) -> Vec<(PublicIdentity, OnionAddress)> {
+        let me = self.group.me();
+        let own = self.keys.service.address();
+        self.counted()
+            .into_iter()
+            .filter(|(who, _)| *who != me)
+            .filter_map(|(who, card)| Some((who, OnionAddress::from_bytes(&card.onion).ok()?)))
+            .filter(|(_, address)| *address != own)
+            .collect()
+    }
+
     /// Certifies the commit the group just built, and keeps it until it is
     /// merged or loses. To save before it is sent.
     pub fn stage(&mut self, me: &Identity, own: OwnRoomCommit) -> CommitCert {

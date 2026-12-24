@@ -884,7 +884,7 @@ proptest! { #[test] fn room_frame_decode_never_panics(..) }
 
 - **Ajout (tâche 14)** : les salons de `RoomBook::unreadable()` remontent dans un événement (par exemple `Event::RoomsUnreadable(Vec<RoomId>)`). Un salon mis de côté n'a ni service onion ni session, et ses données restent telles quelles.
 
-- [ ] **Étape 1 : tests** (`MemNetwork`, 3 à 5 runtimes)
+- [x] **Étape 1 : tests** (`MemNetwork`, 3 à 5 runtimes)
 
 ```rust
 #[tokio::test] async fn create_invite_talk_restart() // EPH and PERM, EPH never on disk
@@ -897,12 +897,12 @@ proptest! { #[test] fn room_frame_decode_never_panics(..) }
 #[tokio::test] async fn a_room_passphrase_puts_a_stranger_in_the_room_within_a_minute()
 ```
 
-- [ ] **Étape 2 : couper `runtime.rs`**, tests existants verts, commit `refactor(core): split the runtime by concern`.
-- [ ] **Étape 3 : lancer** `cargo test -q --locked -p akiba-core --test room_runtime`. Attendu : échec de compilation.
-- [ ] **Étape 4 : implémenter.**
-- [ ] **Étape 5 : vérifier** le workspace, clippy, fmt.
-- [ ] **Étape 6 : commit** `git commit -m "feat(core): private rooms in the runtime"`
-- [ ] **Étape 7 : `/security-review`.**
+- [x] **Étape 2 : couper `runtime.rs`**, tests existants verts, commit `refactor(core): split the runtime by concern`.
+- [x] **Étape 3 : lancer** `cargo test -q --locked -p akiba-core --test room_runtime`. Attendu : échec de compilation.
+- [x] **Étape 4 : implémenter.**
+- [x] **Étape 5 : vérifier** le workspace, clippy, fmt.
+- [x] **Étape 6 : commit** `git commit -m "feat(core): private rooms in the runtime"`
+- [x] **Étape 7 : `/security-review`.**
 
 ### Task 17: Partir, transmettre, être exclu
 

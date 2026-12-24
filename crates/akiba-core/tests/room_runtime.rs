@@ -1,0 +1,946 @@
+//! Private rooms in whole runtimes, driven by their commands and events, over
+//! the in-memory network. Tokio's clock is paused: waiting an hour takes no time.
+
+use std::fmt;
+use std::path::Path;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+use akiba_core::contacts::OnionKeys;
+use akiba_core::events::{
+    Command, Event, ExchangeId, ExchangeOutcome, MessageView, PhraseText, RoomView, Target,
+    UserError,
+};
+use akiba_core::framing::{read_frame, write_frame};
+use akiba_core::room_link::RoomClientAuth;
+use akiba_core::rooms::{RoomBook, RoomStatus};
+use akiba_core::runtime::{Runtime, RuntimeHandle};
+use akiba_messages::clock::Clock;
+use akiba_proto::identity::{Identity, Nick, PublicIdentity};
+use akiba_proto::message::{Body, MessageKey, MessageMode, RoomId, Timestamp};
+use akiba_proto::room::{Role, RoomName, RoomOp, Topic};
+use akiba_proto::session::RoomInviteId;
+use akiba_store::kdf::KdfParams;
+use akiba_store::profile::Profile;
+use akiba_store::record::Table;
+use akiba_store::store::{EncryptedStore, StoreError};
+use akiba_tor::mem::{MemNetwork, MemTransport};
+use akiba_tor::{ClientAuthSecret, ConnectError, IsolationToken, OnionAddress, Transport};
+use tempfile::TempDir;
+use tokio::time::Instant;
+
+const FAST: KdfParams = KdfParams {
+    m_cost_kib: 64,
+    t_cost: 1,
+    p_cost: 1,
+};
+const PASSWORD: &str = "correct horse battery";
+const START: u64 = 1_800_000_000_000;
+
+fn s(n: u64) -> Duration {
+    Duration::from_secs(n)
+}
+
+fn nick(name: &str) -> Nick {
+    Nick::parse(name).unwrap()
+}
+
+fn text(body: &Body) -> &str {
+    match body {
+        Body::Text(t) => t,
+        _ => "",
+    }
+}
+
+/// Follows tokio's paused clock, for the wall as well.
+#[derive(Clone)]
+struct TokioClock(Instant);
+
+impl Clock for TokioClock {
+    fn wall(&self) -> Timestamp {
+        Timestamp(START + u64::try_from(self.mono().as_millis()).unwrap())
+    }
+
+    fn mono(&self) -> Duration {
+        self.0.elapsed()
+    }
+}
+
+/// A profile and its place on the network, closed.
+struct Home {
+    dir: TempDir,
+    transport: MemTransport,
+    me: PublicIdentity,
+    clock: TokioClock,
+}
+
+impl Home {
+    fn new(net: &MemNetwork, name: &str, clock: TokioClock) -> Home {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, profile) = Profile::create(dir.path(), nick(name), PASSWORD, FAST).unwrap();
+        OnionKeys::load_or_create(&store).unwrap();
+        Home {
+            dir,
+            transport: net.transport(),
+            me: profile.identity.public(),
+            clock,
+        }
+    }
+
+    fn store(&self) -> EncryptedStore {
+        Profile::unlock(self.dir.path(), PASSWORD).unwrap().0
+    }
+
+    fn start(self) -> Node {
+        let profile = Runtime::open(self.dir.path(), PASSWORD).unwrap();
+        let handle = profile
+            .start_with(self.transport.clone(), self.clock.clone(), FAST)
+            .unwrap();
+        Node {
+            home: self,
+            handle,
+            seen: Vec::new(),
+            rooms: Vec::new(),
+        }
+    }
+}
+
+/// A running runtime.
+struct Node {
+    home: Home,
+    handle: RuntimeHandle,
+    /// Events received and not waited for yet.
+    seen: Vec<Event>,
+    /// The last list of rooms received.
+    rooms: Vec<RoomView>,
+}
+
+impl Node {
+    fn me(&self) -> PublicIdentity {
+        self.home.me
+    }
+
+    async fn send(&self, command: Command) {
+        self.handle.commands.send(command).await.unwrap();
+    }
+
+    /// The first event `pick` accepts, already received or to come; the others
+    /// are kept.
+    async fn wait<R>(&mut self, what: &str, mut pick: impl FnMut(&Event) -> Option<R>) -> R {
+        if let Some((i, found)) =
+            (self.seen.iter().enumerate()).find_map(|(i, e)| Some((i, pick(e)?)))
+        {
+            self.seen.remove(i);
+            return found;
+        }
+        let next = async {
+            loop {
+                let event = self.handle.events.recv().await.expect("runtime stopped");
+                if let Event::Rooms(list) = &event {
+                    self.rooms = list.clone();
+                }
+                match pick(&event) {
+                    Some(found) => return found,
+                    None => self.seen.push(event),
+                }
+            }
+        };
+        match tokio::time::timeout(s(3600), next).await {
+            Ok(found) => found,
+            Err(_) => {
+                let rooms = self.seen.iter().rev().find_map(|e| match e {
+                    Event::Rooms(list) => Some(list.clone()),
+                    _ => None,
+                });
+                let kinds: Vec<String> = self
+                    .seen
+                    .iter()
+                    .map(|e| format!("{e:?}").chars().take(40).collect())
+                    .collect();
+                panic!("no event: {what}; last rooms: {rooms:?}; seen: {kinds:?}")
+            }
+        }
+    }
+
+    /// Lets time pass, then the events `pick` accepts among those seen.
+    async fn within<R>(
+        &mut self,
+        time: Duration,
+        mut pick: impl FnMut(&Event) -> Option<R>,
+    ) -> Vec<R> {
+        tokio::time::sleep(time).await;
+        while let Ok(event) = self.handle.events.try_recv() {
+            if let Event::Rooms(list) = &event {
+                self.rooms = list.clone();
+            }
+            self.seen.push(event);
+        }
+        self.seen.iter().filter_map(&mut pick).collect()
+    }
+
+    /// `room` as it is now, or once it is as `wanted` says.
+    async fn room(
+        &mut self,
+        room: RoomId,
+        what: &str,
+        wanted: impl Fn(&RoomView) -> bool,
+    ) -> RoomView {
+        // Older than the last list: only new ones tell.
+        self.seen.retain(|e| !matches!(e, Event::Rooms(_)));
+        if let Some(view) = self.rooms.iter().find(|r| r.room == room && wanted(r)) {
+            return view.clone();
+        }
+        self.wait(what, |e| match e {
+            Event::Rooms(list) => list.iter().find(|r| r.room == room && wanted(r)).cloned(),
+            _ => None,
+        })
+        .await
+    }
+
+    /// In `room` with `others` linked to this member.
+    async fn linked(&mut self, room: RoomId, others: &[PublicIdentity]) -> RoomView {
+        self.room(room, "members linked", |r| {
+            r.status == RoomStatus::Active
+                && others
+                    .iter()
+                    .all(|o| r.members.iter().any(|m| m.identity == *o && m.online))
+        })
+        .await
+    }
+
+    async fn create_room(&mut self, name: &str) -> RoomId {
+        let name = RoomName::parse(name).unwrap();
+        self.send(Command::CreateRoom(name.clone())).await;
+        let view = self
+            .wait("room created", |e| match e {
+                Event::Rooms(list) => list.iter().find(|r| r.name == name).cloned(),
+                _ => None,
+            })
+            .await;
+        assert_eq!(view.my_role, Some(Role::Owner));
+        assert_eq!(view.members.len(), 1);
+        view.room
+    }
+
+    async fn invited(&mut self) -> (RoomInviteId, PublicIdentity, RoomName, u16) {
+        self.wait("invitation", |e| match e {
+            Event::RoomInvited {
+                id,
+                from,
+                name,
+                members,
+            } => Some((*id, *from, name.clone(), *members)),
+            _ => None,
+        })
+        .await
+    }
+
+    async fn say_in(&mut self, room: RoomId, mode: MessageMode, words: &str) -> MessageKey {
+        self.send(Command::Send {
+            to: Target::Room(room),
+            mode,
+            body: Body::Text(words.into()),
+        })
+        .await;
+        let view = self.message_in(room, words).await;
+        assert_eq!(view.author, self.me());
+        assert_eq!(view.mode, mode);
+        view.key
+    }
+
+    async fn message_in(&mut self, room: RoomId, words: &str) -> MessageView {
+        self.wait(words, |e| match e {
+            Event::Message(view) => {
+                (view.room == room && text(&view.body) == words).then(|| view.clone())
+            }
+            _ => None,
+        })
+        .await
+    }
+
+    async fn error(&mut self) -> UserError {
+        self.wait("error", |e| match e {
+            Event::Error(error) => Some(error.clone()),
+            _ => None,
+        })
+        .await
+    }
+
+    async fn code(&mut self) -> (ExchangeId, Option<RoomName>) {
+        self.wait("code", |e| match e {
+            Event::ExchangeCode { id, room, .. } => Some((*id, room.clone())),
+            _ => None,
+        })
+        .await
+    }
+
+    async fn added(&mut self) {
+        self.wait("contact added", |e| match e {
+            Event::ExchangeEnded {
+                outcome: ExchangeOutcome::Added(_),
+                ..
+            } => Some(()),
+            _ => None,
+        })
+        .await;
+    }
+
+    /// Quits and waits until the profile is closed.
+    async fn quit(mut self) -> Home {
+        self.send(Command::Quit).await;
+        while self.handle.events.recv().await.is_some() {}
+        self.home
+    }
+}
+
+fn copy(phrase: &PhraseText) -> PhraseText {
+    PhraseText::from(phrase.as_str().to_owned())
+}
+
+/// `issuer` gives a phrase (for `room`, if any), `joiner` types it, both confirm.
+async fn exchange(issuer: &mut Node, joiner: &mut Node, room: Option<RoomId>) -> Option<RoomName> {
+    issuer.send(Command::CreatePhrase { room }).await;
+    let phrase = issuer
+        .wait("phrase", |e| match e {
+            Event::PhraseCreated { phrase, .. } => Some(copy(phrase)),
+            _ => None,
+        })
+        .await;
+    joiner.send(Command::JoinWithPhrase(phrase)).await;
+    let (issuer_id, shown) = issuer.code().await;
+    let (joiner_id, seen) = joiner.code().await;
+    assert_eq!(shown, seen);
+    issuer.send(Command::ConfirmCode(issuer_id)).await;
+    joiner.send(Command::ConfirmCode(joiner_id)).await;
+    issuer.added().await;
+    joiner.added().await;
+    shown
+}
+
+/// kenji, then each name, contacts of kenji only.
+async fn people(names: &[&str]) -> (MemNetwork, Vec<Node>) {
+    let net = MemNetwork::new();
+    let clock = TokioClock(Instant::now());
+    let mut nodes = vec![Home::new(&net, "kenji", clock.clone()).start()];
+    for name in names {
+        let mut node = Home::new(&net, name, clock.clone()).start();
+        exchange(&mut nodes[0], &mut node, None).await;
+        nodes.push(node);
+    }
+    (net, nodes)
+}
+
+/// `host` invites `guest`, who accepts and comes in.
+async fn bring_in(host: &mut Node, guest: &mut Node, room: RoomId) {
+    host.send(Command::Invite {
+        room,
+        who: guest.me(),
+    })
+    .await;
+    let (id, from, ..) = guest.invited().await;
+    assert_eq!(from, host.me());
+    guest.send(Command::AnswerInvite { id, accept: true }).await;
+    guest.linked(room, &[host.me()]).await;
+    host.linked(room, &[guest.me()]).await;
+}
+
+/// kenji's `#den` with everyone named in it, all linked to each other.
+async fn den(names: &[&str]) -> (MemNetwork, Vec<Node>, RoomId) {
+    let (net, mut nodes) = people(names).await;
+    let room = nodes[0].create_room("#den").await;
+    for i in 1..nodes.len() {
+        let (host, rest) = nodes.split_at_mut(1);
+        bring_in(&mut host[0], &mut rest[i - 1], room).await;
+    }
+    let everyone: Vec<PublicIdentity> = nodes.iter().map(Node::me).collect();
+    for node in &mut nodes {
+        let others: Vec<_> = everyone
+            .iter()
+            .copied()
+            .filter(|o| *o != node.me())
+            .collect();
+        node.linked(room, &others).await;
+    }
+    (net, nodes, room)
+}
+
+fn contains(dir: &Path, needle: &str) -> bool {
+    std::fs::read_dir(dir).unwrap().any(|entry| {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            return contains(&path, needle);
+        }
+        let bytes = std::fs::read(&path).unwrap();
+        bytes.windows(needle.len()).any(|w| w == needle.as_bytes())
+    })
+}
+
+/// The address of the service `home` runs for `room`.
+fn room_service(home: &Home, room: RoomId) -> OnionAddress {
+    let book = RoomBook::load(&home.store()).unwrap();
+    book.get(&room).unwrap().keys.service.address()
+}
+
+// The tests named in the plan.
+
+#[tokio::test(start_paused = true)]
+async fn create_invite_talk_restart() {
+    let (_net, nodes, room) = den(&["lina"]).await;
+    let [mut kenji, mut lina] = <[Node; 2]>::try_from(nodes).ok().unwrap();
+    let view = lina.room(room, "lina's view", |_| true).await;
+    assert_eq!(view.name.as_str(), "den");
+    assert_eq!(view.my_role, Some(Role::Member));
+    let lina_there = view
+        .members
+        .iter()
+        .find(|m| m.identity == lina.me())
+        .unwrap();
+    assert_eq!(lina_there.invited_by, Some(kenji.me()));
+    assert!(!lina_there.by_phrase);
+    assert_eq!(lina_there.nick, nick("lina"));
+
+    let eph = "eph-in-the-den-4417";
+    let perm = "perm-in-the-den-4417";
+    kenji.say_in(room, MessageMode::Ephemeral, eph).await;
+    kenji.say_in(room, MessageMode::Permanent, perm).await;
+    assert_eq!(lina.message_in(room, eph).await.author, kenji.me());
+    assert_eq!(lina.message_in(room, perm).await.author, kenji.me());
+    let answer = "answer-from-lina-4417";
+    lina.say_in(room, MessageMode::Permanent, answer).await;
+    kenji.message_in(room, answer).await;
+
+    let (me_kenji, me_lina) = (kenji.me(), lina.me());
+    let homes = [kenji.quit().await, lina.quit().await];
+    for home in &homes {
+        assert!(!contains(home.dir.path(), eph), "ephemeral on disk");
+        assert!(!contains(home.dir.path(), perm), "permanent in clear");
+    }
+    let mut nodes: Vec<Node> = homes.into_iter().map(Home::start).collect();
+    let (kenji, lina) = nodes.split_at_mut(1);
+    let (kenji, lina) = (&mut kenji[0], &mut lina[0]);
+    // The history, without the ephemeral message.
+    lina.message_in(room, perm).await;
+    kenji.message_in(room, answer).await;
+    lina.linked(room, &[me_kenji]).await;
+    kenji.linked(room, &[me_lina]).await;
+    let after = "after-the-restart-4417";
+    lina.say_in(room, MessageMode::Ephemeral, after).await;
+    kenji.message_in(room, after).await;
+    let shown = lina
+        .within(s(5), |e| match e {
+            Event::Message(view) if text(&view.body) == eph => Some(()),
+            _ => None,
+        })
+        .await;
+    assert!(shown.is_empty(), "an ephemeral message came back");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_outsider_never_sees_the_room() {
+    let (_net, nodes, room) = den(&["lina", "yuki"]).await;
+    let [mut kenji, lina, mut yuki] = <[Node; 3]>::try_from(nodes).ok().unwrap();
+    // yuki is in: make a second room without yuki.
+    let secret = kenji.create_room("#attic").await;
+    let mut lina = lina;
+    bring_in(&mut kenji, &mut lina, secret).await;
+    kenji
+        .say_in(secret, MessageMode::Permanent, "attic-only")
+        .await;
+    lina.message_in(secret, "attic-only").await;
+
+    let leaks = yuki
+        .within(s(120), |e| match e {
+            Event::Rooms(list) => list.iter().any(|r| r.room == secret).then_some("rooms"),
+            Event::RoomInvited { .. } => Some("invited"),
+            Event::Message(view) if view.room == secret => Some("message"),
+            _ => None,
+        })
+        .await;
+    assert!(leaks.is_empty(), "yuki saw {leaks:?}");
+    // The den itself has no trace of the attic either.
+    let den = yuki.room(room, "den", |_| true).await;
+    assert_eq!(den.members.len(), 3);
+
+    // kenji away, the attic's service is gone; kenji back, a key that is no
+    // member's is refused.
+    let mut homes = vec![kenji.quit().await];
+    let address = room_service(&homes[0], secret);
+    let refused = yuki
+        .home
+        .transport
+        .connect_once(&address, IsolationToken::fresh(), s(20))
+        .await;
+    assert!(
+        matches!(refused, Err(ConnectError::NotFound)),
+        "service still up"
+    );
+    let kenji = homes.pop().unwrap().start();
+    tokio::time::sleep(s(5)).await;
+    let key = ClientAuthSecret::generate();
+    yuki.home
+        .transport
+        .set_client_key(&address, Some(&key))
+        .unwrap();
+    let refused = yuki
+        .home
+        .transport
+        .connect_once(&address, IsolationToken::fresh(), s(20))
+        .await;
+    assert!(matches!(refused, Err(ConnectError::AuthRequired)));
+    drop((kenji, lina));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_banned_person_cannot_come_back_until_unban() {
+    let (_net, nodes, room) = den(&["sam"]).await;
+    let [mut kenji, mut sam] = <[Node; 2]>::try_from(nodes).ok().unwrap();
+    let ban = RoomOp::Ban {
+        who: sam.me(),
+        nick: nick("sam"),
+    };
+    kenji.send(Command::ChangeRoom { room, op: ban }).await;
+    let by_kenji = kenji.me();
+    sam.room(room, "banned", |r| {
+        r.status
+            == RoomStatus::Removed {
+                by: Some(by_kenji),
+                banned: true,
+            }
+    })
+    .await;
+    kenji.room(room, "sam out", |r| r.members.len() == 1).await;
+
+    kenji
+        .send(Command::Invite {
+            room,
+            who: sam.me(),
+        })
+        .await;
+    assert_eq!(
+        kenji.error().await,
+        UserError::BannedHere { nick: nick("sam") }
+    );
+    let invited = sam
+        .within(s(30), |e| {
+            matches!(e, Event::RoomInvited { .. }).then_some(())
+        })
+        .await;
+    assert!(invited.is_empty());
+
+    let unban = RoomOp::Unban(sam.me());
+    kenji.send(Command::ChangeRoom { room, op: unban }).await;
+    kenji
+        .wait("unban told", |e| match e {
+            Event::RoomNotice {
+                room: r, notice, ..
+            } if *r == room => matches!(notice.op, RoomOp::Unban(_)).then_some(()),
+            _ => None,
+        })
+        .await;
+    bring_in(&mut kenji, &mut sam, room).await;
+    let back = sam
+        .room(room, "back", |r| r.status == RoomStatus::Active)
+        .await;
+    assert_eq!(back.members.len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_halves_of_a_room_meet_again() {
+    let (net, nodes, room) = den(&["lina", "noor", "sam"]).await;
+    let ids: Vec<PublicIdentity> = nodes.iter().map(Node::me).collect();
+    let (kenji, lina, noor, sam) = (ids[0], ids[1], ids[2], ids[3]);
+    // kenji and lina on one side, noor and sam on the other.
+    let mut homes = Vec::new();
+    for node in nodes {
+        homes.push(node.quit().await);
+    }
+    let apart = |net: &MemNetwork, homes: &[Home], apart: bool| {
+        for a in 0..2 {
+            for b in 2..4 {
+                net.set_apart(&homes[a].transport, &homes[b].transport, apart);
+            }
+        }
+    };
+    apart(&net, &homes, true);
+    let mut nodes: Vec<Node> = homes.into_iter().map(Home::start).collect();
+    nodes[0].linked(room, &[lina]).await;
+    nodes[1].linked(room, &[kenji]).await;
+    nodes[2].linked(room, &[sam]).await;
+    nodes[3].linked(room, &[noor]).await;
+
+    // The owner removes sam on one side; noor renews its keys on the other.
+    nodes[0]
+        .send(Command::ChangeRoom {
+            room,
+            op: RoomOp::Kick(sam),
+        })
+        .await;
+    nodes[1]
+        .room(room, "sam kicked", |r| {
+            r.members.iter().all(|m| m.identity != sam)
+        })
+        .await;
+    nodes[2].send(Command::SetNick(nick("noorb"))).await;
+    nodes[3]
+        .room(room, "noor renewed", |r| {
+            r.members
+                .iter()
+                .any(|m| m.identity == noor && m.nick == nick("noorb"))
+        })
+        .await;
+    let first = "from-the-first-half";
+    let second = "from-the-second-half";
+    nodes[1].say_in(room, MessageMode::Permanent, first).await;
+    nodes[0].message_in(room, first).await;
+    nodes[2].say_in(room, MessageMode::Permanent, second).await;
+    nodes[3].message_in(room, second).await;
+    // Apart for real: nothing crosses.
+    let crossed = nodes[0]
+        .within(s(120), |e| match e {
+            Event::Message(view) if text(&view.body) == second => Some(()),
+            _ => None,
+        })
+        .await;
+    assert!(crossed.is_empty(), "the halves were not apart");
+    let view = nodes[0].room(room, "kenji's half", |_| true).await;
+    assert!(view.members.iter().any(|m| m.identity == noor && !m.online));
+
+    let mut homes = Vec::new();
+    for node in nodes {
+        homes.push(node.quit().await);
+    }
+    apart(&net, &homes, false);
+    let mut nodes: Vec<Node> = homes.into_iter().map(Home::start).collect();
+    // One room: the kick stands, noor is in with its new name, nothing is lost.
+    nodes[3]
+        .room(room, "sam told", |r| {
+            matches!(r.status, RoomStatus::Removed { banned: false, .. })
+        })
+        .await;
+    for (i, wanted) in [(0, second), (1, second), (2, first)] {
+        nodes[i].message_in(room, wanted).await;
+    }
+    for node in nodes.iter_mut().take(3) {
+        let others: Vec<_> = [kenji, lina, noor]
+            .into_iter()
+            .filter(|o| *o != node.me())
+            .collect();
+        node.linked(room, &others).await;
+        let view = node
+            .room(room, "three members", |r| r.members.len() == 3)
+            .await;
+        assert!(view.members.iter().all(|m| m.identity != sam));
+    }
+    nodes[0]
+        .room(room, "noor's new name kept", |r| {
+            r.members
+                .iter()
+                .any(|m| m.identity == noor && m.nick == nick("noorb"))
+        })
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_contact_and_co_member_removed_as_contact_stays_in_the_room() {
+    let (_net, nodes, room) = den(&["lina"]).await;
+    let [mut kenji, mut lina] = <[Node; 2]>::try_from(nodes).ok().unwrap();
+    kenji
+        .send(Command::RemoveContact {
+            id: lina.me(),
+            erase: false,
+        })
+        .await;
+    kenji
+        .wait("no contact left", |e| match e {
+            Event::Contacts(list) => list.is_empty().then_some(()),
+            _ => None,
+        })
+        .await;
+    let words = "still-in-the-den";
+    lina.say_in(room, MessageMode::Permanent, words).await;
+    kenji.message_in(room, words).await;
+    let view = kenji.linked(room, &[lina.me()]).await;
+    assert_eq!(view.members.len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_nickname_change_reaches_the_rooms() {
+    let (_net, nodes, room) = den(&["lina", "noor"]).await;
+    let [mut kenji, mut lina, mut noor] = <[Node; 3]>::try_from(nodes).ok().unwrap();
+    lina.send(Command::SetNick(nick("linatwo"))).await;
+    let renamed = |r: &RoomView, who: PublicIdentity| {
+        r.members
+            .iter()
+            .any(|m| m.identity == who && m.nick == nick("linatwo"))
+    };
+    let me = lina.me();
+    kenji.room(room, "new nick", |r| renamed(r, me)).await;
+    noor.room(room, "new nick", |r| renamed(r, me)).await;
+    lina.room(room, "new nick", |r| renamed(r, me)).await;
+}
+
+/// Everything logged by this test program, fields included.
+#[derive(Clone, Default)]
+struct Captured(Arc<Mutex<String>>);
+
+impl tracing::field::Visit for Captured {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn fmt::Debug) {
+        let mut text = self.0.lock().unwrap();
+        text.push_str(&format!("{field}={value:?} "));
+    }
+}
+
+impl tracing::Subscriber for Captured {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        span.record(&mut self.clone());
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, values: &tracing::span::Record<'_>) {
+        values.record(&mut self.clone());
+    }
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        event.record(&mut self.clone());
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_room_name_member_or_text_in_logs() {
+    // For the whole program, not this thread: other threads log as well.
+    static LOGS: OnceLock<Captured> = OnceLock::new();
+    let logs = LOGS.get_or_init(Captured::default).clone();
+    tracing::subscriber::set_global_default(logs.clone()).unwrap();
+
+    let (_net, mut nodes) = people(&["lina"]).await;
+    let room = nodes[0].create_room("#hideout6113").await;
+    let (kenji, lina) = nodes.split_at_mut(1);
+    let (kenji, lina) = (&mut kenji[0], &mut lina[0]);
+    bring_in(kenji, lina, room).await;
+    let topic = Topic::parse("topic-marker-6113").unwrap();
+    kenji
+        .send(Command::ChangeRoom {
+            room,
+            op: RoomOp::Topic(topic),
+        })
+        .await;
+    lina.room(room, "topic", |r| r.topic.as_str() == "topic-marker-6113")
+        .await;
+    let words = "text-marker-6113";
+    lina.say_in(room, MessageMode::Permanent, words).await;
+    kenji.message_in(room, words).await;
+    let fingerprints = [kenji.me(), lina.me()].map(|id| id.fingerprint().to_string());
+    let room_hex: String = room.0.iter().map(|b| format!("{b:02x}")).collect();
+    let mut homes = Vec::new();
+    for node in nodes {
+        homes.push(node.quit().await);
+    }
+    let services: Vec<String> = homes
+        .iter()
+        .map(|home| room_service(home, room).to_string())
+        .collect();
+
+    let logged = logs.0.lock().unwrap();
+    assert!(
+        logged.contains("room link"),
+        "nothing about rooms was captured"
+    );
+    let mut secrets = vec!["hideout6113", "topic-marker-6113", words, "6113", &room_hex];
+    secrets.extend(fingerprints.iter().map(String::as_str));
+    secrets.extend(services.iter().map(String::as_str));
+    for secret in secrets {
+        assert!(!logged.contains(secret), "logged: {secret}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_room_passphrase_puts_a_stranger_in_the_room_within_a_minute() {
+    let net = MemNetwork::new();
+    let clock = TokioClock(Instant::now());
+    let mut kenji = Home::new(&net, "kenji", clock.clone()).start();
+    let mut orin = Home::new(&net, "orin", clock).start();
+    let room = kenji.create_room("#den").await;
+    let started = Instant::now();
+    let shown = exchange(&mut kenji, &mut orin, Some(room)).await;
+    assert_eq!(shown, Some(RoomName::parse("den").unwrap()));
+    let view = orin.linked(room, &[kenji.me()]).await;
+    assert!(started.elapsed() < s(60), "{:?}", started.elapsed());
+    let me = view
+        .members
+        .iter()
+        .find(|m| m.identity == orin.me())
+        .unwrap();
+    assert!(me.by_phrase);
+    assert_eq!(me.invited_by, Some(kenji.me()));
+    // Without a question: the phrase was the consent.
+    let asked = orin
+        .within(s(1), |e| {
+            matches!(e, Event::RoomInvited { .. }).then_some(())
+        })
+        .await;
+    assert!(asked.is_empty());
+    kenji.linked(room, &[orin.me()]).await;
+}
+
+// The addition of task 14, and the commands' answers.
+
+#[tokio::test(start_paused = true)]
+async fn a_damaged_room_is_told_and_left_as_it_is() {
+    let (_net, mut nodes) = people(&[]).await;
+    let mut kenji = nodes.remove(0);
+    let room = kenji.create_room("#den").await;
+    let home = kenji.quit().await;
+    let garbage = b"not a room".to_vec();
+    home.store()
+        .update(|txn| txn.put(Table::Rooms, &room.0, &garbage))
+        .map_err(|e: StoreError| e)
+        .unwrap();
+    let mut kenji = home.start();
+    let unreadable = kenji
+        .wait("unreadable rooms", |e| match e {
+            Event::RoomsUnreadable(list) => Some(list.clone()),
+            _ => None,
+        })
+        .await;
+    assert_eq!(unreadable, vec![room]);
+    let rooms = kenji
+        .wait("rooms", |e| match e {
+            Event::Rooms(list) => Some(list.clone()),
+            _ => None,
+        })
+        .await;
+    assert!(rooms.is_empty());
+    let home = kenji.quit().await;
+    let kept = home.store().get(Table::Rooms, &room.0).unwrap().unwrap();
+    assert_eq!(kept.as_slice(), garbage.as_slice());
+}
+
+#[tokio::test(start_paused = true)]
+async fn room_commands_are_checked() {
+    let (_net, nodes, room) = den(&["lina", "noor"]).await;
+    let [mut kenji, mut lina, noor] = <[Node; 3]>::try_from(nodes).ok().unwrap();
+    // A plain member neither kicks nor invites.
+    lina.send(Command::ChangeRoom {
+        room,
+        op: RoomOp::Kick(noor.me()),
+    })
+    .await;
+    assert_eq!(lina.error().await, UserError::RoomRight);
+    lina.send(Command::CreatePhrase { room: Some(room) }).await;
+    assert_eq!(lina.error().await, UserError::NotInRoom);
+    // Nobody removes the owner.
+    kenji
+        .send(Command::ChangeRoom {
+            room,
+            op: RoomOp::Op(lina.me()),
+        })
+        .await;
+    lina.room(room, "moderator", |r| r.my_role == Some(Role::Moderator))
+        .await;
+    lina.send(Command::ChangeRoom {
+        room,
+        op: RoomOp::Kick(kenji.me()),
+    })
+    .await;
+    assert_eq!(lina.error().await, UserError::OwnerIsProtected);
+    kenji
+        .send(Command::Invite {
+            room,
+            who: lina.me(),
+        })
+        .await;
+    assert_eq!(kenji.error().await, UserError::AlreadyInRoom);
+    let unknown = RoomId([9; 32]);
+    kenji
+        .send(Command::Send {
+            to: Target::Room(unknown),
+            mode: MessageMode::Permanent,
+            body: Body::Text("lost".into()),
+        })
+        .await;
+    assert_eq!(kenji.error().await, UserError::NotInRoom);
+    // Ephemeral only: a permanent message is refused, an ephemeral one passes.
+    kenji
+        .send(Command::ChangeRoom {
+            room,
+            op: RoomOp::EphemeralOnly(Some(Timestamp(START))),
+        })
+        .await;
+    lina.room(room, "ephemeral only", |r| {
+        r.settings.ephemeral_since.is_some()
+    })
+    .await;
+    lina.send(Command::Send {
+        to: Target::Room(room),
+        mode: MessageMode::Permanent,
+        body: Body::Text("kept".into()),
+    })
+    .await;
+    assert_eq!(lina.error().await, UserError::EphemeralOnly);
+    lina.say_in(room, MessageMode::Ephemeral, "fleeting").await;
+    kenji.message_in(room, "fleeting").await;
+    drop(noor);
+}
+
+/// One link to `called` at `address`, opened as `me`: the stream if it is
+/// accepted.
+async fn link_once(
+    transport: &MemTransport,
+    me: &Identity,
+    called: PublicIdentity,
+    address: OnionAddress,
+) -> Option<tokio::io::DuplexStream> {
+    let attempt = transport.connect_once(&address, IsolationToken::fresh(), s(20));
+    let mut stream = attempt.await.ok()?;
+    let (mut auth, hello) = RoomClientAuth::new(me, called, address).unwrap();
+    write_frame(&mut stream, &hello).await.ok()?;
+    let offer = tokio::time::timeout(s(30), read_frame(&mut stream))
+        .await
+        .ok()?
+        .ok()?;
+    let proof = auth.on_frame(me, &offer).ok()?.send?;
+    write_frame(&mut stream, &proof).await.ok()?;
+    let theirs = tokio::time::timeout(s(30), read_frame(&mut stream))
+        .await
+        .ok()?
+        .ok()?;
+    auth.on_frame(me, &theirs).ok()?.link?;
+    Some(stream)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_member_linking_again_at_once_is_refused() {
+    let (net, nodes, room) = den(&["lina"]).await;
+    let [kenji, lina] = <[Node; 2]>::try_from(nodes).ok().unwrap();
+    let called = kenji.me();
+    let home = lina.quit().await;
+    let (store, profile) = Profile::unlock(home.dir.path(), PASSWORD).unwrap();
+    let book = RoomBook::load(&store).unwrap();
+    let mine = book.get(&room).unwrap();
+    let (_, address) = mine
+        .addresses()
+        .into_iter()
+        .find(|(who, _)| *who == called)
+        .unwrap();
+    let transport = net.transport();
+    transport
+        .set_client_key(&address, Some(&mine.keys.client))
+        .unwrap();
+    let me = &profile.identity;
+    // lina's own runtime linked just before it quit.
+    tokio::time::sleep(s(11)).await;
+    let first = link_once(&transport, me, called, address).await;
+    assert!(first.is_some(), "a member is linked");
+    drop(first);
+    tokio::time::sleep(s(1)).await;
+    // Its limits would start again with each link.
+    let again = link_once(&transport, me, called, address).await;
+    assert!(again.is_none(), "linked again at once");
+    tokio::time::sleep(s(11)).await;
+    assert!(link_once(&transport, me, called, address).await.is_some());
+    drop(kenji);
+}

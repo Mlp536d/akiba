@@ -6,10 +6,12 @@ use std::fmt;
 use akiba_messages::ephemeral::EphemeralError;
 use akiba_messages::permanent::PermanentError;
 use akiba_mls::MlsError;
+use akiba_mls::checks::Refusal;
 use akiba_proto::identity::{Fingerprint, Nick, PublicIdentity};
 use akiba_proto::message::{Body, MessageError, MessageKey, MessageMode, RoomId, Timestamp};
 use akiba_proto::phrase::AbortReason;
-use akiba_proto::room::RoomName;
+use akiba_proto::room::{OpRecord, OpRefusal, Role, RoomName, RoomOp, RoomSettings, Topic};
+use akiba_proto::session::RoomInviteId;
 use akiba_store::profile::ProfileError;
 use akiba_store::store::StoreError;
 use akiba_tor::{
@@ -19,7 +21,9 @@ use zeroize::Zeroizing;
 
 use crate::contacts::ContactError;
 use crate::handshake::InviteId;
+use crate::invites::InviteError;
 use crate::phrase::{PhraseError, VerificationCode};
+use crate::rooms::{RoomError, RoomStatus};
 use crate::session::SessionError;
 
 /// A contact phrase as typed or shown. Wiped on drop, hidden in `Debug`.
@@ -51,6 +55,13 @@ impl fmt::Debug for PhraseText {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ExchangeId(pub u64);
 
+/// Where a message goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Target {
+    Contact(PublicIdentity),
+    Room(RoomId),
+}
+
 #[derive(Debug)]
 pub enum Command {
     /// Answered by [`Event::PhraseCreated`]. `room`: a room phrase, which also
@@ -67,10 +78,32 @@ pub enum Command {
     ConfirmCode(ExchangeId),
     RejectCode(ExchangeId),
     Send {
-        to: PublicIdentity,
+        to: Target,
         mode: MessageMode,
         body: Body,
     },
+    /// A new private room, with this profile as its owner, alone in it.
+    CreateRoom(RoomName),
+    /// Invites a contact into a room; as owner or moderator only.
+    Invite {
+        room: RoomId,
+        who: PublicIdentity,
+    },
+    /// The answer to an [`Event::RoomInvited`].
+    AnswerInvite {
+        id: RoomInviteId,
+        accept: bool,
+    },
+    /// A change of the room: members, roles, topic or settings.
+    ChangeRoom {
+        room: RoomId,
+        op: RoomOp,
+    },
+    /// Asks to leave; another member commits it.
+    LeaveRoom(RoomId),
+    /// Erases a room this profile is no longer in, its messages included.
+    ForgetRoom(RoomId),
+    /// Also shown to the rooms, at the next renewal of the own keys.
     SetNick(Nick),
     RenameContact(PublicIdentity, Nick),
     /// Also forgets the ephemeral messages kept in memory; `erase`: and erases the
@@ -123,6 +156,33 @@ pub struct ContactView {
     pub room: RoomId,
     pub fingerprint: Fingerprint,
     pub online: bool,
+}
+
+/// One private room as this member sees it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RoomView {
+    pub room: RoomId,
+    pub name: RoomName,
+    pub topic: Topic,
+    pub settings: RoomSettings,
+    pub status: RoomStatus,
+    /// `None` once out of the room.
+    pub my_role: Option<Role>,
+    /// In the order they came in, this member included.
+    pub members: Vec<RoomMember>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RoomMember {
+    pub identity: PublicIdentity,
+    /// As its card shows it to the room.
+    pub nick: Nick,
+    pub role: Role,
+    /// Linked to this member now; always for this member itself.
+    pub online: bool,
+    pub joined_at: Timestamp,
+    pub invited_by: Option<PublicIdentity>,
+    pub by_phrase: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -214,6 +274,27 @@ pub enum Event {
     },
     /// An ephemeral message reached the end of its life.
     Expired(MessageKey),
+    /// Every room, at the start and after every change, links included.
+    Rooms(Vec<RoomView>),
+    /// The rooms of the profile that do not read back, at the start. They are
+    /// left as they are, without a service.
+    RoomsUnreadable(Vec<RoomId>),
+    /// A change of a room, to show in it.
+    RoomNotice {
+        room: RoomId,
+        at: Timestamp,
+        notice: OpRecord,
+    },
+    /// Ask the person, then [`Command::AnswerInvite`]. Again at each start
+    /// while it is not answered.
+    RoomInvited {
+        id: RoomInviteId,
+        from: PublicIdentity,
+        name: RoomName,
+        members: u16,
+    },
+    /// Nothing more comes of this invitation, on either side.
+    RoomInviteOver(RoomInviteId),
     Error(UserError),
 }
 
@@ -250,9 +331,27 @@ pub enum UserError {
     ContactConflict { name: Nick },
     #[error("not one of your contacts")]
     UnknownContact,
-    /// Not in this room, or not owner or moderator of it.
+    /// Not in this room, or not owner or moderator of it to invite.
     #[error("you cannot invite anyone into this room")]
     NotInRoom,
+    /// Only the owner, or the owner and the moderators, may do this.
+    #[error("you are not allowed to do this in this room")]
+    RoomRight,
+    #[error("nobody can remove the owner of a room")]
+    OwnerIsProtected,
+    #[error("this person is in the room already")]
+    AlreadyInRoom,
+    #[error("{nick} is banned from this room: unban them first")]
+    BannedHere { nick: Nick },
+    /// The room, or one of its lists, has no place left.
+    #[error("this room is full")]
+    RoomFull,
+    #[error("there are 20 rooms already")]
+    TooManyRooms,
+    #[error("this room keeps ephemeral messages only")]
+    EphemeralOnly,
+    #[error("too many invitations wait for this person already")]
+    TooManyInvites,
     #[error("the message is too long")]
     MessageTooLong,
     #[error("too many ephemeral messages are kept already")]
@@ -383,6 +482,58 @@ impl From<TransportError> for UserError {
             TransportError::Bootstrap(_) => UserError::TorBlocked,
             TransportError::Bridge(e) => UserError::Bridge(e),
             TransportError::Launch(_) | TransportError::Config(_) => UserError::OnionService,
+        }
+    }
+}
+
+impl From<OpRefusal> for UserError {
+    fn from(e: OpRefusal) -> UserError {
+        match e {
+            OpRefusal::OwnerIsProtected => UserError::OwnerIsProtected,
+            OpRefusal::AlreadyMember => UserError::AlreadyInRoom,
+            OpRefusal::RoomFull | OpRefusal::TooMany => UserError::RoomFull,
+            // Banned: told with the nick by the caller, which has the list.
+            OpRefusal::NotAllowed
+            | OpRefusal::NotAMember
+            | OpRefusal::Banned
+            | OpRefusal::NothingToDo
+            | OpRefusal::OwnerMustHandOver => UserError::RoomRight,
+        }
+    }
+}
+
+impl From<RoomError> for UserError {
+    fn from(e: RoomError) -> UserError {
+        match e {
+            RoomError::Full { .. } => UserError::TooManyRooms,
+            RoomError::Exists => UserError::AlreadyInRoom,
+            RoomError::Damaged => UserError::ProfileDamaged,
+            RoomError::NotMember => UserError::NotInRoom,
+            RoomError::EphemeralOnly => UserError::EphemeralOnly,
+            RoomError::CannotDelete => UserError::CannotDelete,
+            RoomError::Message(e) => e.into(),
+            RoomError::Ephemeral(e) => e.into(),
+            RoomError::Log(e) => e.into(),
+            RoomError::Mls(MlsError::Refused(Refusal::Op(e))) => e.into(),
+            RoomError::Mls(e) => e.into(),
+            RoomError::Store(e) => e.into(),
+            RoomError::Unstaged | RoomError::TooFast | RoomError::Broken | RoomError::Chain(_) => {
+                UserError::Internal
+            }
+        }
+    }
+}
+
+impl From<InviteError> for UserError {
+    fn from(e: InviteError) -> UserError {
+        match e {
+            InviteError::Refused(e) => e.into(),
+            InviteError::NotInRoom | InviteError::Unknown => UserError::NotInRoom,
+            InviteError::TooMany => UserError::TooManyInvites,
+            InviteError::Damaged => UserError::ProfileDamaged,
+            InviteError::Mls(e) => e.into(),
+            InviteError::Store(e) => e.into(),
+            InviteError::Room(e) => e.into(),
         }
     }
 }

@@ -16,8 +16,17 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
                 _ => None,
             })
             .collect();
+        let answering_rooms: HashSet<(RoomId, PublicIdentity)> = self
+            .connections
+            .values()
+            .filter_map(|c| match c.stage {
+                Stage::RoomOutgoing(room, _, who) => Some((room, who)),
+                _ => None,
+            })
+            .collect();
         let ringing = self.calls.values().filter(|c| c.running.is_some()).count();
-        let free = MAX_CALLS.saturating_sub(answering.len() + ringing);
+        let busy = answering.len() + answering_rooms.len() + ringing + self.ringing_rooms();
+        let free = MAX_CALLS.saturating_sub(busy);
         if free == 0 {
             return;
         }
@@ -39,11 +48,20 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
             let pause = if soon { CALL_SOON } else { CALL_LATE };
             let turn = call.ended.map(|ended| ended + pause);
             if turn.is_none_or(|turn| now >= turn) {
-                due.push((turn, !waiting, id, contact.onion));
+                due.push((turn, !waiting, rooms::Due::Contact(id, contact.onion)));
             }
         }
-        due.sort_by_key(|(turn, idle, ..)| (*turn, *idle));
-        for (.., id, onion) in due.into_iter().take(free) {
+        let room_due = self.due_room_calls(now, &answering_rooms);
+        due.extend(room_due.into_iter().map(|(turn, due)| (turn, true, due)));
+        due.sort_by_key(|(turn, idle, _)| (*turn, *idle));
+        for (.., due) in due.into_iter().take(free) {
+            let (id, onion) = match due {
+                rooms::Due::Contact(id, onion) => (id, onion),
+                rooms::Due::Room(room, who, address) => {
+                    self.call_member(room, who, address);
+                    continue;
+                }
+            };
             let number = self.new_id();
             let (transport, inbox) = (self.transport.clone(), self.inbox.clone());
             let task = Task::spawn(async move {
@@ -158,6 +176,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
                     self.show_online(contact, true);
                 }
                 self.carry_out(&contact, out);
+                self.resume_invites(contact);
             }
             Err(e) => {
                 send_close(&link);
@@ -222,8 +241,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
                     self.out.extend(full);
                 }
                 SessionOut::GroupRecreated => info!("conversation keys recreated"),
-                // Rooms come to the runtime with plan 3, task 16.
-                SessionOut::Room(_) => {}
+                SessionOut::Room(payload) => self.on_room_payload(*contact, payload),
                 SessionOut::Close(reason) => {
                     info!(?reason, "session closed");
                     over = true;
@@ -307,6 +325,8 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
                 Stage::Exchange(exchange) => {
                     self.abort(&connection.link, exchange, AbortReason::Cancelled);
                 }
+                // Room links have no word to close: the connection ends.
+                Stage::RoomIncoming(..) | Stage::RoomOutgoing(..) | Stage::RoomLinked(..) => {}
                 _ => send_close(&connection.link),
             }
         }
@@ -406,6 +426,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         for contact in contacts {
             self.show_conversation(&contact);
         }
+        self.show_rooms_at_start();
         self.show_nick();
     }
 

@@ -7,6 +7,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
+use std::hash::Hash;
 use std::time::Duration;
 
 use akiba_messages::clock::Clock;
@@ -248,22 +249,30 @@ pub enum Admission {
     RejectNew,
 }
 
-/// One session per contact. When both sides connect at once, both keep the
-/// connection opened by the smaller identity key.
-#[derive(Default)]
-pub struct SessionRegistry {
+/// One session per contact, or one link per room and member (`K`). When both
+/// sides connect at once, both keep the connection opened by the smaller
+/// identity key.
+pub struct SessionRegistry<K = PublicIdentity> {
     /// Contact, and who opened its session.
-    open: HashMap<PublicIdentity, PublicIdentity>,
+    open: HashMap<K, PublicIdentity>,
 }
 
-impl SessionRegistry {
-    pub fn new() -> SessionRegistry {
+impl<K> Default for SessionRegistry<K> {
+    fn default() -> SessionRegistry<K> {
+        SessionRegistry {
+            open: HashMap::new(),
+        }
+    }
+}
+
+impl<K: Hash + Eq + Clone> SessionRegistry<K> {
+    pub fn new() -> SessionRegistry<K> {
         SessionRegistry::default()
     }
 
     /// Only for an authenticated connection: a claimed identity must not close
     /// someone else's session. `client` is the side that connected.
-    pub fn admit(&mut self, contact: &PublicIdentity, client: PublicIdentity) -> Admission {
+    pub fn admit(&mut self, contact: &K, client: PublicIdentity) -> Admission {
         match self.open.get(contact) {
             Some(current) if current.to_bytes() < client.to_bytes() => Admission::RejectNew,
             current => {
@@ -271,14 +280,14 @@ impl SessionRegistry {
                     Some(_) => Admission::ReplaceExisting,
                     None => Admission::Keep,
                 };
-                self.open.insert(*contact, client);
+                self.open.insert(contact.clone(), client);
                 admission
             }
         }
     }
 
     /// The current session with `contact` ended (not one that was replaced).
-    pub fn release(&mut self, contact: &PublicIdentity) {
+    pub fn release(&mut self, contact: &K) {
         self.open.remove(contact);
     }
 }

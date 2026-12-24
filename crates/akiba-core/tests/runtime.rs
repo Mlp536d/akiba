@@ -10,7 +10,7 @@ use akiba_core::Connection;
 use akiba_core::contacts::{Contact, ContactBook, MAX_CONTACTS, OnionKeys};
 use akiba_core::events::{
     Command, ContactView, Event, ExchangeId, ExchangeOutcome, MessageState, MessageView,
-    PhraseText, UserError,
+    PhraseText, Target, UserError,
 };
 use akiba_core::framing::{read_frame, write_frame};
 use akiba_core::handshake::{InviteId, NewContact};
@@ -218,7 +218,7 @@ impl<T: Transport + Clone> Node<T> {
 
     async fn say(&mut self, to: PublicIdentity, mode: MessageMode, text: &str) -> MessageKey {
         self.send(Command::Send {
-            to,
+            to: Target::Contact(to),
             mode,
             body: Body::Text(text.into()),
         })
@@ -725,7 +725,7 @@ async fn a_removed_contact_is_cut_off() {
     assert!(lina.within(s(1800), back).await.is_none());
     kenji
         .send(Command::Send {
-            to: lina.me(),
+            to: Target::Contact(lina.me()),
             mode: MessageMode::Ephemeral,
             body: Body::Text("nobody".into()),
         })
@@ -926,7 +926,7 @@ async fn a_message_too_long_is_refused_here() {
     let (_net, mut kenji, lina) = friends().await;
     kenji
         .send(Command::Send {
-            to: lina.me(),
+            to: Target::Contact(lina.me()),
             mode: MessageMode::Permanent,
             body: Body::Text("a".repeat(4097)),
         })
