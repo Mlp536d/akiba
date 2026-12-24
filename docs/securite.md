@@ -1,6 +1,6 @@
 # Sécurité d'Akiba - modèle de menaces et mesures
 
-Date : 18/12/2026, mise à jour le 23/12/2026 à la fin du plan 2 (version 3, alignée sur la [conception validée](superpowers/specs/2026-12-18-akiba-conception.md)). Complète la section 4 de [cadrage.md](cadrage.md).
+Date : 18/12/2026, mise à jour le 23/12/2026 à la fin du plan 2 et le 24/12/2026 à la fin du plan 3 (version 4, alignée sur la [conception validée](superpowers/specs/2026-12-18-akiba-conception.md)). Complète la section 4 de [cadrage.md](cadrage.md).
 
 ## Actifs à protéger
 
@@ -23,7 +23,7 @@ Le lobby et les salons publics ne sont pas des actifs confidentiels : tout ce qu
 | Inconnu dans le lobby ou un salon public | Spam, harcèlement, demandes de contact en masse, suivi des heures de présence | Preuve de travail, limites de débit, bannissements appliqués par les relais, `/ignore`, consentement obligatoire pour devenir contact. Adresse publique renouvelée à chaque session | Pseudo et heures de présence visibles par les présents (compromis assumé) |
 | Usurpateur de pseudo | Se faire passer pour quelqu'un | Empreinte courte de la clé, nom local pour les contacts, empreinte affichée en cas de doublon ou de pseudo qui ressemble à un autre (même squelette UTS 39, `сор` cyrillique et `cop`), pseudos refusés s'ils contiennent un caractère invisible ou déconseillé ou s'ils mêlent des alphabets, rôles liés à la clé | Une personne qui ne regarde pas l'empreinte |
 | Personne ayant intercepté une phrase code | Devenir contact, ou entrer dans un salon à la place de la personne prévue | Usage unique, expiration, annulation, code de vérification de 8 chiffres comparé par un autre canal, confirmation par les deux personnes | La personne légitime doit signaler si elle n'a pas pu entrer |
-| Membre malveillant d'un salon | Copier, faire des captures, inonder le salon, garder les éphémères avec un client modifié, falsifier l'historique qu'il retransmet | Limites de débit à chaque relais, exclusion et bannissement MLS, signature interne de l'auteur sur chaque message | **Limite assumée** : on ne peut pas empêcher un membre de garder ce qu'il a lu |
+| Membre malveillant d'un salon | Copier, faire des captures, inonder le salon, garder les éphémères avec un client modifié, falsifier l'historique qu'il retransmet, suivre la présence des autres, faire revenir les autres par commit externe | Limites de débit sur chaque liaison, exclusion et bannissement MLS, signature interne de l'auteur sur chaque message, chaque changement rejoué selon les règles | **Limites assumées** : on ne peut pas empêcher un membre de garder ce qu'il a lu ; il voit le pseudo, la présence et l'adresse du service du salon de chacun ; il peut provoquer des retours en série (voir « Vie d'un salon privé ») |
 | Modérateur malveillant | Exclure ou bannir à tort | Le owner retire le modérateur et peut débannir. Personne ne peut exclure le owner | Les dégâts commis avant que le owner réagisse |
 | Vol de la clé du owner du lobby | Nommer de faux modérateurs du lobby, annoncer une fausse mise à jour | Clé gardée hors ligne. Empreintes SHA-256 des binaires publiées par un autre canal et à comparer | Les utilisateurs qui installent sans comparer l'empreinte |
 | Vol ou saisie de l'ordinateur | Analyser le disque | Éphémère jamais sur disque. Tout le reste chiffré avec la clé dérivée du mot de passe (Argon2id), clés d'enregistrement opaques | Un mot de passe faible. La taille de la base. Les gardes Tor et les ponts utilisés, qu'arti écrit en clair. Le swap, l'hibernation et les vidages mémoire (le mot de passe tapé y passe : Slint n'efface pas le texte de ses champs) : recommander le chiffrement du disque |
@@ -54,12 +54,13 @@ L'interface native (Slint, ADR 0007) supprime la surface « webview » de la ver
   - valeurs complétées jusqu'à des tailles par paliers ;
   - un enregistrement de contrôle vérifie le mot de passe.
 - Les clés déchiffrées restent en mémoire pendant la session et sont effacées à la fermeture (`zeroize`).
-- **Salon abîmé** : un salon dont les enregistrements ne se relisent pas est mis de côté. Les autres salons se chargent, il est signalé comme illisible, et ses enregistrements ne sont ni effacés ni réécrits : il garde sa place dans la liste des salons et compte dans les 20. Seuls une liste des salons illisible ou un profil hors d'atteinte (droits, verrou, disque) empêchent de charger tous les salons.
+- **Salon abîmé** : un salon dont les enregistrements ne se relisent pas est mis de côté. Les autres salons se chargent, il est signalé comme illisible, et ses enregistrements ne sont ni effacés ni réécrits : il garde sa place dans la liste des salons et compte dans les 20. Seuls une liste des salons illisible ou un profil hors d'atteinte (droits, verrou, disque) empêchent de charger tous les salons. L'oublier (« Forget », après une question) efface ses messages, son enregistrement et son groupe ; si son enregistrement lui-même ne se relit pas, ses certificats restent sur le disque, chiffrés et inaccessibles, faute de savoir où ils sont.
 
 ### Services onion (ADR 0011)
 
 - **Public**, renouvelé à chaque session : lobby, salons publics, demandes de contact.
-- **Privé**, durable, avec « restricted discovery » : seuls les contacts et les co-membres des salons privés peuvent le joindre. Un contact supprimé peut encore l'atteindre pendant quelques minutes (la nouvelle liste est publiée à nouveau pour ne pas être perdue par arti), ou plus s'il a gardé l'ancien descripteur : la session le refuse après l'avoir authentifié (ADR 0002).
+- **Privé des contacts**, durable, avec « restricted discovery » : seuls les contacts peuvent le joindre. Un contact supprimé peut encore l'atteindre pendant quelques minutes (la nouvelle liste est publiée à nouveau pour ne pas être perdue par arti), ou plus s'il a gardé l'ancien descripteur : la session le refuse après l'avoir authentifié (ADR 0002).
+- **Un privé par salon** (plan 3), avec ses propres clés tirées au hasard : seuls les co-membres peuvent le joindre, et pendant 7 jours les personnes sorties du salon, pour l'apprendre. Quitter le salon éteint son adresse. Deux salons n'ont ni adresse ni clé communes, et aucun n'a celles des contacts : rien ne relie une personne d'un salon à l'autre par le réseau. 20 salons au plus.
 - **Temporaire**, une heure au plus, le temps d'une phrase.
 - Vanguards « lite » pour les utilisateurs, « full » pour les nœuds d'amorçage.
 - **Premier lancement** : avant toute connexion, l'application demande comment joindre Tor, directement ou par un pont, et garde la réponse, chiffrée, dans le profil. Rien ne part sur le réseau avant cette réponse. Un profil créé avant cette question la reçoit une fois. Une réponse illisible n'est jamais prise pour « direct ».
@@ -102,23 +103,41 @@ L'interface native (Slint, ADR 0007) supprime la surface « webview » de la ver
 ### Droits dans un groupe MLS (ADR 0003)
 
 - Seuls le owner et les modérateurs proposent d'ajouter, d'exclure ou de bannir quelqu'un. Personne ne peut exclure ni bannir le owner.
-- N'importe quel membre valide une proposition autorisée, un départ ou le renouvellement de ses propres clés. Chaque membre vérifie qu'une validation reçue ne contient que des changements autorisés.
-- Seul le owner nomme et retire les modérateurs, règle le salon et le transmet.
-- Validations simultanées : owner, puis modérateur le plus ancien, puis plus petite empreinte.
+- N'importe quel membre valide un départ (`/part`) ou renouvelle ses propres clés. Un owner ou un modérateur valide toujours lui-même ce qu'il demande. Chaque membre vérifie qu'une validation reçue ne contient que des changements autorisés.
+- Seul le owner nomme et retire les modérateurs, règle le salon et le transmet. Après `/owner`, l'ancien owner devient le dernier des modérateurs.
+- **État lié à l'époque** (ADR 0014) : l'état du salon (owner, modérateurs, membres, bannis, réglages) vit dans le contexte du groupe MLS. Un commit qui le change est refusé si le nouvel état n'est pas exactement celui que donnent les règles, appliquées à son auteur. Tous les membres d'une même époque ont donc la même table des rôles.
+- Validations simultanées : fenêtre de collecte de 10 s, puis owner, modérateur le plus ancien, plus petite empreinte.
+- **Salon scindé** : chaque commit porte un certificat signé par son auteur. À la rencontre de deux moitiés, la branche gagnante est choisie de la même façon partout, et le membre de la branche écartée revient par un commit externe qui ne remplace que sa propre feuille, après avoir rejoué chaque changement de la branche gagnante selon les règles.
 
 ### Rattrapage d'un salon privé (plan 3)
 
 - À l'ouverture d'un lien, puis toutes les 5 min, deux membres comparent un résumé de ce qu'ils ont : par heure pour les éphémères, par jour pour les permanents. Seuls les messages manquants sont demandés : 100 au plus par demande, 32 Kio au plus par réponse, 30 demandes par 10 s. Les réponses demandées ne comptent pas dans la limite de débit du lien, les demandes si.
-- Chaque message reçu par rattrapage est vérifié avant d'être gardé : signature de l'auteur, bon salon, auteur membre, ancien membre ou banni, date dans ce que ce membre a le droit de recevoir, et réglage « Ephemeral only ». Un message modifié par le membre qui le retransmet, ou écrit par quelqu'un qui n'a jamais été dans le salon, est refusé et le lien est coupé.
+- Chaque message reçu par rattrapage est vérifié avant d'être gardé : signature de l'auteur, bon salon, auteur membre ou ancien membre (jamais un banni : rien de ce qu'il écrit n'est repris, même daté d'avant son bannissement, conception 5.7), date dans ce que ce membre a le droit de recevoir, et réglage « Ephemeral only ». Un message modifié par le membre qui le retransmet, ou écrit par quelqu'un qui n'a jamais été dans le salon, est refusé et le lien est coupé.
 - **« History for new members »** désactivé : chacun ne sert à un nouveau venu que ce qui est daté après son arrivée, et le client du nouveau venu refuse lui-même ce qui est plus ancien que son arrivée, à l'heure de son propre ordinateur. Un membre au client modifié ne peut donc pas lui faire accepter le passé.
 - **« Ephemeral only »** : un message permanent daté après le réglage est refusé, en direct comme par rattrapage. Ceux d'avant restent et sont toujours transmis.
-- **Suppression pour tous** dans un salon : par l'auteur, ou par quelqu'un qui est ou a été owner ou modérateur du salon. Elle est signée, gardée, et atteint les absents par le rattrapage. Toute autre suppression reçue est ignorée.
+- **Suppression pour tous** dans un salon : par l'auteur, ou par le owner ou un modérateur du moment. Elle est signée, gardée, et atteint les absents par le rattrapage, tant que celui qui l'a faite garde son rôle. Toute autre suppression reçue est ignorée, celle d'un ancien modérateur comprise.
 - **Effacement** : un salon effacé sur cet ordinateur ne se remplit pas de nouveau avec ce que les autres membres gardent d'avant l'effacement.
 - **Horloge** : un éphémère daté de plus de 5 min dans le futur est refusé, et l'écart est signalé. Une horloge fausse chez le nouveau venu ne lui donne pas accès aux messages écrits avant son arrivée.
 - **Limites assumées** :
   - la date d'un message est choisie par son auteur : un auteur malveillant peut antidater un message permanent pour contourner « Ephemeral only ». Il ne peut le faire que pour ses propres messages. Une horloge en avance chez un auteur a un effet voisin : ses messages permanents écrits peu avant l'arrivée d'un nouveau venu lui parviennent même sans « History for new members » ;
   - la date d'arrivée inscrite dans le salon vient de l'horloge de celui qui invite. Si elle retarde, un nouveau venu au client modifié peut recevoir des membres honnêtes les messages écrits peu avant son arrivée, d'autant que cette horloge retarde ;
-  - comme pour une conversation, une suppression ne retire que les copies des clients non modifiés, et un membre peut garder ce qu'il a lu.
+  - comme pour une conversation, une suppression ne retire que les copies des clients non modifiés, et un membre peut garder ce qu'il a lu ;
+  - une suppression faite par un modérateur n'atteint pas un absent qui revient après que ce modérateur a perdu son rôle : cet absent garde le message, et peut le servir à un nouveau venu qui voit l'historique ;
+  - un ancien membre (parti ou exclu, pas banni) peut faire passer, par un membre complice au client modifié, des messages signés de son nom et datés comme il veut : les messages des anciens membres restent ceux du salon, et la date d'un départ n'est pas gardée dans l'état du salon.
+
+### Vie d'un salon privé (plan 3)
+
+- **Ce que voient les co-membres** : chaque membre voit le pseudo, la carte (adresse du service du salon, clé d'accès) et la présence de chacun des autres, donc ses heures de connexion tant qu'il est dans le salon. L'adresse est propre au salon : elle ne le relie ni aux autres salons ni aux contacts. Celui qui entre le lit avant d'accepter : « Members will see your nickname and that you are online. »
+- **Départ du owner** : `/owner pseudo` transmet le salon ; sinon, le modérateur nommé le plus tôt devient owner ; sans modérateur, l'application prévient avant `/part` que le salon restera sans owner. Un owner qui a perdu son profil n'est jamais remplacé d'office.
+- **Limites assumées** :
+  - **membre longtemps absent** : ses clés ne tournent pas tant qu'il ne revient pas : il garde de vieux secrets d'époque (ADR 0014), et le renouvellement régulier ne protège que les membres en ligne. À son retour, il rattrape les messages permanents, mais les éphémères de plus de 12 h sont perdus pour lui. Les commits manqués ne sont gardés que 30 jours (ou 64 Mio par salon) : au-delà, il revient par un commit externe. Exclu pendant son absence, il ne l'apprend que s'il revient dans les 7 jours ; après, le salon reste muet pour lui ;
+  - **retours en série** : un membre malveillant peut signer des certificats d'une branche à petite empreinte, ou d'une branche qui n'existe pas, et faire croire aux autres qu'ils ont perdu. Ils reviennent par commit externe et refont leurs changements, une fois par salon et par 10 min au plus (compté en mémoire : un redémarrage remet le compte à zéro). Il ne peut ni se donner un rôle ni faire entrer quelqu'un : chaque changement est rejoué selon les règles. Il est nommé par ses certificats, signés de son identité, et le owner ou un modérateur peut l'exclure ;
+  - **heures choisies par les auteurs** : la date d'un message est celle de son auteur, la date d'arrivée d'un membre celle de qui l'ajoute, la date de départ d'« Ephemeral only » celle du owner. Aucune n'est vérifiée contre une autre horloge : un owner dont l'horloge retarde rend refusés, chez les absents, les messages permanents écrits entre la date qu'il inscrit et le moment où il active le réglage ;
+  - une carte de membre peut montrer l'adresse d'un contact ou d'un autre salon : la clé d'accès gardée pour cette adresse est alors remplacée, et les appels vers elle peuvent échouer tant que ce membre garde cette carte. C'est un déni de service : rien n'est révélé ;
+  - la durée de vie d'un KeyPackage n'est vérifiée que par qui l'ajoute (sinon un même commit scinderait le salon selon les horloges) : un owner ou un modérateur malveillant peut réutiliser un KeyPackage expiré d'une personne qu'il a de toute façon le droit d'ajouter ;
+  - le nombre de membres annoncé dans une invitation (« lina invites you to #family (6 members) ») est celui que dit l'invitant : l'invité ne vérifie, à l'entrée, que l'identifiant et le nom du salon ;
+  - deux bannis aux pseudos qui se ressemblent s'affichent pareil dans la liste des bannis (« Unban sam » deux fois) : débannir le mauvais le rend seulement de nouveau invitable ;
+  - les éphémères d'un salon quitté restent en mémoire jusqu'à leur expiration (12 h), en lecture seule. Ils ne sont jamais écrits sur disque.
 
 ### Salons publics et lobby
 

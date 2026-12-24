@@ -11,7 +11,7 @@ La conception couvre plusieurs sous-systèmes indépendants (Tor, crypto de grou
 | [0 - Spikes](2026-12-18-akiba-plan-0-spikes.md) | 0 | Tor (arti), MLS X-Wing, interface Slint | - | Exécuté le 19/12/2026 (sous Windows), fusionné |
 | [1 - Socle](2026-12-18-akiba-plan-1-socle.md) | 1 | Workspace, CI, identité, format des messages, base chiffrée, profil, éphémère 12 h, journal permanent | - | Exécuté, fusionné le 19/12/2026 |
 | [2 - Contacts](2026-12-19-akiba-plan-2-contacts.md) | 2 | Abstraction Tor, services onion, phrase de contact, conversations privées, premiers écrans | 0 (Tor, MLS, liste de vérifications Slint du porteur), 1 | Exécuté sous Windows et fusionné le 23/12/2026 (`f34a261`, CI verte sur les 3 OS), sauf une partie de la tâche 19 (ponts) |
-| [3 - Salons privés](2026-12-23-akiba-plan-3-salons.md) | 3 | Compléments des conversations (place disque, effacement, choix de Tor au premier lancement), rôles, invitations, sanctions, réglages du owner, ordre des validations MLS, reprise d'un salon scindé, rattrapage entre deux membres | 2 | Rédigé le 23/12/2026, à exécuter |
+| [3 - Salons privés](2026-12-23-akiba-plan-3-salons.md) | 3 | Compléments des conversations (place disque, effacement, choix de Tor au premier lancement), rôles, invitations, sanctions, réglages du owner, ordre des validations MLS, reprise d'un salon scindé, rattrapage entre deux membres | 2 | Exécuté sous Windows du 23 au 24/12/2026 sur la branche `phase-3-salons`, pas encore poussé ni fusionné |
 | 4 - Mesh | 4 | Gossip à 6 voisins, relais des messages en direct, vérifications avant relais, rattrapage à plus de deux, banc simulé | 3 | À rédiger |
 | 5 - Lobby et salons publics | 5 | Amorçage, clé du owner du lobby, annuaire, preuves de travail, demandes de contact | 4 | À rédiger |
 | 6 - Médias | 6 | Ré-encodage, annonce, essaim | 4 | À rédiger |
@@ -28,7 +28,7 @@ La conception couvre plusieurs sous-systèmes indépendants (Tor, crypto de grou
 
 ## Contraintes reportées du plan 0
 
-Les lignes « Plan 3 » de cette section sont prises en charge par le [plan 3](2026-12-23-akiba-plan-3-salons.md) : son tableau final donne la tâche et le test de chacune.
+Les lignes « Plan 3 » de cette section sont faites par le [plan 3](2026-12-23-akiba-plan-3-salons.md) : son tableau final donne la tâche et le test de chacune.
 
 Les lignes « Plan 2 » de cette section et de la suivante sont faites, sauf mention contraire : le tableau en fin de [plan 2](2026-12-19-akiba-plan-2-contacts.md) donne la tâche et le test de chacune. Ce qui manque est repris dans « Contraintes reportées du plan 2 ».
 
@@ -92,7 +92,7 @@ Tranchées le 23/12/2026, en rédigeant le plan 3 : demander avant la première 
 
 ### Plan 3
 
-Toutes ces lignes sont reprises dans le tableau final du [plan 3](2026-12-23-akiba-plan-3-salons.md), avec une tâche et un test, ou un report.
+Toutes ces lignes sont faites par le [plan 3](2026-12-23-akiba-plan-3-salons.md) (son tableau final donne la tâche et le test de chacune), sauf les deux reportées plus bas (plans 4 et 5).
 
 - **Phrase de salon : les deux personnes confirment**, comme pour la phrase de contact (décision 9 du plan 2). La conception (5.3), l'ADR 0005 et la maquette 2 ont été corrigés le 23/12/2026.
 - **Répartition des clés sur plusieurs services privés**, par l'application (149 contacts et co-membres au plus par service aujourd'hui, refus au-delà).
@@ -118,6 +118,34 @@ Toutes ces lignes sont reprises dans le tableau final du [plan 3](2026-12-23-aki
 - **Plan 8** : écran de changement de mot de passe, et décider s'il tire une nouvelle clé de données (reporté du plan 3).
 - **Plan 8** : les lignes d'une longue conversation sont reconstruites chaque seconde, à mesurer sur des milliers de messages ; une conversation ouverte compte comme lue même si la fenêtre est réduite ; à voir dans la vraie fenêtre, car seulement testé : codes différents, interruption, `/msg`, `/nick`, « Copy », avertissement Snowflake.
 - **Plan 9** : les installateurs livrent `OFL.txt` (JetBrains Mono) et lyrebird à côté de l'exécutable.
+
+## Contraintes reportées du plan 3
+
+Le plan 3 a fait toutes les lignes « Plan 3 » des contraintes reportées des plans 0 et 2 : son tableau final donne la tâche et le test de chacune. Ce qui suit vient de ses tâches, de leurs revues et de la revue finale. Les limites acceptées sont dans [Sécurité](../../securite.md) (« Vie d'un salon privé »).
+
+### À finir pour clore la phase 3
+
+- **Essai réel par le porteur** : trois profils dans la vraie application, par le vrai réseau Tor (phrase de salon, invitation, messages, réglages, menu d'un membre, `/kick`), puis à plusieurs PC. Le test `three_runtimes_in_a_room_over_real_tor` couvre le cœur, pas les écrans.
+- **CI** sur la branche, et `tor.yml` (accord du porteur pour pousser).
+
+### Plan 4 (mesh)
+
+- **Relais des messages en direct** : un message ne va aujourd'hui qu'aux membres liés à son auteur ; les autres l'ont par rattrapage (résumés toutes les 5 min). Gossip à 6 voisins, rattrapage à plus de deux, banc simulé à 20, 200 et 2 000 nœuds pour le critère « salon privé invisible » (conception, section 7).
+- **Salon scindé longtemps** : au-delà de 1 024 certificats ou de 256 états depuis la séparation, il ne se recolle pas. La limite d'un changement de branche par salon et par 10 min est en mémoire : un redémarrage la remet à zéro.
+- **Carte de membre qui montre l'adresse d'un contact, de notre service ou d'un autre salon** : la clé d'accès gardée pour cette adresse est remplacée (remarque de la revue de la tâche 16, déni de service seulement). `sync_room` et `close_run` doivent ignorer toute adresse tenue ailleurs, à la pose comme au retrait, avec un test qui forge une telle carte dans un runtime.
+- **Lier un KeyPackage à un salon** (extension vérifiée par chaque membre), pour qu'un invitant owner ou modérateur ailleurs ne puisse pas s'en servir dans un autre de ses salons.
+- **Durcissement des invitations** : mettre l'identifiant du salon dans l'offre de la phrase et dans l'accord qui suit ; quand un salon perdu est repris, vérifier que la nouvelle entrée prolonge l'ancienne (même owner, certificats à la suite).
+- **Nombre de membres d'une invitation** : le comparer au Welcome à l'entrée, ou l'écrire comme ce que dit l'invitant (remarque de la revue de la tâche 19).
+- **Tests manquants** : `RoomOut::Deliver` pendant un départ (`Leaving`) n'est couvert par aucun test (vérifié par mutation) ; deux corrections d'une ligne de la tâche 13 (fenêtre reconstruite après un retour à la même époque, états d'un trou avant un nouvel ajout non servis) n'ont pas de test.
+- **Hygiène** : `item_size` (rattrapage) encode un tampon temporaire qui n'est pas effacé ; il ne contient pas de secret, le contenu est déjà en clair en mémoire.
+- **Hygiène** : `RoomName`, `Topic`, `RoomState`, `OpRecord`, `MemberCard` et `RoomView` dérivent `Debug`. Rien ne les journalise aujourd'hui, mais un `?state` ajouté plus tard écrirait des noms de salon et des adresses dans les journaux : leur donner un `Debug` masqué, comme `DmPayload` (remarque de la revue de sécurité de fin de phase).
+
+### Plan 8 (finitions de l'interface)
+
+- **Bannis aux pseudos qui se ressemblent** : la liste des réglages les montre pareils (« Unban sam » deux fois) ; compter les autres bannis dans `member_ambiguous` et montrer l'empreinte.
+- **Menu d'un membre** : le membre choisi n'est pas mis en valeur dans la colonne de droite (son nom est en tête du menu).
+- **Listes** : un clic désigne une place dans la liste au moment du clic ; une liste qui change à cet instant précis peut viser la ligne voisine (le menu et les questions nomment la personne avant toute sanction).
+- **Profil du plan 2 dont le pseudo est désormais refusé** (lettres invisibles ou alphabets mêlés) : il s'ouvre, mais un correspondant à jour refuse ce pseudo à l'échange d'une phrase. L'interface ne dit pas qu'il faut `/nick`.
 
 ### À chaque mise à jour de dépendance
 

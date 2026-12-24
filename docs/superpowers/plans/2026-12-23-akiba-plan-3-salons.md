@@ -1017,11 +1017,13 @@ proptest! { #[test] fn room_frame_decode_never_panics(..) }
 - Modifier : `docs/plan-realisation.md`, la feuille de route, `docs/securite.md`, `README.md`, `CLAUDE.md` (État, liste des crates), ADR touchés
 - Test : `crates/akiba-core/tests/room_runtime.rs`
 
-- [ ] **Étape 1 : test réel** `three_runtimes_in_a_room_over_real_tor` (`#[ignore = "needs the Tor network"]`) : phrase, un message de chacun, `/kick`. Le lancer sous Windows, l'ajouter à `tor.yml`.
-- [ ] **Étape 2 : documents.** Chaque ligne des deux tableaux ci-dessous renvoie à un test qui existe ; ce qui manque est reporté, avec son plan. Limites nouvelles dans `docs/securite.md` : co-membres qui voient pseudo, présence et adresse du service du salon ; membre longtemps absent ; retours en série provoqués par un membre malveillant ; heures choisies par les auteurs.
+- [x] **Étape 1 : test réel** `three_runtimes_in_a_room_over_real_tor` (`#[ignore = "needs the Tor network"]`) : phrase, un message de chacun, `/kick`. Le lancer sous Windows, l'ajouter à `tor.yml`.
+- [x] **Étape 2 : documents.** Chaque ligne des deux tableaux ci-dessous renvoie à un test qui existe ; ce qui manque est reporté, avec son plan. Limites nouvelles dans `docs/securite.md` : co-membres qui voient pseudo, présence et adresse du service du salon ; membre longtemps absent ; retours en série provoqués par un membre malveillant ; heures choisies par les auteurs.
 - [ ] **Étape 3 : CI**, seulement avec l'accord du porteur pour pousser.
+  > Non faite le 24/12/2026 : la branche n'est pas poussée, faute du oui du porteur. Préparée : `tor.yml` lance aussi le test à trois, `ci.yml` n'avait rien à changer (ses cibles de fuzzing sont listées par `cargo fuzz list`), et tout ce que la CI lance est vert sous Windows.
 - [ ] **Étape 4 : revues.** `/code-review high`, `/security-review`, puis la revue finale (superpowers:requesting-code-review, sur le modèle le plus capable). Corriger, revérifier.
-- [ ] **Étape 5 : commit** `git commit -m "docs: close phase 3, carry remaining constraints to plan 4"`
+  > En partie le 24/12/2026 : `/code-review high` (deux points corrigés, `f1acd24`) et `/security-review` (rien à 7 sur 10 ou plus) faits. La revue finale (Fable refusé faute de crédits, puis Opus 5.6) a été arrêtée avant son rapport, la limite d'usage étant atteinte : à relancer.
+- [x] **Étape 5 : commit** `git commit -m "docs: close phase 3, carry remaining constraints to plan 4"`
 - [ ] **Étape 6 :** superpowers:finishing-a-development-branch. Ni fusion dans `main` ni poussée sans le oui du porteur.
 
 ---
