@@ -369,8 +369,8 @@ impl fmt::Debug for RoomGroup {
 }
 
 impl RoomGroup {
-    /// Reads the state from the context and the cards from the tree, both
-    /// checked. Refuses a group id that is not 32 bytes.
+    /// Reads the state from the context and, while a member, the cards from the
+    /// tree, both checked. Refuses a group id that is not 32 bytes.
     fn new(provider: Provider, group: MlsGroup, me: PublicIdentity) -> Result<RoomGroup, MlsError> {
         let group_id: [u8; GROUP_ID_LEN] = group
             .group_id()
@@ -378,7 +378,13 @@ impl RoomGroup {
             .try_into()
             .map_err(|_| MlsError::Malformed)?;
         let state = room_checks::check_context(group.extensions())?;
-        let cards = room_checks::check_room_tree(&group.export_ratchet_tree(), &state)?;
+        // The commit that took us out is merged without its path being opened:
+        // its keys are not checked then, and must not be here either.
+        let cards = if group.is_active() {
+            room_checks::check_room_tree(&group.export_ratchet_tree(), &state)?
+        } else {
+            Vec::new()
+        };
         Ok(RoomGroup {
             room: RoomId::private(&group_id),
             group_id,
@@ -1130,6 +1136,34 @@ impl RoomGroup {
     /// The provider and the OpenMLS group, to forge what an honest member never sends.
     pub fn raw_parts(&mut self) -> (&Provider, &mut MlsGroup) {
         (&self.provider, &mut self.group)
+    }
+
+    /// An Add whose commit also changes the committer's own card, which an
+    /// honest member never does in one commit.
+    pub fn add_showing(
+        &mut self,
+        me: &Identity,
+        op: RoomOp,
+        key_package: &[u8],
+        card: &MemberCard,
+    ) -> Result<OwnRoomCommit, MlsError> {
+        let next = self.state.apply(me.public(), &op).map_err(Refusal::Op)?;
+        let extensions = context_extensions(&next)?;
+        let (key_package, _) = read_key_package(&self.provider, key_package)?;
+        let params = LeafNodeParameters::builder()
+            .with_capabilities(capabilities())
+            .with_extensions(leaf_extensions(card)?)
+            .build();
+        self.stage(
+            me,
+            |b| {
+                b.propose_adds(Some(key_package))
+                    .propose_group_context_extensions(extensions)
+                    .map_err(openmls)
+            },
+            None,
+            Some(params),
+        )
     }
 
     /// Reads the state and cards again after a change made through [`Self::raw_parts`].

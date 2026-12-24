@@ -451,11 +451,16 @@ fn a_removed_member_keeps_its_room_until_it_is_forgotten() {
         banned: false,
     };
     let id = sam.room.id;
+    // Out of the room, it holds no card and calls nobody.
+    assert!(sam.room.group.cards().is_empty());
     drop(book_with(&store, sam.room));
     let book = RoomBook::load(&store).unwrap();
     let room = book.get(&id).unwrap();
     assert!(!room.group.is_member());
     assert_eq!(room.chain.next_epoch(), 2);
+    // The same after a restart: the tree of a room left is not read again.
+    assert!(room.group.cards().is_empty());
+    assert_eq!(room.client_keys().len(), 1);
 }
 
 #[test]
@@ -538,6 +543,37 @@ fn a_card_that_copies_another_address_is_ignored() {
     // Gone, a copier is not let back to be told either.
     commit(&mut kenji, &mut [&mut lina], RoomOp::Kick(yuki.who()), T0);
     assert!(kenji.room.departed.is_empty());
+}
+
+#[test]
+fn a_card_copied_in_the_commit_that_brings_its_owner_is_ignored() {
+    let mut kenji = new_room("kenji", "#den");
+    let mut lina = add(&mut kenji, &mut [], "lina");
+    // In the very commit that adds sam, kenji takes sam's address.
+    let id = Identity::generate();
+    let keys = RoomKeys::generate();
+    let (_, key_package) = RoomGroup::start_join(&id, keys.card(nick("sam"))).unwrap();
+    let mut card = kenji.room.keys.card(nick("kenji"));
+    card.onion = keys.service.address().to_bytes();
+    let op = RoomOp::Add {
+        who: id.public(),
+        at: after(1),
+        by_phrase: false,
+    };
+    let own = kenji
+        .room
+        .group
+        .add_showing(&kenji.id, op, &key_package, &card)
+        .unwrap();
+    let bytes = own.bytes.clone();
+    let cert = kenji.room.stage(&kenji.id, own);
+    kenji.room.merge_own(T0).unwrap();
+    receive(&mut lina, &bytes, cert, T0);
+    // sam showed this address first, in its KeyPackage.
+    let allowed = authorized(&lina, T0);
+    assert!(allowed.contains(&keys.client.public()));
+    assert!(!allowed.contains(&kenji.key()));
+    assert!(called(&lina).contains(&keys.service.address()));
 }
 
 #[test]

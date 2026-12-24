@@ -416,7 +416,8 @@ impl Room {
     }
 
     /// Who left in the commit of `epoch` is remembered, who is back is not any
-    /// more, and a card that changed address or key goes to the back.
+    /// more, and a card that changed address or key goes to the back, behind
+    /// those the commit brought in.
     fn follow(&mut self, before: Before, epoch: u64, now: Timestamp) {
         let cards = self.group.cards();
         let state = self.group.state();
@@ -438,7 +439,9 @@ impl Room {
             let now_shown = shown(&cards, who);
             now_shown.is_some() && now_shown == shown(&before.cards, who)
         });
-        let new = newcomers(state, &cards, &self.seniority);
+        let mut new = newcomers(state, &cards, &self.seniority);
+        // A newcomer showed its card first, in its KeyPackage.
+        new.sort_by_key(|who| before.cards.iter().any(|(w, _)| w == who));
         self.seniority.extend(new);
     }
 }
