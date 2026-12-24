@@ -897,8 +897,8 @@ fn a_moderator_deletes_for_everyone_and_absent_members_too() {
         assert!(bench.saw(i, |e| matches!(e, RoomOut::Deleted(k) if *k == oops)));
     }
 
-    // lina is no longer a moderator when yuki comes back: she was one.
-    bench.op(kenji, RoomOp::Deop(bench.who(lina)));
+    // yuki comes back: lina is still a moderator (see
+    // a_moderator_who_lost_the_role_deletes_nothing_more).
     bench.link(yuki, kenji);
     bench.settle();
     assert!(bench.deleted_here(yuki, &oops));
@@ -952,6 +952,76 @@ fn a_plain_member_cannot_delete_someone_elses_message() {
             .iter()
             .all(|&i| bench.deleted_here(i, &sams))
     );
+}
+
+#[test]
+fn a_moderator_who_lost_the_role_deletes_nothing_more() {
+    let mut bench = Bench::with(&["lina", "sam"]);
+    let (kenji, lina, sam) = (0, 1, 2);
+    let mallory = bench.add_raw(kenji, "mallory");
+    bench.op(kenji, RoomOp::Op(bench.who(lina)));
+    bench.op(kenji, RoomOp::Deop(bench.who(lina)));
+    let sams = bench.say(sam, MessageMode::Permanent, "sam's");
+    bench.settle();
+    let refused = bench.try_call(lina, |hub, env| hub.delete(env, sams));
+    assert!(matches!(refused, Err(RoomError::CannotDelete)));
+
+    // Signed by lina all the same, and served: she was a moderator, no more.
+    let at = bench.message(sam, &sams).message.sent_at;
+    let late = SignedDeletion::sign(&bench.nodes[lina].id, bench.id(), sams, at);
+    let entry = KeyEntry {
+        key: sams,
+        at,
+        held: Held::Deleted,
+    };
+    let asked = bench.serve_forged(
+        mallory,
+        kenji,
+        day_of(at),
+        vec![entry],
+        vec![RoomItem::Deletion(late)],
+    );
+    assert!(asked, "kenji has the message, the other says it is deleted");
+    assert!(bench.logged(kenji, &sams));
+    assert!(!bench.deleted_here(kenji, &sams));
+}
+
+#[test]
+fn what_a_banned_person_writes_is_never_taken() {
+    let mut bench = Bench::with(&["lina", "sam"]);
+    let (kenji, lina, sam) = (0, 1, 2);
+    let mallory = bench.add_raw(kenji, "mallory");
+    let ban = RoomOp::Ban {
+        who: bench.who(sam),
+        nick: Nick::parse("sam").unwrap(),
+    };
+    bench.op(kenji, ban);
+    bench.settle();
+
+    // sam writes on, and a member on sam's side serves it.
+    for mode in [MessageMode::Permanent, MessageMode::Ephemeral] {
+        let after = bench.sign(sam, mode, "after the ban");
+        let at = after.message.sent_at;
+        let held = match mode {
+            MessageMode::Permanent => Held::Permanent,
+            MessageMode::Ephemeral => Held::Ephemeral,
+        };
+        let entry = KeyEntry {
+            key: after.key(),
+            at,
+            held,
+        };
+        bench.serve_forged(
+            mallory,
+            lina,
+            Bucket::of(mode, at),
+            vec![entry],
+            vec![RoomItem::Message(after.clone())],
+        );
+        assert!(!bench.logged(lina, &after.key()));
+        assert!(!bench.ephemeral_has(lina, &after.key()));
+    }
+    assert!(bench.heard(lina).is_empty());
 }
 
 #[test]

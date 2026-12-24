@@ -2304,7 +2304,6 @@ impl RoomHub {
         Judge {
             room: self.room.id,
             state: self.state(),
-            chain: &self.room.chain,
             own,
         }
     }

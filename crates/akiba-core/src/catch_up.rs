@@ -23,7 +23,6 @@ use std::time::Duration;
 use akiba_messages::clock::Clock;
 use akiba_messages::digest::{MemberView, Since};
 use akiba_messages::permanent::{PermanentLog, StoredEntry};
-use akiba_mls::branch::Chain;
 use akiba_proto::deletion::SignedDeletion;
 use akiba_proto::identity::PublicIdentity;
 use akiba_proto::message::{MessageKey, MessageMode, RoomId, SignedMessage, Timestamp};
@@ -82,19 +81,17 @@ pub(crate) fn ephemeral_only(state: &RoomState, at: Timestamp) -> bool {
 }
 
 /// Whether `by` may delete a message of `author`: its own, or as the owner or a
-/// moderator now, or at an epoch of the chain known here.
-pub(crate) fn may_delete(
-    state: &RoomState,
-    chain: &Chain,
-    by: &PublicIdentity,
-    author: &PublicIdentity,
-) -> bool {
+/// moderator now. A role lost takes the right with it: a deletion made before
+/// does not reach those who learn of it afterwards.
+pub(crate) fn may_delete(state: &RoomState, by: &PublicIdentity, author: &PublicIdentity) -> bool {
     (by == author && known(state, author))
         || matches!(state.role(by), Some(Role::Owner | Role::Moderator))
-        || chain
-            .authorities()
-            .iter()
-            .any(|(_, a)| a.owner.as_ref() == Some(by) || a.moderators.contains(by))
+}
+
+/// Someone banned here: nothing of theirs is taken (design 5.7, "every relay
+/// ignores the messages of the banned").
+fn banned(state: &RoomState, who: &PublicIdentity) -> bool {
+    state.bans.iter().any(|b| b.who == *who)
 }
 
 /// The digest sent to a member who takes `since`, saying this one takes `own`.
@@ -230,7 +227,6 @@ pub(crate) enum Verdict {
 pub(crate) struct Judge<'a> {
     pub room: RoomId,
     pub state: &'a RoomState,
-    pub chain: &'a Chain,
     /// What this member takes.
     pub own: Since,
 }
@@ -244,7 +240,8 @@ impl Judge<'_> {
             return Verdict::Forged;
         }
         let last = !self.own.admits(msg.mode, msg.sent_at)
-            || (msg.mode == MessageMode::Permanent && ephemeral_only(self.state, msg.sent_at));
+            || (msg.mode == MessageMode::Permanent && ephemeral_only(self.state, msg.sent_at))
+            || banned(self.state, &msg.author);
         if !last && known(self.state, &msg.author) {
             return Verdict::Take;
         }
@@ -262,7 +259,7 @@ impl Judge<'_> {
         if !self.own.admits(MessageMode::Permanent, at) {
             return Verdict::Refused { last: true };
         }
-        if may_delete(self.state, self.chain, &d.by, &d.target.author) {
+        if may_delete(self.state, &d.by, &d.target.author) {
             Verdict::Take
         } else {
             Verdict::Refused { last: false }
