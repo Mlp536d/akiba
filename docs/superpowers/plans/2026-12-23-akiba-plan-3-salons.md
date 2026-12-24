@@ -814,6 +814,7 @@ proptest! { #[test] fn room_frame_decode_never_panics(..) }
 - Changements hors des fichiers listés : `akiba-proto/src/room_link.rs` (formes ci-dessus), `akiba-store/src/record.rs` (`Table::Digests`), `akiba-messages/src/seen.rs` (`contains`), `akiba-core/src/rooms.rs`, et dans `Cargo.toml` l'optimisation des crates de crypto en profil de développement (1 500 ajouts : 21 s, puis 5 s).
 
 ## Partie D - Invitations et runtime
+- **Ajout demandé par le porteur : un salon abîmé est mis de côté.** `RoomBook::load` charge les autres et liste celui qui ne se relit pas (`RoomBook::unreadable() -> &[RoomId]`). Ses enregistrements ne sont ni effacés ni réécrits : il reste dans la liste des salons et compte dans `MAX_ROOMS`, `insert` refuse son identifiant (`Exists`), `remove` le laisse. Seuls une liste des salons illisible ou un profil hors d'atteinte (`Io`, `Backend`) font échouer le tout (`a_damaged_room_is_set_aside_and_the_others_still_load`, `a_room_set_aside_still_counts_against_the_cap`, `only_damage_sets_a_room_aside`). Reste : le runtime le fait savoir (tâche 16), la fenêtre l'affiche (tâche 18) ; pour l'oublier, il faudra un `remove` qui efface ce qui se lit encore.
 
 ### Task 15: Inviter un contact, ou quelqu'un avec une phrase
 
@@ -871,6 +872,8 @@ proptest! { #[test] fn room_frame_decode_never_panics(..) }
   - `UserError::{RoomRight, OwnerIsProtected, NotInRoom, AlreadyInRoom, BannedHere { nick }, RoomFull, TooManyRooms, EphemeralOnly}`.
   - Appels : tous les membres d'un salon, 8 appels à la fois au plus, contacts et salons confondus ; 15 s, 30 s, 1 min, puis 2 min pendant 10 min après une entrée ou une coupure, puis toutes les 10 min. Registre par (salon, membre), même règle que les contacts en cas d'appels croisés.
   - `AccessChanged` met à jour `set_authorized` et `set_client_key` ; un membre parti est raccroché aussitôt.
+
+- **Ajout (tâche 14)** : les salons de `RoomBook::unreadable()` remontent dans un événement (par exemple `Event::RoomsUnreadable(Vec<RoomId>)`). Un salon mis de côté n'a ni service onion ni session, et ses données restent telles quelles.
 
 - [ ] **Étape 1 : tests** (`MemNetwork`, 3 à 5 runtimes)
 
@@ -941,6 +944,8 @@ proptest! { #[test] fn room_frame_decode_never_panics(..) }
   - Lignes de service en italique, texte brut : `sam joined with a passphrase from kenji (code verified)`, `sam joined, invited by kenji`, `lina left`, `sam was removed by kenji`, `sam was banned by kenji`, `lina is now a moderator`, `lina is now the owner`, `topic: ...`, `ephemeral messages only from now on`.
   - `ParsedInput` : `Create { private: bool, name }`, `Part`, `Invite(Option<String>)`, `Op`, `Deop`, `Kick`, `Ban`, `Unban`, `Topic(String)`, `Owner`, `Clear`, chacune avec le pseudo tapé. `/create #x` sans `-private` : `Public rooms come later. Use /create -private #x.` `/list`, `/join`, `/ignore`, `/unignore` restent `NotAvailableYet`.
   - `find_member(typed)` accepte `sam` ou `sam#a3f9`, et demande lequel si plusieurs conviennent ou se ressemblent.
+
+- **Ajout (tâche 14)** : un salon illisible apparaît dans la colonne de gauche, sans contenu, avec un texte qui dit que ses données sont gardées telles quelles (texte à fixer ici). L'oublier demande une confirmation.
 
 - [ ] **Étape 1 : tests**
 

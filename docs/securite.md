@@ -54,6 +54,7 @@ L'interface native (Slint, ADR 0007) supprime la surface « webview » de la ver
   - valeurs complétées jusqu'à des tailles par paliers ;
   - un enregistrement de contrôle vérifie le mot de passe.
 - Les clés déchiffrées restent en mémoire pendant la session et sont effacées à la fermeture (`zeroize`).
+- **Salon abîmé** : un salon dont les enregistrements ne se relisent pas est mis de côté. Les autres salons se chargent, il est signalé comme illisible, et ses enregistrements ne sont ni effacés ni réécrits : il garde sa place dans la liste des salons et compte dans les 20. Seuls une liste des salons illisible ou un profil hors d'atteinte (droits, verrou, disque) empêchent de charger tous les salons.
 
 ### Services onion (ADR 0011)
 

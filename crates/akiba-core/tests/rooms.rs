@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::Path;
 
 use akiba_core::rooms::{Departed, MAX_ROOMS, Room, RoomBook, RoomError, RoomKeys, RoomStatus};
@@ -6,9 +7,10 @@ use akiba_mls::branch::Chain;
 use akiba_mls::checks::Refusal;
 use akiba_mls::room::{RoomGroup, RoomOpened};
 use akiba_proto::identity::{Identity, Nick, PublicIdentity};
-use akiba_proto::message::Timestamp;
+use akiba_proto::message::{RoomId, Timestamp};
 use akiba_proto::room::{RoomName, RoomOp, Topic};
 use akiba_store::kdf::KdfParams;
+use akiba_store::record::Table;
 use akiba_store::store::{EncryptedStore, StoreError};
 use akiba_tor::{ClientAuthPublic, ClientAuthSecret, MAX_AUTHORIZED_CLIENTS, OnionAddress};
 
@@ -687,4 +689,110 @@ fn a_branch_taken_replaces_the_certificates_saved() {
     assert_eq!(book.get(&id).unwrap().chain, chain);
     // The bytes of the branch left are gone with it.
     assert!(RoomBook::commit_bytes(&store, &id, 1).unwrap().is_none());
+}
+
+/// What the profile holds for the room `id`, as it is: its record and its
+/// group.
+fn records_of(store: &EncryptedStore, id: &RoomId) -> [Option<Vec<u8>>; 2] {
+    [Table::Rooms, Table::MlsState]
+        .map(|table| store.get(table, &id.0).unwrap().map(|v| v.to_vec()))
+}
+
+#[test]
+fn a_damaged_room_is_set_aside_and_the_others_still_load() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = create(dir.path());
+    let mut book = RoomBook::load(&store).unwrap();
+    let mut ids = Vec::new();
+    for name in ["#harbor", "#dunes", "#pier", "#lantern"] {
+        let room = new_room("kenji", name).room;
+        ids.push(room.id);
+        book.insert(&store, room, T0).unwrap();
+    }
+    let [harbor, dunes, pier, lantern] = ids[..] else {
+        unreachable!()
+    };
+    // A copy of one room, to try to add it again once it is damaged.
+    let copy = RoomBook::load(&store)
+        .unwrap()
+        .into_rooms()
+        .into_iter()
+        .find(|r| r.id == dunes)
+        .unwrap();
+    drop(book);
+
+    // Three kinds of damage: a record that does not read, a group missing,
+    // a group that does not read.
+    let [dunes_record, _] = records_of(&store, &dunes);
+    let [_, pier_group] = records_of(&store, &pier);
+    store.put(Table::Rooms, &dunes.0, b"not a room").unwrap();
+    store.delete(Table::MlsState, &pier.0).unwrap();
+    store
+        .put(Table::MlsState, &lantern.0, b"not a group")
+        .unwrap();
+    let damaged = [dunes, pier, lantern];
+    let before = damaged.map(|id| records_of(&store, &id));
+
+    let mut book = RoomBook::load(&store).unwrap();
+    assert_eq!(book.iter().map(|r| r.id).collect::<Vec<_>>(), [harbor]);
+    assert_eq!(book.unreadable(), damaged);
+    assert_eq!(damaged.map(|id| records_of(&store, &id)), before);
+
+    // Adding or removing other rooms keeps them, as they are.
+    assert!(matches!(
+        book.insert(&store, copy, T0),
+        Err(RoomError::Exists)
+    ));
+    let beacon = new_room("kenji", "#beacon").room;
+    let beacon_id = beacon.id;
+    book.insert(&store, beacon, T0).unwrap();
+    assert!(book.remove(&store, &harbor).unwrap());
+    assert!(!book.remove(&store, &dunes).unwrap());
+    assert_eq!(damaged.map(|id| records_of(&store, &id)), before);
+    drop(book);
+    drop(store);
+
+    let store = reopen(dir.path());
+    let book = RoomBook::load(&store).unwrap();
+    assert_eq!(book.iter().map(|r| r.id).collect::<Vec<_>>(), [beacon_id]);
+    assert_eq!(book.unreadable(), damaged);
+    assert_eq!(damaged.map(|id| records_of(&store, &id)), before);
+
+    // Nothing of them was lost: repaired, they load again.
+    store
+        .put(Table::Rooms, &dunes.0, &dunes_record.unwrap())
+        .unwrap();
+    store
+        .put(Table::MlsState, &pier.0, &pier_group.unwrap())
+        .unwrap();
+    let book = RoomBook::load(&store).unwrap();
+    let loaded: HashSet<_> = book.iter().map(|r| r.id).collect();
+    assert_eq!(loaded, HashSet::from([beacon_id, dunes, pier]));
+    assert_eq!(book.unreadable(), [lantern]);
+}
+
+#[test]
+fn a_room_set_aside_still_counts_against_the_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = create(dir.path());
+    let mut book = RoomBook::load(&store).unwrap();
+    let damaged = new_room("kenji", "#damaged").room;
+    let id = damaged.id;
+    book.insert(&store, damaged, T0).unwrap();
+    drop(book);
+    store.put(Table::Rooms, &id.0, b"not a room").unwrap();
+
+    let mut book = RoomBook::load(&store).unwrap();
+    for i in 1..MAX_ROOMS {
+        let room = new_room("kenji", &format!("#room{i}")).room;
+        book.insert(&store, room, T0).unwrap();
+    }
+    let extra = new_room("kenji", "#extra").room;
+    assert!(matches!(
+        book.insert(&store, extra, T0),
+        Err(RoomError::Full { max: MAX_ROOMS })
+    ));
+    let book = RoomBook::load(&store).unwrap();
+    assert_eq!(book.iter().count(), MAX_ROOMS - 1);
+    assert_eq!(book.unreadable(), [id]);
 }

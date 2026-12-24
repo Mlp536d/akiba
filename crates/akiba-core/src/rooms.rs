@@ -27,7 +27,7 @@ use akiba_proto::chain::CommitCert;
 use akiba_proto::identity::{Identity, Nick, PublicIdentity};
 use akiba_proto::message::{MessageError, RoomId, Timestamp};
 use akiba_proto::room::{Authority, MAX_MEMBERS, RoomState};
-use akiba_store::record::Table;
+use akiba_store::record::{RecordError, Table};
 use akiba_store::store::{EncryptedStore, StoreError, StoreTxn};
 use akiba_tor::{
     AuthorizedClients, ClientAuthPublic, ClientAuthSecret, ClientLabel, MAX_AUTHORIZED_CLIENTS,
@@ -862,32 +862,76 @@ fn load_room(store: &EncryptedStore, id: RoomId) -> Result<Room, RoomError> {
     })
 }
 
-/// Every room of the profile, in the order they were added.
+/// Whether `e`, met reading a room back, says that its records are damaged,
+/// rather than that the profile cannot be read now.
+fn damaged(e: &RoomError) -> bool {
+    match e {
+        RoomError::Store(e) | RoomError::Mls(MlsError::Store(e)) => matches!(
+            e,
+            StoreError::Corrupted
+                | StoreError::Record(
+                    RecordError::Decrypt | RecordError::BadPadding | RecordError::TooLarge
+                )
+        ),
+        _ => true,
+    }
+}
+
+/// Every room of the profile, in the order they were added, and those that
+/// do not read back.
 pub struct RoomBook {
     rooms: Vec<Room>,
+    /// Set aside: never written nor deleted here, kept in the index.
+    unreadable: Vec<RoomId>,
 }
 
 impl fmt::Debug for RoomBook {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "RoomBook({} rooms)", self.rooms.len())
+        write!(
+            f,
+            "RoomBook({} rooms, {} unreadable)",
+            self.rooms.len(),
+            self.unreadable.len()
+        )
     }
 }
 
 impl RoomBook {
+    /// Reads every room back. A damaged one is set aside, the others load;
+    /// only a list of rooms that does not read, or a profile out of reach,
+    /// fails the whole book.
     pub fn load(store: &EncryptedStore) -> Result<RoomBook, RoomError> {
         let ids = match store.get(Table::Rooms, INDEX_KEY)? {
             Some(index) => parse_index(&index).ok_or(RoomError::Damaged)?,
             None => Vec::new(),
         };
-        let rooms = ids
-            .into_iter()
-            .map(|id| load_room(store, id))
-            .collect::<Result<_, _>>()?;
-        Ok(RoomBook { rooms })
+        let mut book = RoomBook {
+            rooms: Vec::new(),
+            unreadable: Vec::new(),
+        };
+        for id in ids {
+            match load_room(store, id) {
+                Ok(room) => book.rooms.push(room),
+                Err(e) if damaged(&e) => book.unreadable.push(id),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(book)
+    }
+
+    /// Every room of the index, those set aside included.
+    fn ids(&self) -> impl Iterator<Item = &RoomId> {
+        self.rooms.iter().map(|r| &r.id).chain(&self.unreadable)
     }
 
     pub fn get(&self, id: &RoomId) -> Option<&Room> {
         self.rooms.iter().find(|r| r.id == *id)
+    }
+
+    /// The rooms of the profile that do not read back. They stay as they
+    /// are on disk and in the list of rooms, and count in [`MAX_ROOMS`].
+    pub fn unreadable(&self) -> &[RoomId] {
+        &self.unreadable
     }
 
     pub fn get_mut(&mut self, id: &RoomId) -> Option<&mut Room> {
@@ -910,16 +954,15 @@ impl RoomBook {
         mut room: Room,
         now: Timestamp,
     ) -> Result<(), RoomError> {
-        if self.get(&room.id).is_some() {
+        if self.ids().any(|id| *id == room.id) {
             return Err(RoomError::Exists);
         }
-        if self.rooms.len() >= MAX_ROOMS {
+        if self.ids().count() >= MAX_ROOMS {
             return Err(RoomError::Full { max: MAX_ROOMS });
         }
         store.update(|txn| {
             RoomBook::save(txn, &mut room, now)?;
-            let ids = self.rooms.iter().map(|r| &r.id);
-            put_index(txn, ids.chain([&room.id]))?;
+            put_index(txn, self.ids().chain([&room.id]))?;
             Ok::<_, RoomError>(())
         })?;
         self.rooms.push(room);
@@ -971,7 +1014,8 @@ impl RoomBook {
     }
 
     /// Forgets a room: its keys, its group and its chain. Its service must be
-    /// stopped. Its messages stay. Returns whether it was a room.
+    /// stopped. Its messages stay. Returns whether it was a room; one set
+    /// aside is not, and stays as it is.
     pub fn remove(&mut self, store: &EncryptedStore, id: &RoomId) -> Result<bool, RoomError> {
         let Some(position) = self.rooms.iter().position(|r| r.id == *id) else {
             return Ok(false);
@@ -992,11 +1036,35 @@ impl RoomBook {
             }
             txn.delete(Table::Rooms, &id.0)?;
             txn.delete(Table::MlsState, &id.0)?;
-            let ids = self.rooms.iter().map(|r| &r.id);
-            put_index(txn, ids.filter(|other| *other != id))?;
+            put_index(txn, self.ids().filter(|other| *other != id))?;
             Ok::<_, RoomError>(())
         })?;
         self.rooms.remove(position);
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_damage_sets_a_room_aside() {
+        let decrypt = || StoreError::Record(RecordError::Decrypt);
+        assert!(damaged(&RoomError::Damaged));
+        assert!(damaged(&RoomError::Store(decrypt())));
+        assert!(damaged(&RoomError::Mls(MlsError::Store(decrypt()))));
+        assert!(damaged(&RoomError::Mls(MlsError::Store(
+            StoreError::Corrupted
+        ))));
+        assert!(damaged(&RoomError::Mls(MlsError::Damaged)));
+        // The profile out of reach now: the whole book fails, nothing is set
+        // aside for good.
+        let io = || StoreError::Io(std::io::ErrorKind::PermissionDenied.into());
+        assert!(!damaged(&RoomError::Store(io())));
+        assert!(!damaged(&RoomError::Mls(MlsError::Store(io()))));
+        assert!(!damaged(&RoomError::Store(StoreError::Backend(
+            "upgrade".into()
+        ))));
     }
 }
