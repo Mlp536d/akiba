@@ -9,6 +9,7 @@ use akiba_mls::MlsError;
 use akiba_proto::identity::{Fingerprint, Nick, PublicIdentity};
 use akiba_proto::message::{Body, MessageError, MessageKey, MessageMode, RoomId, Timestamp};
 use akiba_proto::phrase::AbortReason;
+use akiba_proto::room::RoomName;
 use akiba_store::profile::ProfileError;
 use akiba_store::store::StoreError;
 use akiba_tor::{
@@ -52,8 +53,11 @@ pub struct ExchangeId(pub u64);
 
 #[derive(Debug)]
 pub enum Command {
-    /// Answered by [`Event::PhraseCreated`].
-    CreatePhrase,
+    /// Answered by [`Event::PhraseCreated`]. `room`: a room phrase, which also
+    /// brings into this room; only its owner and moderators may give one.
+    CreatePhrase {
+        room: Option<RoomId>,
+    },
     /// Also ends the exchange the phrase started, if any.
     CancelPhrase(InviteId),
     /// Replaces a previous attempt that has not reached anyone yet.
@@ -163,6 +167,8 @@ pub enum Event {
         code: VerificationCode,
         peer: PublicIdentity,
         nick: Nick,
+        /// A room phrase: the room it also brings into, to show as well.
+        room: Option<RoomName>,
     },
     /// Possibly without an `ExchangeCode` before it. The phrase is spent.
     ExchangeEnded {
@@ -244,6 +250,9 @@ pub enum UserError {
     ContactConflict { name: Nick },
     #[error("not one of your contacts")]
     UnknownContact,
+    /// Not in this room, or not owner or moderator of it.
+    #[error("you cannot invite anyone into this room")]
+    NotInRoom,
     #[error("the message is too long")]
     MessageTooLong,
     #[error("too many ephemeral messages are kept already")]
@@ -359,6 +368,8 @@ impl From<SessionError> for UserError {
     fn from(e: SessionError) -> UserError {
         match e {
             SessionError::ContactGone => UserError::UnknownContact,
+            // Only a caller's mistake: nothing of the person's.
+            SessionError::NotRoomPayload => UserError::Storage,
             SessionError::Mls(e) => e.into(),
             SessionError::Log(e) => e.into(),
             SessionError::Contact(e) => e.into(),

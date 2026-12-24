@@ -123,6 +123,16 @@ pub enum RoomOut {
     /// This member came back into the branch of the others: what it had done on
     /// its own is made again when it can be.
     BranchChanged,
+    /// After a [`RoomOut::BranchChanged`]: someone this member added on the
+    /// branch left is not in the room kept. A new KeyPackage is needed to add
+    /// them again (see [`crate::invites`]).
+    AddLost {
+        who: PublicIdentity,
+        by_phrase: bool,
+    },
+    /// This member's own arrival was on a branch the room left: it is out,
+    /// without having been removed. Whoever added it may bring it in again.
+    Lost,
     /// Who may reach the room's service, or whom to call, changed.
     AccessChanged,
     /// Once per hub: no space is left for the room's permanent messages.
@@ -740,7 +750,12 @@ impl RoomHub {
                     self.review(env, out)?;
                 }
             }
-            RoomBody::Certs(certs) => self.on_certs(&key, certs, now, out)?,
+            RoomBody::Certs(certs) => {
+                self.on_certs(&key, certs, now, out)?;
+                if !self.active() {
+                    self.review(env, out)?;
+                }
+            }
             RoomBody::States(states) => self.on_states(env, &key, states, out)?,
             RoomBody::Commit { cert, bytes } => self.on_commit(env, &key, cert, bytes, out)?,
             RoomBody::Ack { epoch, hash } => self.on_ack(&key, epoch, hash, now, out),
@@ -957,6 +972,8 @@ impl RoomHub {
                 link.asked = Some((now, asked));
                 out.push(send(link.peer, RoomBody::CommitsWanted { from }));
             }
+            // Come in on the branch left, there is nothing to come back to.
+            Verdict::TakeTheirs { .. } if self.learn_lost(&certs, out) => {}
             Verdict::TheyAreAhead { .. } | Verdict::TakeTheirs { .. } => {
                 self.ask_branch(key, from, certs, now, out);
             }
@@ -1040,7 +1057,7 @@ impl RoomHub {
     ) -> bool {
         let me = self.me();
         let Ok(winner) = self.room.chain.check_winner(certs, states) else {
-            return false;
+            return self.learn_lost(certs, out);
         };
         if winner.state().role(&me).is_some() {
             return false;
@@ -1054,6 +1071,29 @@ impl RoomHub {
         self.room.status = RoomStatus::Removed { by, banned };
         self.dirty = true;
         out.push(RoomOut::MeRemoved { by, banned });
+        true
+    }
+
+    /// Whether `certs` win over the branch this member came in on, after its
+    /// state at their fork: it knows no state there, so it came in after the
+    /// fork, on the branch left. The certs are checked by [`compare`]:
+    /// signatures, links, and the ranks of the fork's authority.
+    fn learn_lost(&mut self, certs: &[CommitCert], out: &mut Outs) -> bool {
+        let Verdict::TakeTheirs { fork } = compare(&self.room.chain, certs) else {
+            return false;
+        };
+        let knew_fork = self
+            .room
+            .chain
+            .states()
+            .iter()
+            .any(|(epoch, _)| *epoch <= fork);
+        if knew_fork {
+            return false;
+        }
+        self.room.status = RoomStatus::Lost;
+        self.dirty = true;
+        out.push(RoomOut::Lost);
         true
     }
 
@@ -1896,6 +1936,23 @@ impl RoomHub {
         let Some((_, card)) = cards.into_iter().find(|(who, _)| *who == me) else {
             return Ok(());
         };
+        // Those it added there need a new KeyPackage: they are told apart.
+        let mut lost: Vec<(PublicIdentity, bool)> = Vec::new();
+        for record in self
+            .room
+            .chain
+            .changes(winner.fork())
+            .into_iter()
+            .filter_map(|s| s.last)
+        {
+            if let RoomOp::Add { who, by_phrase, .. } = record.op
+                && record.author == me
+                && winner.state().role(&who).is_none()
+                && !lost.iter().any(|(w, _)| *w == who)
+            {
+                lost.push((who, by_phrase));
+            }
+        }
         // What this member changed on the branch left is made again.
         let mut again: VecDeque<_> = self
             .room
@@ -1948,6 +2005,9 @@ impl RoomHub {
             }
         }
         out.push(RoomOut::BranchChanged);
+        for (who, by_phrase) in lost {
+            out.push(RoomOut::AddLost { who, by_phrase });
+        }
         out.push(RoomOut::Changed(None));
         self.review(env, out)?;
         Ok(())

@@ -9,6 +9,7 @@ pub mod contacts;
 pub mod events;
 pub mod framing;
 pub mod handshake;
+pub mod invites;
 mod link;
 pub mod outbox;
 pub mod phrase;

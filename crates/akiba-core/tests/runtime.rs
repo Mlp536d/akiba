@@ -164,7 +164,7 @@ impl<T: Transport + Clone> Node<T> {
     }
 
     async fn create_phrase(&mut self) -> (InviteId, PhraseText) {
-        self.send(Command::CreatePhrase).await;
+        self.send(Command::CreatePhrase { room: None }).await;
         self.wait("phrase", |e| match e {
             Event::PhraseCreated { id, phrase, .. } => Some((*id, copy(phrase))),
             _ => None,
@@ -183,6 +183,7 @@ impl<T: Transport + Clone> Node<T> {
                 code,
                 peer,
                 nick,
+                room: None,
             } => Some((*id, *code, *peer, nick.clone())),
             _ => None,
         })
@@ -534,6 +535,21 @@ async fn two_runtimes_over_real_tor() {
 }
 
 // The phrase exchange.
+
+#[tokio::test(start_paused = true)]
+async fn a_room_phrase_needs_a_room_one_may_invite_into() {
+    let (_net, mut kenji, _lina) = strangers();
+    let room = akiba_proto::message::RoomId([7; 32]);
+    kenji.send(Command::CreatePhrase { room: Some(room) }).await;
+    assert_eq!(kenji.error().await, UserError::NotInRoom);
+    assert!(
+        kenji
+            .within(s(5), |e| matches!(e, Event::PhraseCreated { .. })
+                .then_some(()))
+            .await
+            .is_none()
+    );
+}
 
 #[tokio::test(start_paused = true)]
 async fn codes_that_differ_add_nobody() {
@@ -1070,6 +1086,7 @@ fn introduce<T>(me: &Identity, home: &Home<T>, stranger: &Stranger) -> (NewConta
         their_key: theirs.public(),
         reach_key: ours,
         group,
+        room: None,
     };
     let contact = Contact {
         identity: me.public(),
@@ -1164,6 +1181,7 @@ async fn a_contact_that_lost_the_session_can_open_another() {
         their_key: seen.reach,
         reach_key: ClientAuthSecret::from_bytes(&seen.contact.reach_key.to_bytes()),
         group: seen.group,
+        room: None,
     };
     book.upsert(&store, card, Timestamp(START)).unwrap();
     let mut auth = ServerAuth::new(noor.onion.address());

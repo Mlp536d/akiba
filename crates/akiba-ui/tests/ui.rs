@@ -944,6 +944,7 @@ impl Main {
             code: VerificationCode(48_210_736),
             peer: from.id,
             nick: nick(name),
+            room: None,
         });
     }
 
@@ -969,7 +970,7 @@ impl Main {
         self.app.click("Create a passphrase");
         assert!(matches!(
             self.commands().as_slice(),
-            [Command::CreatePhrase]
+            [Command::CreatePhrase { room: None }]
         ));
         self.event(Event::PhraseCreated {
             id: InviteId(7),
@@ -1104,7 +1105,7 @@ fn interrupted_exchange_offers_a_new_phrase() {
             main.app.click("Create a new passphrase");
             assert!(matches!(
                 main.commands().as_slice(),
-                [Command::CreatePhrase]
+                [Command::CreatePhrase { room: None }]
             ));
         }
     }

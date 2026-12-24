@@ -834,7 +834,7 @@ proptest! { #[test] fn room_frame_decode_never_panics(..) }
   - Chez l'inviteur, `RoomAnswer` déclenche `RoomOp::Add` ; le KeyPackage doit porter l'identité du contact. Droit perdu, personne bannie ou salon plein entre-temps : `RoomInviteOver`.
   - `Command::CreatePhrase { room: Option<RoomId> }`, droits vérifiés avant de créer la phrase et de nouveau à l'ajout. `by_phrase` n'est accepté d'office que du contact dont l'échange vient de finir (10 min), et une fois.
 
-- [ ] **Étape 1 : tests**
+- [x] **Étape 1 : tests**
 
 ```rust
 #[test] fn an_accepted_invitation_enters_the_room()
@@ -849,11 +849,20 @@ proptest! { #[test] fn room_frame_decode_never_panics(..) }
 #[test] fn an_add_lost_with_its_branch_is_done_again_without_asking()
 ```
 
-- [ ] **Étape 2 : lancer** `cargo test -q --locked -p akiba-core --test invites`. Attendu : échec de compilation.
-- [ ] **Étape 3 : implémenter.** Étendre la cible `dm_payload`.
-- [ ] **Étape 4 : vérifier** les deux crates, clippy, fmt. Mettre à jour « Entrer dans un salon privé » dans `docs/securite.md`.
-- [ ] **Étape 5 : commit** `git commit -m "feat(core): room invitations by conversation and passphrase"`
+- [x] **Étape 2 : lancer** `cargo test -q --locked -p akiba-core --test invites`. Attendu : échec de compilation.
+- [x] **Étape 3 : implémenter.** Étendre la cible `dm_payload`.
+- [x] **Étape 4 : vérifier** les deux crates, clippy, fmt. Mettre à jour « Entrer dans un salon privé » dans `docs/securite.md`.
+- [x] **Étape 5 : commit** `git commit -m "feat(core): room invitations by conversation and passphrase"`
 - [ ] **Étape 6 : `/security-review`.**
+
+**Écarts à l'exécution (24/12/2026)**
+
+- **Phrase de salon** : l'`Offer` de l'émetteur porte `room: Option<RoomName>` (`IssuerHandshake::for_room`), compris dans ce que couvre le code de vérification ; les deux écrans le montrent (`ShowCode { room }`, `Event::ExchangeCode { room }`) et `NewContact.room` le rend aux deux côtés. Sans cela, l'invité ne pourrait pas distinguer une phrase de contact d'une phrase de salon, et un émetteur pourrait faire entrer d'office dans un salon après une simple phrase de contact. L'invité ne prend d'office que l'invitation `by_phrase` de ce contact, une fois, dans les 10 min, pour le salon nommé (`Invites::phrase_done`).
+- **Interface d'`Invites`** (sans réseau, enregistrée sous la clé `invites` de `Table::Rooms`, les informations d'entrée à envoyer sous `invite-info/<id>`) : `invite`, `answer`, `on_payload(env, rooms, from, payload)`, `adding`/`add_failed` (l'appelant fait `RoomHub::request`), `joined` (sur `RoomOut::Joined`), `entered` (après `InviteOut::Enter`), `add_lost`, `room_lost`, `phrase_done`, `resume` (à l'ouverture d'une conversation), `on_tick` (expiration, nouvel essai d'un ajout), `waiting`, `joining` (services à faire tourner), `may_invite`. Sorties `InviteOut::{Send, Invited, Add, Enter, Over}`.
+- **Conversation** : `DmSession::send_room` (seulement les messages d'invitation, sinon `SessionError::NotRoomPayload`), gardés tant que la session n'est pas prête, 30 envoyés par 10 s ; `SessionOut::Room(payload)` à la réception, 60 par 10 s au plus (`ROOM_PAYLOAD_LIMIT`) puis coupure. Informations d'entrée en morceaux de 40 Kio (`MAX_WELCOME_PIECE_BYTES`, 23 au plus).
+- **Ajout perdu avec une branche** : le hub donne `RoomOut::AddLost { who, by_phrase }` à celui qui avait ajouté, après `BranchChanged` ; celui-ci invite de nouveau. Le nouveau venu de la branche écartée reste « parti » chez lui (`departed`, époque du retour) pour voir les certificats de la branche gagnante ; sur ces certificats seuls (`compare` donne `TakeTheirs` et il ne connaît aucun état à l'embranchement), son salon passe `RoomStatus::Lost` (`RoomOut::Lost`). Une invitation dans un salon actif, venant de celui qui l'avait ajouté, est gardée de côté (`Held`, jamais montrée) et prise si le salon se révèle perdu.
+- **Runtime** : `Command::CreatePhrase { room }` ; le runtime ne tient pas encore de salons (tâche 16), donc `room: Some(_)` répond `UserError::NotInRoom` ; `SessionOut::Room` y est ignoré jusqu'à la tâche 16.
+- Changements hors des fichiers listés : `akiba-proto/src/phrase.rs`, `akiba-core/src/{handshake,rooms,room_session,runtime}.rs`, `akiba-ui` (`CreatePhrase { room: None }`), cible de fuzzing `dm_payload`.
 
 ### Task 16: Runtime des salons
 

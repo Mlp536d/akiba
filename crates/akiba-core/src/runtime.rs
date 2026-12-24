@@ -651,7 +651,9 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
 
     fn on_command(&mut self, command: Command) -> Result<(), UserError> {
         match command {
-            Command::CreatePhrase => self.create_phrase()?,
+            // No room is kept here yet (plan 3, task 16): none can be invited into.
+            Command::CreatePhrase { room: Some(_) } => return Err(UserError::NotInRoom),
+            Command::CreatePhrase { room: None } => self.create_phrase()?,
             Command::CancelPhrase(id) => self.cancel_phrase(id),
             Command::JoinWithPhrase(text) => self.join(&text)?,
             Command::CancelJoin => self.cancel_join(),
@@ -1151,6 +1153,8 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
                     self.out.extend(full);
                 }
                 SessionOut::GroupRecreated => info!("conversation keys recreated"),
+                // Rooms come to the runtime with plan 3, task 16.
+                SessionOut::Room(_) => {}
                 SessionOut::Close(reason) => {
                     info!(?reason, "session closed");
                     over = true;
@@ -1852,7 +1856,16 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
             let outcome = self.interrupted(&exchange);
             return self.exchange_over(&exchange, outcome);
         }
-        if let (Some(Step::ShowCode { code, peer, nick }), Some(id)) = (event, exchange.id) {
+        if let (
+            Some(Step::ShowCode {
+                code,
+                peer,
+                nick,
+                room,
+            }),
+            Some(id),
+        ) = (event, exchange.id)
+        {
             deadline = Some(self.now() + COMPARE_TIMEOUT);
             exchange.peer = Some(peer);
             self.out.push_back(Event::ExchangeCode {
@@ -1860,6 +1873,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
                 code,
                 peer,
                 nick,
+                room,
             });
         }
         self.keep(connection, link, deadline, Stage::Exchange(exchange));

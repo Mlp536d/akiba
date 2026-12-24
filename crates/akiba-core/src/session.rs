@@ -36,6 +36,12 @@ pub(crate) const FRAME_LIMIT: usize = 120;
 /// the limit, so that a stalled connection releasing two periods at once stays
 /// within it.
 pub(crate) const SEND_LIMIT: usize = RATE_LIMIT / 2;
+/// Payloads of room invitations accepted from a contact per [`RATE_PERIOD`]:
+/// a join info comes in up to 23 pieces.
+pub const ROOM_PAYLOAD_LIMIT: usize = 60;
+/// Own ones sent per [`RATE_PERIOD`], and kept until the session is ready.
+const ROOM_SEND_LIMIT: usize = ROOM_PAYLOAD_LIMIT / 2;
+const MAX_ROOM_QUEUE: usize = 256;
 /// Without an answer for this long, a message no longer holds back the others.
 const ACK_TIMEOUT: Duration = Duration::from_secs(60);
 /// Longest wait for the other side to settle the group's state.
@@ -318,6 +324,8 @@ pub enum SessionOut {
     },
     /// The two sides had diverged: the conversation goes on in a new group.
     GroupRecreated,
+    /// A payload of a room invitation, for [`crate::invites::Invites`].
+    Room(DmPayload),
     /// The last output: send what precedes, then close the connection.
     Close(CloseReason),
 }
@@ -328,6 +336,9 @@ pub enum SessionError {
     /// The contact was removed, or exchanged new keys, since the session opened.
     #[error("the contact changed since the session opened")]
     ContactGone,
+    /// [`DmSession::send_room`] takes the payloads of room invitations only.
+    #[error("not a payload of a room invitation")]
+    NotRoomPayload,
     #[error(transparent)]
     Mls(#[from] MlsError),
     #[error(transparent)]
@@ -418,6 +429,10 @@ pub struct DmSession {
     sending: Rate,
     messages: Rate,
     frames: Rate,
+    /// Own payloads of room invitations not sent yet, oldest first.
+    room_queue: VecDeque<DmPayload>,
+    room_sending: Rate,
+    room_payloads: Rate,
 }
 
 impl fmt::Debug for DmSession {
@@ -469,6 +484,9 @@ impl DmSession {
             sending: Rate::default(),
             messages: Rate::default(),
             frames: Rate::default(),
+            room_queue: VecDeque::new(),
+            room_sending: Rate::default(),
+            room_payloads: Rate::default(),
         };
         let sync = SessionBody::Sync {
             group: mine.group,
@@ -513,6 +531,24 @@ impl DmSession {
         &mut self,
         env: &mut Env<'_, C>,
     ) -> Result<Vec<SessionOut>, SessionError> {
+        self.call(env, DmSession::send_waiting)
+    }
+
+    /// Sends a payload of a room invitation, within the pace, once the two
+    /// sides agree on the group. Kept in memory only: the invitations send
+    /// again what a closed session lost.
+    pub fn send_room<C: Clock + Clone>(
+        &mut self,
+        env: &mut Env<'_, C>,
+        payload: DmPayload,
+    ) -> Result<Vec<SessionOut>, SessionError> {
+        if !payload.is_room() {
+            return Err(SessionError::NotRoomPayload);
+        }
+        if self.room_queue.len() >= MAX_ROOM_QUEUE {
+            self.room_queue.pop_front();
+        }
+        self.room_queue.push_back(payload);
         self.call(env, DmSession::send_waiting)
     }
 
@@ -841,6 +877,17 @@ impl DmSession {
                         }
                         Ok(())
                     }
+                    payload @ (DmPayload::RoomInvite { .. }
+                    | DmPayload::RoomAnswer { .. }
+                    | DmPayload::RoomWelcome { .. }
+                    | DmPayload::RoomEntered { .. }
+                    | DmPayload::RoomInviteOver { .. }) => {
+                        if !self.room_payloads.hit(now, ROOM_PAYLOAD_LIMIT) {
+                            return Err(Stop::Close(CloseReason::RateLimited));
+                        }
+                        out.push(SessionOut::Room(payload));
+                        Ok(())
+                    }
                 }
             }
         }
@@ -950,6 +997,14 @@ impl DmSession {
             return Ok(());
         }
         let now = env.clock.mono();
+        let room_free = ROOM_SEND_LIMIT.saturating_sub(self.room_sending.count(now));
+        for _ in 0..room_free {
+            let Some(payload) = self.room_queue.pop_front() else {
+                break;
+            };
+            self.seal(env, &payload, out)?;
+            self.room_sending.hit(now, ROOM_SEND_LIMIT);
+        }
         self.in_flight.retain(|_, sent| now < *sent + ACK_TIMEOUT);
         let busy = self.sending.count(now).max(self.in_flight.len());
         let free = SEND_LIMIT.saturating_sub(busy);

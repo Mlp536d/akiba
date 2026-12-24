@@ -17,6 +17,13 @@ fn messages() -> Vec<PhraseMsg> {
             issuer: Identity::from_secret_bytes(&[2; 32]).public(),
             nick: nick(),
             nonce: [3; 32],
+            room: None,
+        },
+        PhraseMsg::Offer {
+            issuer: Identity::from_secret_bytes(&[2; 32]).public(),
+            nick: nick(),
+            nonce: [3; 32],
+            room: Some(akiba_proto::room::RoomName::parse("#den").unwrap()),
         },
         PhraseMsg::Reveal {
             nonce: [4; 32],

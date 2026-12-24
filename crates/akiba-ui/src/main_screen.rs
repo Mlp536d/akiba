@@ -90,6 +90,7 @@ impl MainScreen {
                 code,
                 peer,
                 nick,
+                ..
             } => self.phrase.code(id, code, peer, nick),
             Event::ExchangeEnded { id, outcome } => {
                 let peer = self.phrase.peer().map(|peer| peer.identity);

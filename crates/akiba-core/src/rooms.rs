@@ -129,6 +129,27 @@ impl RoomKeys {
         }
     }
 
+    /// The three secrets, as saved.
+    pub(crate) fn secrets(&self) -> [Zeroizing<[u8; 32]>; 3] {
+        [
+            Zeroizing::new(*self.service.seed()),
+            Zeroizing::new(*self.client.to_bytes()),
+            Zeroizing::new(*self.probe.to_bytes()),
+        ]
+    }
+
+    pub(crate) fn from_secrets(
+        service: &[u8; 32],
+        client: &[u8; 32],
+        probe: &[u8; 32],
+    ) -> RoomKeys {
+        RoomKeys {
+            service: OnionIdentity::from_seed(service),
+            client: ClientAuthSecret::from_bytes(client),
+            probe: ClientAuthSecret::from_bytes(probe),
+        }
+    }
+
     /// The card that shows these keys to the room, under `nick`.
     pub fn card(&self, nick: Nick) -> MemberCard {
         MemberCard {
@@ -151,6 +172,9 @@ pub enum RoomStatus {
         banned: bool,
     },
     Left,
+    /// This member was added on a branch the room left: it was never in the
+    /// room the others kept, and nobody removed it.
+    Lost,
 }
 
 /// Someone gone from the room, still let into its service to be told.
@@ -496,14 +520,16 @@ impl Room {
         self.follow(before, own.epoch, now);
         // Those gone before the split are gone on both sides. Of those gone
         // since, only the ones of the room when it split were taken out on
-        // this side: the others were added on the branch left.
+        // this side. The others were added on the branch left: they keep the
+        // epoch of the return, so that they can see the branch that won
+        // without them.
         let states = self.chain.states();
         self.departed.retain_mut(|gone| {
             if gone.epoch < fork {
                 return true;
             }
             if at_fork.as_ref().is_none_or(|s| s.role(&gone.who).is_none()) {
-                return false;
+                return true;
             }
             if let Some((epoch, _)) = states
                 .iter()

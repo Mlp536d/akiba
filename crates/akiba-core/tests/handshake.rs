@@ -10,6 +10,7 @@ use akiba_mls::dm::{DmGroup, Opened};
 use akiba_proto::identity::{Identity, Nick};
 use akiba_proto::message::Timestamp;
 use akiba_proto::phrase::{AbortReason, ContactCard, PhraseMsg};
+use akiba_proto::room::RoomName;
 use akiba_store::kdf::KdfParams;
 use akiba_tor::{ClientAuthPublic, ClientAuthSecret, OnionAddress, OnionIdentity};
 
@@ -173,6 +174,75 @@ fn kenji_and_lina_become_contacts_with_a_phrase() {
             assert!(matches!(opened, Opened::Application { payload, .. } if *payload == b"hi"));
         }
     }
+}
+
+/// Both people confirm; the contact each side ends with.
+fn finish(
+    (kenji, mut issuer): (&Person, IssuerHandshake),
+    (lina, mut joiner): (&Person, JoinerHandshake),
+) -> (NewContact, NewContact) {
+    let sent = issuer.confirm(&kenji.id).unwrap();
+    let waiting = deliver(|m| joiner.on_msg(&lina.id, m), sent.send);
+    assert!(waiting.event.is_none());
+    let Outcome { send, event } = joiner.confirm(&lina.id).unwrap();
+    let lina_side = done(Outcome {
+        send: vec![],
+        event,
+    });
+    let kenji_side = done(deliver(|m| issuer.on_msg(m), send));
+    (kenji_side, lina_side)
+}
+
+#[test]
+fn a_room_phrase_shows_the_room_and_the_code_covers_it() {
+    let (kenji, lina) = (Person::new("kenji"), Person::new("lina"));
+    let den = RoomName::parse("#den").unwrap();
+    let keys = phrase_keys();
+    let mut issuer = kenji.issue(&keys).for_room(den.clone());
+    let (mut joiner, hello) = lina.join(&keys);
+    let offer = one(issuer.on_msg(hello).unwrap());
+    let outcome = joiner.on_msg(&lina.id, offer.clone()).unwrap();
+    assert!(matches!(
+        &outcome.event,
+        Some(Event::ShowCode { room: Some(room), .. }) if *room == den
+    ));
+    let lina_code = code(&outcome);
+    let shown = issuer.on_msg(one(outcome)).unwrap();
+    assert!(matches!(
+        &shown.event,
+        Some(Event::ShowCode { room: Some(room), .. }) if *room == den
+    ));
+    assert_eq!(code(&shown), lina_code);
+    let (kenji_side, lina_side) = finish((&kenji, issuer), (&lina, joiner));
+    assert_eq!(kenji_side.room, Some(den.clone()));
+    assert_eq!(lina_side.room, Some(den.clone()));
+
+    // Taken out, or put into a contact phrase, the room changes the code.
+    for (room, changed) in [(Some(den.clone()), None), (None, Some(den))] {
+        let keys = phrase_keys();
+        let mut issuer = kenji.issue(&keys);
+        if let Some(room) = room {
+            issuer = issuer.for_room(room);
+        }
+        let (mut joiner, hello) = lina.join(&keys);
+        let mut offer = one(issuer.on_msg(hello).unwrap());
+        if let PhraseMsg::Offer { room, .. } = &mut offer {
+            *room = changed;
+        }
+        let outcome = joiner.on_msg(&lina.id, offer).unwrap();
+        let lina_code = code(&outcome);
+        let kenji_code = code(&issuer.on_msg(one(outcome)).unwrap());
+        assert_ne!(kenji_code, lina_code);
+    }
+}
+
+#[test]
+fn a_contact_phrase_brings_into_no_room() {
+    let (kenji, lina) = (Person::new("kenji"), Person::new("lina"));
+    let (issuer, joiner) = until_codes(&kenji, &lina);
+    let (kenji_side, lina_side) = finish((&kenji, issuer), (&lina, joiner));
+    assert_eq!(kenji_side.room, None);
+    assert_eq!(lina_side.room, None);
 }
 
 fn invites() -> (PhraseInvites, ManualClock) {
@@ -489,6 +559,7 @@ fn unusable_contact_cards_are_refused() {
             issuer: kenji.id.public(),
             nick: kenji.nick.clone(),
             nonce: [1; 32],
+            room: None,
         };
         let reveal = one(joiner.on_msg(&lina.id, offer).unwrap());
         let PhraseMsg::Reveal { key_package, .. } = reveal else {
@@ -535,6 +606,7 @@ fn unexpected_messages_abort() {
             issuer: kenji.id.public(),
             nick: kenji.nick.clone(),
             nonce: [1; 32],
+            room: None,
         },
         PhraseMsg::Sealed { mls: vec![] },
         PhraseMsg::Confirmed,

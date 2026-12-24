@@ -1,11 +1,15 @@
+use akiba_proto::chain::MAX_JOIN_INFO_BYTES;
 use akiba_proto::deletion::SignedDeletion;
 use akiba_proto::identity::Identity;
 use akiba_proto::message::{
     Body, MessageId, MessageKey, MessageMode, RoomId, SignedMessage, Timestamp,
 };
+use akiba_proto::phrase::MAX_KEY_PACKAGE_BYTES;
+use akiba_proto::room::{MAX_MEMBERS, RoomName};
 use akiba_proto::session::{
-    DmPayload, MAX_MLS_BYTES, MAX_PAYLOAD_BYTES, MAX_SESSION_FRAME_BYTES, SessionBody,
-    SessionFrame, claimed_identity, decode_frame, decode_payload, encode_frame, encode_payload,
+    DmPayload, MAX_MLS_BYTES, MAX_PAYLOAD_BYTES, MAX_SESSION_FRAME_BYTES, MAX_WELCOME_PIECE_BYTES,
+    MAX_WELCOME_PIECES, RoomInviteId, SessionBody, SessionFrame, claimed_identity, decode_frame,
+    decode_payload, encode_frame, encode_payload,
 };
 use akiba_proto::wire::WireError;
 use akiba_proto::{PROTOCOL_VERSION, SESSION_VERSIONS, SUPPORTED_VERSIONS, phrase};
@@ -81,7 +85,7 @@ fn oversized_fields_are_refused() {
 }
 
 #[test]
-fn payloads_roundtrip_within_8_kib() {
+fn message_payloads_roundtrip_strictly() {
     let key = MessageKey {
         author: identity(2).public(),
         id: MessageId([3; 16]),
@@ -107,6 +111,86 @@ fn payloads_roundtrip_within_8_kib() {
     assert!(decode_payload(&vec![0; MAX_PAYLOAD_BYTES + 1]) == Err(WireError::TooLarge));
 }
 
+fn invitation_payloads() -> Vec<DmPayload> {
+    let id = RoomInviteId([7; 16]);
+    vec![
+        DmPayload::RoomInvite {
+            id,
+            room: RoomId([8; 32]),
+            name: RoomName::parse("#tanuki-den-of-the-night-owls").unwrap(),
+            members: MAX_MEMBERS as u16,
+            by_phrase: true,
+        },
+        DmPayload::RoomAnswer {
+            id,
+            key_package: Some(vec![1; MAX_KEY_PACKAGE_BYTES]),
+        },
+        DmPayload::RoomAnswer {
+            id,
+            key_package: None,
+        },
+        DmPayload::RoomWelcome {
+            id,
+            index: MAX_WELCOME_PIECES - 1,
+            total: MAX_WELCOME_PIECES,
+            bytes: vec![2; MAX_WELCOME_PIECE_BYTES],
+        },
+        DmPayload::RoomEntered { id },
+        DmPayload::RoomInviteOver { id },
+    ]
+}
+
+#[test]
+fn room_invitation_payloads_roundtrip_within_48_kib() {
+    assert_eq!(MAX_PAYLOAD_BYTES, 48 * 1024);
+    for payload in invitation_payloads() {
+        let bytes = encode_payload(&payload);
+        assert!(bytes.len() <= MAX_PAYLOAD_BYTES);
+        assert!(decode_payload(&bytes).unwrap() == payload);
+        assert!(decode_payload(&[&bytes[..], &[0]].concat()) == Err(WireError::TrailingBytes));
+    }
+    // Sealed in the conversation's group, a payload still fits in one frame.
+    const { assert!(MAX_PAYLOAD_BYTES + 4 * 1024 <= MAX_MLS_BYTES) };
+}
+
+#[test]
+fn a_whole_join_info_fits_in_the_welcome_pieces() {
+    assert!(usize::from(MAX_WELCOME_PIECES) * MAX_WELCOME_PIECE_BYTES >= MAX_JOIN_INFO_BYTES);
+    assert!((usize::from(MAX_WELCOME_PIECES) - 1) * MAX_WELCOME_PIECE_BYTES < MAX_JOIN_INFO_BYTES);
+}
+
+#[test]
+fn room_invitation_payloads_out_of_bounds_are_refused() {
+    let id = RoomInviteId([7; 16]);
+    let piece = |index: u16, total: u16, len: usize| DmPayload::RoomWelcome {
+        id,
+        index,
+        total,
+        bytes: vec![3; len],
+    };
+    for payload in [
+        DmPayload::RoomAnswer {
+            id,
+            key_package: Some(vec![1; MAX_KEY_PACKAGE_BYTES + 1]),
+        },
+        DmPayload::RoomInvite {
+            id,
+            room: RoomId([8; 32]),
+            name: RoomName::parse("den").unwrap(),
+            members: MAX_MEMBERS as u16 + 1,
+            by_phrase: false,
+        },
+        piece(0, 1, MAX_WELCOME_PIECE_BYTES + 1),
+        piece(1, 1, 10),
+        piece(0, 0, 10),
+        piece(0, MAX_WELCOME_PIECES + 1, 10),
+        piece(0, 1, 0),
+    ] {
+        let bytes = encode_payload(&payload);
+        assert!(decode_payload(&bytes).is_err(), "{payload:?}");
+    }
+}
+
 #[test]
 fn debug_shows_no_content() {
     for frame in frames() {
@@ -114,6 +198,11 @@ fn debug_shows_no_content() {
     }
     let text = format!("{:?}", DmPayload::Message(message("bonjour".into())));
     assert!(!text.contains("bonjour"));
+    for payload in invitation_payloads() {
+        let text = format!("{payload:?}");
+        assert!(!text.contains("tanuki"), "{text}");
+        assert!(text.len() < 60, "{text}");
+    }
 }
 
 proptest! {
@@ -124,7 +213,7 @@ proptest! {
     }
 
     #[test]
-    fn dm_payload_decode_never_panics(bytes in proptest::collection::vec(any::<u8>(), 0..9_000)) {
+    fn dm_payload_decode_never_panics(bytes in proptest::collection::vec(any::<u8>(), 0..50_000)) {
         let _ = decode_payload(&bytes);
     }
 
@@ -136,6 +225,19 @@ proptest! {
         if let Ok(DmPayload::Message(message)) = decode_payload(&bytes) {
             let _ = message.verify();
         }
+    }
+
+    #[test]
+    fn changed_invitation_payloads_never_panic(
+        which in any::<prop::sample::Index>(),
+        at in any::<prop::sample::Index>(),
+        byte in any::<u8>(),
+    ) {
+        let payloads = invitation_payloads();
+        let mut bytes = encode_payload(which.get(&payloads)).to_vec();
+        let at = at.index(bytes.len());
+        bytes[at] = byte;
+        let _ = decode_payload(&bytes);
     }
 }
 

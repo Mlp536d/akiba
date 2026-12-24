@@ -42,6 +42,7 @@ fn new_contact(me: &Identity, peer: &Identity, name: &str) -> NewContact {
         their_key: ClientAuthSecret::generate().public(),
         reach_key: ClientAuthSecret::generate(),
         group,
+        room: None,
     }
 }
 

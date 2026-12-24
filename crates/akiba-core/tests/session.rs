@@ -6,8 +6,8 @@ use akiba_core::contacts::ContactBook;
 use akiba_core::handshake::NewContact;
 use akiba_core::outbox::Outbox;
 use akiba_core::session::{
-    Admission, ClientAuth, CloseReason, DmSession, Env, RATE_LIMIT, ServerAuth, SessionError,
-    SessionOut, SessionRegistry,
+    Admission, ClientAuth, CloseReason, DmSession, Env, RATE_LIMIT, ROOM_PAYLOAD_LIMIT, ServerAuth,
+    SessionError, SessionOut, SessionRegistry,
 };
 use akiba_messages::clock::{Clock, ManualClock};
 use akiba_messages::ephemeral::EphemeralStore;
@@ -16,7 +16,10 @@ use akiba_mls::dm::DmGroup;
 use akiba_proto::deletion::SignedDeletion;
 use akiba_proto::identity::{Identity, Nick, PublicIdentity};
 use akiba_proto::message::{Body, MessageKey, MessageMode, RoomId, SignedMessage, Timestamp};
-use akiba_proto::session::{DmPayload, SessionBody, SessionFrame, encode_payload};
+use akiba_proto::room::RoomName;
+use akiba_proto::session::{
+    DmPayload, MAX_WELCOME_PIECE_BYTES, RoomInviteId, SessionBody, SessionFrame, encode_payload,
+};
 use akiba_store::kdf::KdfParams;
 use akiba_store::store::EncryptedStore;
 use akiba_tor::{ClientAuthSecret, OnionIdentity};
@@ -151,6 +154,7 @@ fn introduce(a: &mut Person, b: &mut Person) {
         their_key,
         reach_key,
         group,
+        room: None,
     };
     let (a_public, b_public) = (a_reach.public(), b_reach.public());
     let for_a = contact(b, b_public, a_reach, a_group);
@@ -565,6 +569,90 @@ fn a_permanent_message_cannot_be_refused() {
     assert!(!lina.outbox.is_empty(&lina.store, &kenji_id).unwrap());
     let refused = |e: &SessionOut| matches!(e, SessionOut::Refused { .. });
     assert!(!link.events[1].iter().any(refused));
+}
+
+fn rooms_told(link: &Link, side: usize) -> Vec<DmPayload> {
+    link.events[side]
+        .iter()
+        .filter_map(|e| match e {
+            SessionOut::Room(payload) => Some(payload.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn invitation(n: u8) -> DmPayload {
+    DmPayload::RoomInvite {
+        id: RoomInviteId([n; 16]),
+        room: RoomId([9; 32]),
+        name: RoomName::parse("#den").unwrap(),
+        members: 3,
+        by_phrase: false,
+    }
+}
+
+#[test]
+fn room_invitation_payloads_pass_through_the_conversation() {
+    let (mut kenji, mut lina, clock) = pair();
+    let mut link = Link::open(&mut kenji, &mut lina);
+    // Given before the two sides agree: it waits.
+    let early = link.sessions[0]
+        .send_room(&mut kenji.env(), invitation(1))
+        .unwrap();
+    assert!(early.is_empty());
+    link.settle(&mut [&mut kenji, &mut lina]);
+    assert_eq!(rooms_told(&link, 1), [invitation(1)]);
+
+    let piece = DmPayload::RoomWelcome {
+        id: RoomInviteId([1; 16]),
+        index: 0,
+        total: 1,
+        bytes: vec![7; MAX_WELCOME_PIECE_BYTES],
+    };
+    let out = link.sessions[0]
+        .send_room(&mut kenji.env(), piece.clone())
+        .unwrap();
+    link.push(0, out);
+    link.settle(&mut [&mut kenji, &mut lina]);
+    assert_eq!(rooms_told(&link, 1), [invitation(1), piece]);
+
+    // Many at once leave within the pace of the other side.
+    for n in 0..ROOM_PAYLOAD_LIMIT as u8 * 2 {
+        let out = link.sessions[0]
+            .send_room(&mut kenji.env(), invitation(n))
+            .unwrap();
+        link.push(0, out);
+    }
+    link.run(&mut [&mut kenji, &mut lina], &clock, 60);
+    assert_eq!(link.closed(1), None);
+    assert_eq!(rooms_told(&link, 1).len(), 2 + 2 * ROOM_PAYLOAD_LIMIT);
+
+    // Only what belongs to an invitation.
+    let message = kenji.message(&lina.id.public(), MessageMode::Ephemeral, "x");
+    assert!(matches!(
+        link.sessions[0].send_room(&mut kenji.env(), DmPayload::Message(message)),
+        Err(SessionError::NotRoomPayload)
+    ));
+}
+
+#[test]
+fn a_flood_of_room_payloads_closes_the_session() {
+    let (mut kenji, mut lina, _) = pair();
+    let room = RoomId::direct(&kenji.id.public(), &lina.id.public());
+    let mut group = DmGroup::load(&kenji.store, &room.0).unwrap().unwrap();
+    let mut link = Link::open(&mut kenji, &mut lina);
+    link.settle(&mut [&mut kenji, &mut lina]);
+    for i in 0..=ROOM_PAYLOAD_LIMIT {
+        assert_eq!(link.closed(1), None, "payload {i}");
+        let mls = group
+            .seal(&kenji.id, &encode_payload(&invitation(i as u8)))
+            .unwrap();
+        let frame = SessionFrame::new(SessionBody::Mls(mls));
+        let out = link.sessions[1].on_frame(&mut lina.env(), frame).unwrap();
+        link.push(1, out);
+    }
+    assert_eq!(rooms_told(&link, 1).len(), ROOM_PAYLOAD_LIMIT);
+    assert_eq!(link.closed(1), Some(CloseReason::RateLimited));
 }
 
 #[test]

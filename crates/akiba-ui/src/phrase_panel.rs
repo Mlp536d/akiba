@@ -55,7 +55,7 @@ impl PhrasePanel {
     pub fn create(&mut self) -> Vec<Command> {
         let mut commands: Vec<_> = self.give_up().into_iter().collect();
         self.step = Step::Creating;
-        commands.push(Command::CreatePhrase);
+        commands.push(Command::CreatePhrase { room: None });
         commands
     }
 
