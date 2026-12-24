@@ -3,7 +3,7 @@ mod common;
 use akiba_mls::card::MemberCard;
 use akiba_mls::checks::Refusal;
 use akiba_mls::room::context_extensions;
-use akiba_mls::room::{PendingRoomJoin, RoomGroup, RoomOpened};
+use akiba_mls::room::{FrameKind, PendingRoomJoin, RoomGroup, RoomOpened, frame_kind};
 use akiba_mls::{CIPHERSUITE, MlsError, XWING_PUBLIC_KEY_LEN};
 use akiba_proto::identity::{Identity, Nick};
 use akiba_proto::message::{RoomId, Timestamp};
@@ -172,6 +172,29 @@ fn every_member_has_the_same_state_after_each_op() {
     room.add(noor_index, "orin");
     room.assert_agree();
     assert_eq!(room.people[0].group.state().members.len(), 4);
+}
+
+#[test]
+fn a_frame_names_its_kind_and_a_false_kind_uses_nothing_up() {
+    let mut room = Room::new(&["lina", "sam"]);
+    let (lina, sam) = (room.index("lina"), room.index("sam"));
+    let person = &mut room.people[0];
+    let message = person.group.seal(&person.id, b"hi").unwrap();
+    let own = person.group.renew(&person.id, None).unwrap();
+    let person = &mut room.people[lina];
+    let departure = person.group.propose_leave(&person.id).unwrap().proposal;
+    assert_eq!(frame_kind(&message), Some(FrameKind::Application));
+    assert_eq!(frame_kind(&departure), Some(FrameKind::Departure));
+    assert_eq!(frame_kind(&own.bytes), Some(FrameKind::Commit));
+    assert_eq!(frame_kind(b"junk"), None);
+
+    // The commit, made to say it is a message: refused, and still readable.
+    let at = 4 + 1 + usize::from(own.bytes[4]) + 8;
+    assert_eq!(own.bytes[at], 3, "the content type of a commit");
+    let mut forged = own.bytes.clone();
+    forged[at] = 1;
+    assert!(room.people[sam].group.open(&forged).is_err());
+    expect_commit(room.people[sam].group.open(&own.bytes));
 }
 
 #[test]

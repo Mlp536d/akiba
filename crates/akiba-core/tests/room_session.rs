@@ -1060,6 +1060,186 @@ fn a_newcomer_is_not_told_the_states_before_it_came() {
     assert!(states.iter().all(|s| s.role(&who).is_some()), "{states:?}");
 }
 
+/// The last commit `from` sent `to`.
+fn commit_sent(bench: &Bench, from: usize, to: usize) -> (CommitCert, Vec<u8>) {
+    bench
+        .sent
+        .iter()
+        .rev()
+        .find_map(|(f, t, body)| match body {
+            RoomBody::Commit { cert, bytes } if (*f, *t) == (from, to) => {
+                Some((cert.clone(), bytes.clone()))
+            }
+            _ => None,
+        })
+        .expect("a commit")
+}
+
+/// Opening a commit uses up its key: one who has it first must not be able to
+/// make another unable to read it.
+#[test]
+fn a_commit_replayed_in_any_frame_is_still_followed() {
+    for frame in ["live", "leave", "commit"] {
+        let mut bench = Bench::with(&["lina"]);
+        let mallory = bench.add_raw(0, "mallory");
+        let (kenji, lina) = (0, 1);
+        bench.isolate(lina);
+        let kick = RoomOp::Kick(bench.who(mallory));
+        bench.call(kenji, |hub, env| hub.request(env, kick, None));
+        bench.settle();
+        let (cert, bytes) = commit_sent(&bench, kenji, mallory);
+
+        // mallory reaches lina before anyone else does.
+        bench.link(lina, mallory);
+        let id = &bench.nodes[mallory].id;
+        let body = match frame {
+            "live" => RoomBody::Live(bytes),
+            "leave" => RoomBody::Leave {
+                proposal: bytes,
+                note: LeaveNote::sign(id, bench.id(), cert.epoch),
+            },
+            _ => {
+                let fields = CertFields {
+                    room: cert.room,
+                    epoch: cert.epoch,
+                    parent: cert.parent,
+                    hash: cert.hash,
+                    context: cert.context,
+                    state: cert.state,
+                    rank: Rank::Member,
+                    external: false,
+                    leave: None,
+                };
+                let cert = CommitCert::sign(id, fields);
+                RoomBody::Commit { cert, bytes }
+            }
+        };
+        bench.inject(mallory, lina, body);
+        bench.link(lina, kenji);
+        bench.settle();
+        bench.assert_agree(&[kenji, lina]);
+        assert!(!bench.is_in(lina, mallory), "{frame}");
+        assert!(!bench.branch_changed(lina), "{frame}: the commit is read");
+    }
+}
+
+#[test]
+fn a_restart_during_the_window_leaves_no_member_behind() {
+    let mut bench = Bench::with(&["lina"]);
+    let (kenji, lina) = (0, 1);
+    bench.call(kenji, |hub, env| hub.request(env, topic("dusk"), None));
+    bench.deliver();
+    bench.restart(lina);
+    bench.link(kenji, lina);
+    bench.settle();
+    bench.assert_agree(&[kenji, lina]);
+    assert_eq!(bench.topic(lina), "dusk");
+}
+
+#[test]
+fn a_commit_claimed_as_merged_does_not_skip_the_window() {
+    let mut bench = Bench::with(&["lina"]);
+    let mallory = bench.add_raw(0, "mallory");
+    let (kenji, lina) = (0, 1);
+    let kick = RoomOp::Kick(bench.who(mallory));
+    bench.call(kenji, |hub, env| hub.request(env, kick, None));
+    bench.deliver();
+
+    // The one being kicked claims its own renewal was merged already.
+    let node = &mut bench.nodes[mallory];
+    let room = node.raw.as_mut().unwrap();
+    let own = room.group.renew(&node.id, None).unwrap();
+    let bytes = own.bytes.clone();
+    let cert = room.stage(&node.id, own);
+    room.clear_own().unwrap();
+    let epoch = cert.epoch + 1;
+    let hash = cert.hash;
+    bench.inject(mallory, lina, RoomBody::Head { epoch, hash });
+    bench.inject(mallory, lina, RoomBody::Certs(vec![cert.clone()]));
+    let merged = cert.epoch;
+    bench.inject(mallory, lina, RoomBody::Commit { cert, bytes });
+    assert_eq!(bench.epoch(lina), merged, "the window still runs");
+    bench.settle();
+    bench.assert_agree(&[kenji, lina]);
+    assert!(!bench.is_in(lina, mallory));
+    assert!(!bench.branch_changed(lina));
+}
+
+#[test]
+fn one_removed_on_both_sides_learns_nothing_after_the_winning_removal() {
+    let mut bench = Bench::with(&["lina", "noor", "sam", "yuki"]);
+    let (kenji, lina, noor, sam, yuki) = (0, 1, 2, 3, 4);
+    let op = RoomOp::Op(bench.who(noor));
+    bench.call(kenji, |hub, env| hub.request(env, op, None));
+    bench.settle();
+    let fork = bench.epoch(kenji);
+    bench.isolate(sam);
+    for a in [kenji, lina] {
+        bench.cut(a, noor);
+        bench.cut(a, yuki);
+    }
+    let who = bench.who(sam);
+    bench.call(kenji, |hub, env| hub.request(env, RoomOp::Kick(who), None));
+    bench.settle();
+    // noor's side goes further before it takes sam out too.
+    for _ in 0..2 {
+        bench.call(noor, |hub, env| hub.renew(env));
+        bench.settle();
+    }
+    bench.call(noor, |hub, env| hub.request(env, RoomOp::Kick(who), None));
+    bench.settle();
+    assert_eq!(bench.epoch(noor), fork + 3);
+    bench.link_all(&[kenji, lina, noor, yuki]);
+    for _ in 0..3 {
+        bench.settle();
+        bench.pass(minutes(11));
+    }
+    bench.settle();
+    bench.assert_agree(&[kenji, lina, noor, yuki]);
+    assert!(bench.branch_changed(noor));
+
+    let start = bench.sent.len();
+    bench.link(sam, noor);
+    bench.inject(sam, noor, RoomBody::CertsWanted { from: 0 });
+    bench.deliver();
+    let told: Vec<u64> = bench.sent[start..]
+        .iter()
+        .filter_map(|(from, to, body)| match body {
+            RoomBody::Certs(certs) if (*from, *to) == (noor, sam) => certs.last().map(|c| c.epoch),
+            _ => None,
+        })
+        .collect();
+    assert!(!told.is_empty());
+    assert!(
+        told.iter().all(|epoch| *epoch <= fork),
+        "{told:?} after {fork}"
+    );
+}
+
+#[test]
+fn a_return_is_not_sent_to_one_removed_on_the_winning_branch() {
+    let mut bench = Bench::with(&["lina", "noor", "sam"]);
+    let (kenji, lina, noor, sam) = (0, 1, 2, 3);
+    for a in [kenji, lina] {
+        bench.cut(a, noor);
+        bench.cut(a, sam);
+    }
+    let kick = RoomOp::Kick(bench.who(sam));
+    bench.call(kenji, |hub, env| hub.request(env, kick, None));
+    bench.settle();
+    bench.call(noor, |hub, env| hub.renew(env));
+    bench.settle();
+    let start = bench.sent.len();
+    bench.link(noor, kenji);
+    bench.settle();
+    assert!(bench.branch_changed(noor));
+    let returned = bench.sent[start..].iter().any(|(from, to, body)| {
+        (*from, *to) == (noor, sam)
+            && matches!(body, RoomBody::Commit { cert, .. } if cert.external)
+    });
+    assert!(!returned);
+}
+
 #[test]
 fn a_long_renewal_schedule_converges() {
     let mut bench = Bench::with(&["lina", "noor", "sam", "yuki"]);

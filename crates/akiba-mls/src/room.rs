@@ -342,6 +342,31 @@ impl fmt::Debug for RoomOpened {
     }
 }
 
+/// What a frame of a room carries, as its clear header says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameKind {
+    Application,
+    Departure,
+    Commit,
+}
+
+/// The kind of `bytes`, read without opening them: opening uses up a key, so
+/// what arrives where it has no place must not be opened. The kind is
+/// authenticated: opened, bytes that lie about it are refused and use nothing.
+pub fn frame_kind(bytes: &[u8]) -> Option<FrameKind> {
+    let message: ProtocolMessage = match MlsMessageIn::tls_deserialize_exact(bytes).ok()?.extract()
+    {
+        MlsMessageBodyIn::PrivateMessage(message) => message.into(),
+        MlsMessageBodyIn::PublicMessage(message) => message.into(),
+        _ => return None,
+    };
+    Some(match message.content_type() {
+        ContentType::Application => FrameKind::Application,
+        ContentType::Proposal => FrameKind::Departure,
+        ContentType::Commit => FrameKind::Commit,
+    })
+}
+
 /// The MLS group of a private room.
 pub struct RoomGroup {
     provider: Provider,

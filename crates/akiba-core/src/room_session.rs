@@ -30,7 +30,9 @@ use akiba_messages::permanent::{AppendOutcome, PermanentError, PermanentLog};
 use akiba_mls::MlsError;
 use akiba_mls::branch::{Verdict, compare};
 use akiba_mls::checks::Refusal;
-use akiba_mls::room::{IncomingRoomCommit, LeaveRequest, OwnRoomCommit, RoomGroup, RoomOpened};
+use akiba_mls::room::{
+    FrameKind, IncomingRoomCommit, LeaveRequest, OwnRoomCommit, RoomGroup, RoomOpened, frame_kind,
+};
 use akiba_mls::room_epoch::{
     Candidate, IDLE_EPOCH, OwnKind, ROOM_WINDOW, RoomAction, RoomEpochs, leave_delay, renewal_due,
 };
@@ -154,6 +156,9 @@ struct Link {
     again: Option<(u64, Duration)>,
     /// This member lacks what it takes to follow commit by commit.
     wants_branch: bool,
+    /// A commit claimed as merged ranks below one of the window: compare again
+    /// once the window is over.
+    later: Option<Duration>,
 }
 
 impl Link {
@@ -172,6 +177,7 @@ impl Link {
             head_at: now,
             again: None,
             wants_branch: false,
+            later: None,
         }
     }
 
@@ -221,6 +227,14 @@ struct Departure {
     due: Option<Duration>,
 }
 
+/// What the bytes of a commit turned out to be.
+enum Read {
+    Fits(Box<IncomingRoomCommit>),
+    /// Not what the certificate says.
+    Misfit,
+    Unreadable(MlsError),
+}
+
 /// The commit to merge.
 enum Merging {
     Own,
@@ -265,6 +279,9 @@ pub struct RoomHub {
     links: BTreeMap<[u8; 32], Link>,
     epochs: RoomEpochs,
     held: Vec<Held>,
+    /// Commits of this epoch read under a certificate that did not fit, by
+    /// hash, for the one that does: their key is used up.
+    opened: HashMap<[u8; 32], IncomingRoomCommit>,
     /// Own commits dropped in this epoch: a copy of one is not opened.
     dropped: HashSet<[u8; 32]>,
     departures: HashMap<PublicIdentity, Departure>,
@@ -314,6 +331,7 @@ impl RoomHub {
             links: BTreeMap::new(),
             epochs,
             held: Vec::new(),
+            opened: HashMap::new(),
             dropped: HashSet::new(),
             departures: HashMap::new(),
             early_commits: VecDeque::new(),
@@ -831,6 +849,7 @@ impl RoomHub {
         now: Duration,
         out: &mut Outs,
     ) -> Step {
+        let waits = self.any_outranked(&certs);
         let Some(link) = self.links.get_mut(key) else {
             return Ok(());
         };
@@ -873,6 +892,7 @@ impl RoomHub {
             Verdict::KeepMine { .. } => self.send_head(key, now, out),
             Verdict::TheyAreAhead { from: at } if at != from => self.ask_certs(key, at, now, out),
             Verdict::TakeTheirs { fork } if fork != from => self.ask_certs(key, fork, now, out),
+            Verdict::TheyAreAhead { .. } if waits => self.wait_for_window(key, now),
             Verdict::TheyAreAhead { .. } if !link.wants_branch => {
                 let asked = Asked::Commits {
                     certs: certs.into(),
@@ -994,9 +1014,13 @@ impl RoomHub {
         };
         self.epochs.on_ack(peer, epoch, hash);
         self.confirm(epoch, hash);
+        let next = self.room.chain.next_epoch();
         // Another commit than the one merged here: the two have parted.
         if self.room.chain.at(epoch).is_some_and(|c| c.hash != hash) {
             self.ask_certs(key, epoch, now, out);
+        } else if epoch >= next && self.held.is_empty() && self.room.pending().is_none() {
+            // Merged there, and nothing on its way here.
+            self.ask_certs(key, next, now, out);
         }
     }
 
@@ -1037,10 +1061,13 @@ impl RoomHub {
         out.push(send(peer, RoomBody::Certs(certs)));
         let (mut batch, mut size) = (Vec::new(), 0);
         // Nothing of the topics and members from before it was in the room.
-        let mut was_in = false;
+        let mut before = false;
         for (epoch, state) in self.room.chain.states() {
-            was_in |= state.role(&peer).is_some();
-            if !was_in || *epoch <= from || *epoch > upto {
+            // Those it is in, and the one that takes it out.
+            let now_in = state.role(&peer).is_some();
+            let shown = now_in || before;
+            before = now_in;
+            if !shown || *epoch <= from || *epoch > upto {
                 continue;
             }
             let len = state.encode().len();
@@ -1230,6 +1257,10 @@ impl RoomHub {
             return Ok(());
         }
         let now = env.clock.mono();
+        if self.outranked(&cert) {
+            self.wait_for_window(key, now);
+            return Ok(());
+        }
         // An own commit dropped, that the others kept, cannot be opened here.
         if cert.committer == self.me() {
             self.come_back_instead(key, now, out);
@@ -1238,11 +1269,8 @@ impl RoomHub {
         if <[u8; 32]>::from(Sha256::digest(&bytes)) != cert.hash {
             return Err(BAD);
         }
-        let head = self.room.chain.head();
-        self.dirty = true;
-        match self.room.group.open(&bytes) {
-            Ok(RoomOpened::Commit(commit)) => {
-                commit.check_cert(&cert, &head).map_err(|_| BAD)?;
+        match self.read_commit(&cert, &bytes) {
+            Read::Fits(commit) => {
                 self.held.push(Held {
                     cert,
                     bytes,
@@ -1252,14 +1280,65 @@ impl RoomHub {
                 self.merge(env, Merging::Held(last), out)?;
                 Ok(())
             }
-            Ok(_) => Err(BAD),
-            Err(e) if ours(&e) => Err(e.into()),
-            // The departure it commits never came: not readable here.
-            Err(_) if cert.leave.is_some() => {
+            Read::Misfit => Err(BAD),
+            Read::Unreadable(e) if ours(&e) => Err(e.into()),
+            // Read before a restart, or its departure never came.
+            Read::Unreadable(_) => {
                 self.come_back_instead(key, now, out);
                 Ok(())
             }
-            Err(_) => Err(BAD),
+        }
+    }
+
+    /// Opens the commit `bytes` of this epoch, once: that uses up its key.
+    fn read_commit(&mut self, cert: &CommitCert, bytes: &[u8]) -> Read {
+        let commit = match self.opened.remove(&cert.hash) {
+            Some(commit) => commit,
+            None => {
+                if frame_kind(bytes) != Some(FrameKind::Commit) {
+                    return Read::Misfit;
+                }
+                self.dirty = true;
+                match self.room.group.open(bytes) {
+                    Ok(RoomOpened::Commit(commit)) => *commit,
+                    Ok(_) => return Read::Misfit,
+                    Err(e) => return Read::Unreadable(e),
+                }
+            }
+        };
+        if commit.check_cert(cert, &self.room.chain.head()).is_ok() {
+            return Read::Fits(Box::new(commit));
+        }
+        if self.opened.len() < MAX_HELD {
+            self.opened.insert(cert.hash, commit);
+        }
+        Read::Misfit
+    }
+
+    /// Whether the window holds a commit that ranks above `cert`: one claimed
+    /// as merged does not go past it. An own renewal does not count: unless
+    /// acked it is given up, and another is made.
+    fn outranked(&self, cert: &CommitCert) -> bool {
+        if cert.epoch != self.room.group.epoch() {
+            return false;
+        }
+        let unchanged = state_digest(self.state());
+        let pending = self.room.pending().map(|p| &p.cert);
+        let held = self.held.iter().map(|h| &h.cert);
+        held.chain(pending.filter(|c| c.state != unchanged))
+            .any(|c| (c.rank, c.hash) < (cert.rank, cert.hash))
+    }
+
+    /// The same for the commit of this epoch among `certs`.
+    fn any_outranked(&self, certs: &[CommitCert]) -> bool {
+        certs.iter().any(|c| self.outranked(c))
+    }
+
+    /// Compare with `key` again once the window is over.
+    fn wait_for_window(&mut self, key: &[u8; 32], now: Duration) {
+        if let Some(link) = self.links.get_mut(key) {
+            link.asked = None;
+            link.later = Some(now + ROOM_WINDOW + Duration::from_secs(1));
         }
     }
 
@@ -1332,10 +1411,8 @@ impl RoomHub {
         if !rate.hit_over(now, COMMIT_LIMIT, COMMIT_PERIOD) {
             return Err(Stop::Hangup(CloseReason::RateLimited));
         }
-        self.dirty = true;
-        match self.room.group.open(&bytes) {
-            Ok(RoomOpened::Commit(commit)) => {
-                commit.check_cert(&cert, &head).map_err(|_| BAD)?;
+        match self.read_commit(&cert, &bytes) {
+            Read::Fits(commit) => {
                 let author = commit.committer;
                 // One candidate per author and epoch: the first.
                 let first =
@@ -1361,14 +1438,14 @@ impl RoomHub {
                 });
                 Ok(())
             }
-            Ok(_) => Err(BAD),
-            Err(MlsError::WrongEpoch) => Ok(()),
-            Err(e) if ours(&e) => Err(e.into()),
-            Err(_) if cert.leave.is_some() => {
+            Read::Misfit => Err(BAD),
+            Read::Unreadable(MlsError::WrongEpoch) => Ok(()),
+            Read::Unreadable(e) if ours(&e) => Err(e.into()),
+            // Read before a restart, or its departure never came.
+            Read::Unreadable(_) => {
                 self.come_back_instead(key, now, out);
                 Ok(())
             }
-            Err(_) => Err(BAD),
         }
     }
 
@@ -1542,10 +1619,9 @@ impl RoomHub {
     /// Forgets what belonged to the epoch left.
     fn new_epoch(&mut self, now: Duration) {
         self.epoch_since = now;
-        if self.epochs.epoch() != self.room.group.epoch() {
-            self.epochs = RoomEpochs::new(self.room.group.epoch());
-        }
+        self.epochs = RoomEpochs::new(self.room.group.epoch());
         self.held.clear();
+        self.opened.clear();
         self.dropped.clear();
         self.departures.clear();
         self.sealed.clear();
@@ -1633,6 +1709,9 @@ impl RoomHub {
             return Ok(());
         };
         if self.room.group.opened_departure(&proposal) != Some(who) {
+            if frame_kind(&proposal) != Some(FrameKind::Departure) {
+                return Err(BAD);
+            }
             self.dirty = true;
             match self.room.group.open(&proposal) {
                 Ok(RoomOpened::Leave { who: asked }) if asked == who => {}
@@ -1749,6 +1828,10 @@ impl RoomHub {
         if !may {
             return Ok(());
         }
+        if self.any_outranked(&certs) {
+            self.wait_for_window(key, now);
+            return Ok(());
+        }
         // A branch this member cannot check: it stays apart, and takes nothing.
         let Ok(winner) = self.room.chain.check_winner(&certs, &states) else {
             return Ok(());
@@ -1774,7 +1857,9 @@ impl RoomHub {
             Err(e @ MlsError::Store(_)) => return Err(e.into()),
             // The branch moved on since: compared again in a while.
             Err(_) => {
-                link.again = Some((winner.fork(), now + ASK_TIMEOUT));
+                if let Some(link) = self.links.get_mut(key) {
+                    link.again = Some((winner.fork(), now + ASK_TIMEOUT));
+                }
                 return Ok(());
             }
         };
@@ -1797,7 +1882,15 @@ impl RoomHub {
             link.wants_branch = false;
             link.head_sent = None;
         }
-        self.broadcast(&RoomBody::Commit { cert, bytes }, &[], out);
+        // To the members of the branch taken only: the links are not reviewed
+        // yet.
+        let wall = env.clock.wall();
+        let body = RoomBody::Commit { cert, bytes };
+        for link in self.links.values() {
+            if self.access(&link.peer, wall) == Access::Member {
+                out.push(send(link.peer, body.clone()));
+            }
+        }
         out.push(RoomOut::BranchChanged);
         out.push(RoomOut::Changed(None));
         self.review(env, out)?;
@@ -1830,6 +1923,9 @@ impl RoomHub {
         bytes: Vec<u8>,
         out: &mut Outs,
     ) -> Step {
+        if frame_kind(&bytes) != Some(FrameKind::Application) {
+            return Err(BAD);
+        }
         match self.room.group.open(&bytes) {
             // Sealed in an epoch not reached yet: nothing was consumed.
             Err(MlsError::EarlyEpoch) => {
@@ -2016,6 +2112,7 @@ impl RoomHub {
     fn tick_links(&mut self, now: Duration, out: &mut Outs) {
         let may = self.may_switch(now);
         let mut again = Vec::new();
+        let next = self.room.chain.next_epoch();
         let mut silent = Vec::new();
         for (key, link) in &mut self.links {
             if link.access != Access::Member {
@@ -2035,6 +2132,10 @@ impl RoomHub {
             {
                 link.again = None;
                 again.push((*key, from));
+            }
+            if link.later.is_some_and(|at| now >= at) && link.asked.is_none() {
+                link.later = None;
+                again.push((*key, next));
             }
             if now >= link.head_at + HEAD_PERIOD {
                 silent.push(*key);

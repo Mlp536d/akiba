@@ -478,25 +478,26 @@ impl Room {
             bytes: own.bytes,
             departure: None,
         });
-        let known = self.departed.len();
         self.follow(before, own.epoch, now);
-        // Only those of the room when it split were removed on the other side:
-        // the others were added on the branch left.
+        // Those gone before the split are gone on both sides. Of those gone
+        // since, only the ones of the room when it split were taken out on
+        // this side: the others were added on the branch left.
         let states = self.chain.states();
-        let mut new = self.departed.split_off(known.min(self.departed.len()));
-        new.retain_mut(|gone| {
-            let was_in = at_fork
-                .as_ref()
-                .is_some_and(|s| s.role(&gone.who).is_some());
+        self.departed.retain_mut(|gone| {
+            if gone.epoch < fork {
+                return true;
+            }
+            if at_fork.as_ref().is_none_or(|s| s.role(&gone.who).is_none()) {
+                return false;
+            }
             if let Some((epoch, _)) = states
                 .iter()
                 .find(|(epoch, s)| *epoch > fork && s.role(&gone.who).is_none())
             {
-                gone.epoch = epoch.saturating_sub(1);
+                gone.epoch = gone.epoch.min(epoch.saturating_sub(1));
             }
-            was_in
+            true
         });
-        self.departed.append(&mut new);
         Ok(cert)
     }
 
