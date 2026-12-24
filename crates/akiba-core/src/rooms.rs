@@ -996,7 +996,8 @@ fn damaged(e: &RoomError) -> bool {
 /// do not read back.
 pub struct RoomBook {
     rooms: Vec<Room>,
-    /// Set aside: never written nor deleted here, kept in the index.
+    /// Set aside: never written here, kept in the index until the person
+    /// forgets it.
     unreadable: Vec<RoomId>,
     /// Out of them, in the order they were left.
     formers: Vec<FormerRoom>,
@@ -1055,6 +1056,33 @@ impl RoomBook {
     /// are on disk and in the list of rooms, and count in [`MAX_ROOMS`].
     pub fn unreadable(&self) -> &[RoomId] {
         &self.unreadable
+    }
+
+    /// Deletes a room set aside, as far as it reads: its record and its group;
+    /// its chain only if its record still reads, as only the record lists it.
+    /// False for a room that is not set aside.
+    pub fn forget_unreadable(
+        &mut self,
+        store: &EncryptedStore,
+        id: &RoomId,
+    ) -> Result<bool, RoomError> {
+        let Some(at) = self.unreadable.iter().position(|u| u == id) else {
+            return Ok(false);
+        };
+        store.update(|txn| {
+            match delete_room(txn, id) {
+                Ok(()) => {}
+                Err(e) if damaged(&e) => {
+                    txn.delete(Table::Rooms, &id.0)?;
+                    txn.delete(Table::MlsState, &id.0)?;
+                }
+                Err(e) => return Err(e),
+            }
+            put_index(txn, self.ids().filter(|other| *other != id))?;
+            Ok::<_, RoomError>(())
+        })?;
+        self.unreadable.remove(at);
+        Ok(true)
     }
 
     /// The rooms this member is out of, with their messages.

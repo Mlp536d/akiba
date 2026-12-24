@@ -1060,6 +1060,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
             Some(i) if self.rooms[i].active() => return Err(UserError::RoomRight),
             Some(_) => self.close_run(&room),
             None if self.formers.iter().any(|f| f.id == room) => {}
+            None if self.unreadable.contains(&room) => return self.forget_unreadable(room),
             None => return Err(UserError::NotInRoom),
         }
         let store = &self.local.store;
@@ -1068,6 +1069,22 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         self.finish_forgetting(&room)?;
         self.out.push_back(Event::Erased(room));
         self.show_rooms();
+        Ok(())
+    }
+
+    /// A room set aside: its messages first, then what reads of it. A stop in
+    /// between leaves it set aside, to forget again.
+    fn forget_unreadable(&mut self, room: RoomId) -> Result<(), UserError> {
+        let (store, now) = (&self.local.store, self.local.clock.wall());
+        PermanentLog::new(store).forget(&room, now)?;
+        RoomBook::load(store)?.forget_unreadable(store, &room)?;
+        store.request_compaction()?;
+        self.unreadable.retain(|u| *u != room);
+        self.local.oldest.remove(&room);
+        self.forget_ephemeral(&room, false);
+        self.out.push_back(Event::Erased(room));
+        self.out
+            .push_back(Event::RoomsUnreadable(self.unreadable.clone()));
         Ok(())
     }
 
@@ -1258,14 +1275,18 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
             settings: state.settings.clone(),
             status: room.status,
             my_role: run.active().then(|| state.role(&me)).flatten(),
+            me,
             members,
+            moderators: state.moderators.clone(),
+            bans: state.bans.clone(),
         }
     }
 
     pub(super) fn show_rooms(&mut self) {
         let mut views: Vec<RoomView> = self.rooms.iter().map(|run| self.room_view(run)).collect();
         let shown = self.formers.iter().filter(|f| !f.forgetting);
-        views.extend(shown.map(former_view));
+        let me = self.local.me();
+        views.extend(shown.map(|former| former_view(former, me)));
         self.out.push_back(Event::Rooms(views));
     }
 
@@ -1300,7 +1321,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
 }
 
 /// A room this member is out of: its name, how it ended, nobody in it.
-fn former_view(former: &FormerRoom) -> RoomView {
+fn former_view(former: &FormerRoom, me: PublicIdentity) -> RoomView {
     RoomView {
         room: former.id,
         name: former.name.clone(),
@@ -1308,6 +1329,9 @@ fn former_view(former: &FormerRoom) -> RoomView {
         settings: Default::default(),
         status: former.status,
         my_role: None,
+        me,
         members: Vec::new(),
+        moderators: Vec::new(),
+        bans: Vec::new(),
     }
 }

@@ -10,7 +10,7 @@ use akiba_mls::checks::Refusal;
 use akiba_proto::identity::{Fingerprint, Nick, PublicIdentity};
 use akiba_proto::message::{Body, MessageError, MessageKey, MessageMode, RoomId, Timestamp};
 use akiba_proto::phrase::AbortReason;
-use akiba_proto::room::{OpRecord, OpRefusal, Role, RoomName, RoomOp, RoomSettings, Topic};
+use akiba_proto::room::{Ban, OpRecord, OpRefusal, Role, RoomName, RoomOp, RoomSettings, Topic};
 use akiba_proto::session::RoomInviteId;
 use akiba_store::profile::ProfileError;
 use akiba_store::store::StoreError;
@@ -168,8 +168,14 @@ pub struct RoomView {
     pub status: RoomStatus,
     /// `None` once out of the room.
     pub my_role: Option<Role>,
-    /// In the order they came in, this member included.
+    /// This profile: in `members` while in the room.
+    pub me: PublicIdentity,
+    /// This member included, sorted by identity.
     pub members: Vec<RoomMember>,
+    /// In the order they were named: the first one takes over from an owner
+    /// who leaves.
+    pub moderators: Vec<PublicIdentity>,
+    pub bans: Vec<Ban>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -276,8 +282,8 @@ pub enum Event {
     Expired(MessageKey),
     /// Every room, at the start and after every change, links included.
     Rooms(Vec<RoomView>),
-    /// The rooms of the profile that do not read back, at the start. They are
-    /// left as they are, without a service.
+    /// The rooms of the profile that do not read back, at the start and after
+    /// one is forgotten. They are left as they are, without a service.
     RoomsUnreadable(Vec<RoomId>),
     /// A change of a room, to show in it.
     RoomNotice {

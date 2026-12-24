@@ -821,6 +821,46 @@ async fn a_damaged_room_is_told_and_left_as_it_is() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_damaged_room_can_be_forgotten() {
+    let (_net, mut nodes) = people(&[]).await;
+    let mut kenji = nodes.remove(0);
+    let room = kenji.create_room("#den").await;
+    let home = kenji.quit().await;
+    home.store()
+        .update(|txn| txn.put(Table::Rooms, &room.0, b"not a room"))
+        .map_err(|e: StoreError| e)
+        .unwrap();
+    let mut kenji = home.start();
+    kenji
+        .wait("unreadable rooms", |e| match e {
+            Event::RoomsUnreadable(list) => (list == &[room]).then_some(()),
+            _ => None,
+        })
+        .await;
+    kenji.send(Command::ForgetRoom(room)).await;
+    kenji
+        .wait("erased", |e| {
+            matches!(e, Event::Erased(r) if *r == room).then_some(())
+        })
+        .await;
+    kenji
+        .wait("no unreadable room", |e| match e {
+            Event::RoomsUnreadable(list) => list.is_empty().then_some(()),
+            _ => None,
+        })
+        .await;
+    let home = kenji.quit().await;
+    assert!(home.store().get(Table::Rooms, &room.0).unwrap().is_none());
+    let mut kenji = home.start();
+    kenji
+        .wait("no unreadable room", |e| match e {
+            Event::RoomsUnreadable(list) => list.is_empty().then_some(()),
+            _ => None,
+        })
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn room_commands_are_checked() {
     let (_net, nodes, room) = den(&["lina", "noor"]).await;
     let [mut kenji, mut lina, noor] = <[Node; 3]>::try_from(nodes).ok().unwrap();

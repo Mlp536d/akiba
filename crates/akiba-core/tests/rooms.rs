@@ -796,3 +796,49 @@ fn a_room_set_aside_still_counts_against_the_cap() {
     assert_eq!(book.iter().count(), MAX_ROOMS - 1);
     assert_eq!(book.unreadable(), [id]);
 }
+
+// Task 18: a room set aside can be forgotten.
+
+#[test]
+fn a_room_set_aside_can_be_forgotten_and_what_still_reads_goes_with_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = create(dir.path());
+    let mut book = RoomBook::load(&store).unwrap();
+    let mut ids = Vec::new();
+    for name in ["#harbor", "#dunes", "#pier"] {
+        let room = new_room("kenji", name).room;
+        ids.push(room.id);
+        book.insert(&store, room, T0).unwrap();
+    }
+    let [harbor, dunes, pier] = ids[..] else {
+        unreachable!()
+    };
+    drop(book);
+    // A record that does not read, and a group missing: its record still reads.
+    store.put(Table::Rooms, &dunes.0, b"not a room").unwrap();
+    store.delete(Table::MlsState, &pier.0).unwrap();
+
+    let mut book = RoomBook::load(&store).unwrap();
+    assert_eq!(book.unreadable(), [dunes, pier]);
+    // Only a room set aside: a sound one is left by the normal ways.
+    assert!(!book.forget_unreadable(&store, &harbor).unwrap());
+    assert!(book.forget_unreadable(&store, &dunes).unwrap());
+    assert!(book.forget_unreadable(&store, &pier).unwrap());
+    assert!(!book.forget_unreadable(&store, &pier).unwrap());
+    assert!(book.unreadable().is_empty());
+    assert_eq!(records_of(&store, &dunes), [None, None]);
+    assert_eq!(records_of(&store, &pier), [None, None]);
+    drop(book);
+    drop(store);
+
+    let store = reopen(dir.path());
+    let book = RoomBook::load(&store).unwrap();
+    assert_eq!(book.iter().map(|r| r.id).collect::<Vec<_>>(), [harbor]);
+    assert!(book.unreadable().is_empty());
+    // Their places are free again.
+    let mut book = book;
+    for i in 1..MAX_ROOMS {
+        let room = new_room("kenji", &format!("#room{i}")).room;
+        book.insert(&store, room, T0).unwrap();
+    }
+}
