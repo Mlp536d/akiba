@@ -1,0 +1,832 @@
+//! The private rooms of a profile. Each has its own onion service and keys, so
+//! two rooms share no address and leaving one puts its address out. The keys,
+//! the MLS group and the chain of commits are sealed in the profile.
+//!
+//! A commit changes the room in memory first ([`Room::stage`],
+//! [`Room::merge_own`], [`Room::merge_incoming`]); [`RoomBook::save`] then
+//! writes all of it in one transaction, and nothing may be sent before that: a
+//! commit sent and then lost would be made again, another one, in the same
+//! epoch.
+//!
+//! The room's service accepts the probe, the other members, and for 7 days
+//! those who are gone, so that they learn it. Of two member cards showing the
+//! same address or access key, only the first to have shown it counts: the
+//! other is never called nor let in, and the room goes on.
+
+use std::collections::HashSet;
+use std::fmt;
+
+use akiba_mls::MlsError;
+use akiba_mls::branch::{Chain, ChainError};
+use akiba_mls::card::MemberCard;
+use akiba_mls::checks::Refusal;
+use akiba_mls::room::{IncomingRoomCommit, OwnRoomCommit, RoomGroup};
+use akiba_proto::chain::CommitCert;
+use akiba_proto::identity::{Identity, Nick, PublicIdentity};
+use akiba_proto::message::{RoomId, Timestamp};
+use akiba_proto::room::{Authority, MAX_MEMBERS, RoomState};
+use akiba_store::record::Table;
+use akiba_store::store::{EncryptedStore, StoreError, StoreTxn};
+use akiba_tor::{
+    AuthorizedClients, ClientAuthPublic, ClientAuthSecret, ClientLabel, MAX_AUTHORIZED_CLIENTS,
+    OnionAddress, OnionIdentity,
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
+
+/// Rooms of one profile: each runs an onion service of its own.
+pub const MAX_ROOMS: usize = 20;
+
+const DAY_MS: u64 = 86_400_000;
+/// How long someone gone still reaches the room, to be told.
+const DEPARTED_ACCESS_MS: u64 = 7 * DAY_MS;
+/// Commit bytes are kept this long, for the members who are behind.
+const COMMIT_BYTES_KEPT_MS: u64 = 30 * DAY_MS;
+/// And no more than this per room. Certificates are kept for good.
+const COMMIT_BYTES_BUDGET: usize = 64 * 1024 * 1024;
+/// Departed members kept: as many as a service could ever let in.
+const MAX_DEPARTED: usize = MAX_AUTHORIZED_CLIENTS - 1;
+
+const VERSION: u8 = 1;
+/// Not 32 bytes, so never a room.
+const INDEX_KEY: &[u8] = b"index";
+/// Version, the three secrets.
+const HEADER_LEN: usize = 1 + 3 * 32;
+
+/// Kinds of records of [`Table::RoomChain`].
+const CERT: u8 = b'c';
+const STATE: u8 = b's';
+const AUTHORITY: u8 = b'a';
+const BYTES: u8 = b'b';
+
+#[derive(Debug, thiserror::Error)]
+pub enum RoomError {
+    #[error("no more than {max} rooms")]
+    Full { max: usize },
+    #[error("this room is already known")]
+    Exists,
+    #[error("the saved rooms are damaged")]
+    Damaged,
+    /// The group holds a commit that is not the one staged here.
+    #[error("the pending commit was not staged")]
+    Unstaged,
+    #[error(transparent)]
+    Chain(#[from] ChainError),
+    #[error(transparent)]
+    Mls(#[from] MlsError),
+    #[error(transparent)]
+    Store(#[from] StoreError),
+}
+
+/// The keys of one room, drawn at random for it alone.
+pub struct RoomKeys {
+    /// Its onion service.
+    pub service: OnionIdentity,
+    /// The key we reach the other members' services with.
+    pub client: ClientAuthSecret,
+    /// The key of the reachability probe of our own service.
+    pub probe: ClientAuthSecret,
+}
+
+impl fmt::Debug for RoomKeys {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("RoomKeys(..)")
+    }
+}
+
+impl RoomKeys {
+    pub fn generate() -> RoomKeys {
+        RoomKeys {
+            service: OnionIdentity::generate(),
+            client: ClientAuthSecret::generate(),
+            probe: ClientAuthSecret::generate(),
+        }
+    }
+
+    /// The card that shows these keys to the room, under `nick`.
+    pub fn card(&self, nick: Nick) -> MemberCard {
+        MemberCard {
+            nick,
+            onion: self.service.address().to_bytes(),
+            client_key: self.client.public().to_bytes(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+// One per room, 20 at most: boxing the identity would only complicate callers.
+#[allow(clippy::large_enum_variant)]
+pub enum RoomStatus {
+    Active,
+    /// Asked to leave, waiting for a member to commit the departure.
+    Leaving,
+    Removed {
+        by: Option<PublicIdentity>,
+        banned: bool,
+    },
+    Left,
+}
+
+/// Someone gone from the room, still let into its service to be told.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Departed {
+    pub who: PublicIdentity,
+    pub client_key: [u8; 32],
+    /// The epoch of the commit that says so.
+    pub epoch: u64,
+    pub until: Timestamp,
+}
+
+/// An own commit, certified and saved, not merged yet.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PendingCommit {
+    pub cert: CommitCert,
+    pub bytes: Vec<u8>,
+    /// For the newcomer an Add brings in.
+    pub welcome: Option<Vec<u8>>,
+}
+
+/// What a commit changes, as it was before.
+struct Before {
+    authority: Authority,
+    cards: Vec<(PublicIdentity, MemberCard)>,
+    /// Those whose card counted.
+    counted: Vec<PublicIdentity>,
+}
+
+/// One private room: its keys, its group, its chain and where it stands.
+pub struct Room {
+    pub id: RoomId,
+    pub keys: RoomKeys,
+    /// Commits are merged through this room, never on the group alone.
+    pub group: RoomGroup,
+    pub chain: Chain,
+    pub status: RoomStatus,
+    /// Oldest first.
+    pub departed: Vec<Departed>,
+    pub last_renewal: Timestamp,
+    /// The members, in the order their address and access key appeared here.
+    seniority: Vec<PublicIdentity>,
+    pending: Option<PendingCommit>,
+    /// Commits merged since the last save: epoch, when, bytes.
+    unsaved: Vec<(u64, Timestamp, Vec<u8>)>,
+    commit_budget: usize,
+}
+
+impl fmt::Debug for Room {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Room")
+            .field("status", &self.status)
+            .field("group", &self.group)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The members of `cards` not in `known`, by date of arrival, then identity.
+fn newcomers(
+    state: &RoomState,
+    cards: &[(PublicIdentity, MemberCard)],
+    known: &[PublicIdentity],
+) -> Vec<PublicIdentity> {
+    let mut new: Vec<_> = state
+        .members
+        .iter()
+        .filter(|m| !known.contains(&m.who) && cards.iter().any(|(w, _)| *w == m.who))
+        .map(|m| (m.joined_at.0, m.who.to_bytes(), m.who))
+        .collect();
+    new.sort_by_key(|(at, key, _)| (*at, *key));
+    new.into_iter().map(|(.., who)| who).collect()
+}
+
+/// The address and access key `who` shows.
+fn shown(
+    cards: &[(PublicIdentity, MemberCard)],
+    who: &PublicIdentity,
+) -> Option<([u8; 32], [u8; 32])> {
+    cards
+        .iter()
+        .find(|(w, _)| w == who)
+        .map(|(_, card)| (card.onion, card.client_key))
+}
+
+impl Room {
+    /// A room just created or just joined. `chain` must describe `group`.
+    pub fn new(
+        keys: RoomKeys,
+        group: RoomGroup,
+        mut chain: Chain,
+        now: Timestamp,
+    ) -> Result<Room, RoomError> {
+        chain.set_state(group.state())?;
+        if !chain.fits(&group) {
+            return Err(ChainError::BadState.into());
+        }
+        let seniority = newcomers(group.state(), &group.cards(), &[]);
+        Ok(Room {
+            id: group.room(),
+            keys,
+            group,
+            chain,
+            status: RoomStatus::Active,
+            departed: Vec::new(),
+            last_renewal: now,
+            seniority,
+            pending: None,
+            unsaved: Vec::new(),
+            commit_budget: COMMIT_BYTES_BUDGET,
+        })
+    }
+
+    /// Lowers the bytes of commits kept for this room, in this run.
+    pub fn set_commit_budget(&mut self, bytes: usize) {
+        self.commit_budget = bytes.min(COMMIT_BYTES_BUDGET);
+    }
+
+    /// The cards that count: of two showing the same address or the same
+    /// access key, the first to have shown it.
+    fn counted(&self) -> Vec<(PublicIdentity, MemberCard)> {
+        let cards = self.group.cards();
+        let (mut addresses, mut keys) = (HashSet::new(), HashSet::new());
+        self.seniority
+            .iter()
+            .filter_map(|who| cards.iter().find(|(w, _)| w == who))
+            .filter(|(_, card)| {
+                let free = !addresses.contains(&card.onion) && !keys.contains(&card.client_key);
+                if free {
+                    addresses.insert(card.onion);
+                    keys.insert(card.client_key);
+                }
+                free
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Who may reach this room's service at `now`: the probe, the other
+    /// members, then those gone less than 7 days ago, the latest first while
+    /// there is room.
+    pub fn authorized(&self, now: Timestamp) -> AuthorizedClients {
+        let me = self.group.me();
+        let mut clients = AuthorizedClients::new(self.keys.probe.public());
+        let members = self
+            .counted()
+            .into_iter()
+            .filter(|(who, _)| *who != me)
+            .map(|(who, card)| (who, card.client_key));
+        let gone = self
+            .departed
+            .iter()
+            .rev()
+            .filter(|d| now < d.until)
+            .map(|d| (d.who, d.client_key));
+        for (who, key) in members.chain(gone) {
+            if clients.remaining() == 0 {
+                break;
+            }
+            // A card can hold anything: a key that is none lets nobody in.
+            if let Ok(key) = ClientAuthPublic::from_untrusted(&key) {
+                // Never full here.
+                let _ = clients.add(ClientLabel(who.to_bytes()), key);
+            }
+        }
+        clients
+    }
+
+    /// The key to present to each address: our own service (the probe's), then
+    /// every other member's.
+    pub fn client_keys(&self) -> Vec<(OnionAddress, &ClientAuthSecret)> {
+        let me = self.group.me();
+        let own = self.keys.service.address();
+        let members = self
+            .counted()
+            .into_iter()
+            .filter(|(who, _)| *who != me)
+            .filter_map(|(_, card)| OnionAddress::from_bytes(&card.onion).ok())
+            .filter(|address| *address != own)
+            .map(|address| (address, &self.keys.client));
+        std::iter::once((own, &self.keys.probe))
+            .chain(members)
+            .collect()
+    }
+
+    /// Certifies the commit the group just built, and keeps it until it is
+    /// merged or loses. To save before it is sent.
+    pub fn stage(&mut self, me: &Identity, own: OwnRoomCommit) -> CommitCert {
+        let cert = own.certify(me, self.id, self.chain.head());
+        self.pending = Some(PendingCommit {
+            cert: cert.clone(),
+            bytes: own.bytes,
+            welcome: own.welcome,
+        });
+        cert
+    }
+
+    /// The own commit waiting to be merged.
+    pub fn pending(&self) -> Option<&PendingCommit> {
+        self.pending.as_ref()
+    }
+
+    /// The commit the group holds back is the one staged here, or there is
+    /// none on either side.
+    fn ensure_staged(&self) -> Result<(), RoomError> {
+        let staged = self.pending.as_ref().map(|p| p.cert.hash);
+        if self.group.pending_commit_hash() == staged {
+            Ok(())
+        } else {
+            Err(RoomError::Unstaged)
+        }
+    }
+
+    fn before(&self) -> Before {
+        Before {
+            authority: self.group.state().authority(),
+            cards: self.group.cards(),
+            counted: self.counted().into_iter().map(|(who, _)| who).collect(),
+        }
+    }
+
+    /// `cert` is that of the next commit of the chain.
+    fn ensure_next(&self, cert: &CommitCert) -> Result<(), ChainError> {
+        if cert.epoch == self.chain.next_epoch() && cert.parent == self.chain.head() {
+            Ok(())
+        } else {
+            Err(ChainError::NotNext)
+        }
+    }
+
+    /// Applies the own pending commit, at `now`.
+    pub fn merge_own(&mut self, now: Timestamp) -> Result<(), RoomError> {
+        let pending = self.pending.as_ref().ok_or(MlsError::NoPendingCommit)?;
+        self.ensure_staged()?;
+        self.ensure_next(&pending.cert)?;
+        let before = self.before();
+        self.group.merge_own()?;
+        let pending = self.pending.take().ok_or(MlsError::NoPendingCommit)?;
+        // Any commit of ours renews our keys.
+        self.last_renewal = now;
+        self.merged(pending.cert, pending.bytes, before, now)
+    }
+
+    /// Applies a commit received, with its certificate, at `now`. The own
+    /// pending commit is dropped. Nothing changes if the certificate or the
+    /// bytes are not this commit's.
+    pub fn merge_incoming(
+        &mut self,
+        commit: IncomingRoomCommit,
+        cert: CommitCert,
+        bytes: Vec<u8>,
+        now: Timestamp,
+    ) -> Result<(), RoomError> {
+        commit.check_cert(&cert, &self.chain.head())?;
+        if <[u8; 32]>::from(Sha256::digest(&bytes)) != cert.hash {
+            return Err(MlsError::from(Refusal::CertMismatch).into());
+        }
+        self.ensure_next(&cert)?;
+        let before = self.before();
+        self.group.merge_incoming(commit)?;
+        self.pending = None;
+        self.merged(cert, bytes, before, now)
+    }
+
+    /// Drops the own pending commit: another one took its place.
+    pub fn clear_own(&mut self) -> Result<(), RoomError> {
+        self.group.clear_own()?;
+        self.pending = None;
+        Ok(())
+    }
+
+    /// The chain and what is remembered of the members, after a merge.
+    fn merged(
+        &mut self,
+        cert: CommitCert,
+        bytes: Vec<u8>,
+        before: Before,
+        now: Timestamp,
+    ) -> Result<(), RoomError> {
+        let epoch = cert.epoch;
+        self.chain.push(cert, &before.authority)?;
+        self.chain.set_state(self.group.state())?;
+        self.unsaved.push((epoch, now, bytes));
+        // Removed ourselves, we know nothing more of the others.
+        if self.group.is_member() {
+            self.follow(before, epoch, now);
+        }
+        Ok(())
+    }
+
+    /// Who left in the commit of `epoch` is remembered, who is back is not any
+    /// more, and a card that changed address or key goes to the back.
+    fn follow(&mut self, before: Before, epoch: u64, now: Timestamp) {
+        let cards = self.group.cards();
+        let state = self.group.state();
+        self.departed
+            .retain(|d| now < d.until && state.role(&d.who).is_none());
+        for (who, card) in &before.cards {
+            if state.role(who).is_none() && before.counted.contains(who) {
+                self.departed.push(Departed {
+                    who: *who,
+                    client_key: card.client_key,
+                    epoch,
+                    until: Timestamp(now.0.saturating_add(DEPARTED_ACCESS_MS)),
+                });
+            }
+        }
+        let excess = self.departed.len().saturating_sub(MAX_DEPARTED);
+        self.departed.drain(..excess);
+        self.seniority.retain(|who| {
+            let now_shown = shown(&cards, who);
+            now_shown.is_some() && now_shown == shown(&before.cards, who)
+        });
+        let new = newcomers(state, &cards, &self.seniority);
+        self.seniority.extend(new);
+    }
+}
+
+/// What the record of a room says is stored in [`Table::RoomChain`].
+#[derive(Default, Serialize, Deserialize)]
+struct Stored {
+    /// Certs of the epochs `first..next`.
+    first: u64,
+    next: u64,
+    authorities: Vec<u64>,
+    states: Vec<u64>,
+    bytes: Vec<Kept>,
+}
+
+/// Commit bytes kept.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+struct Kept {
+    epoch: u64,
+    len: u64,
+    at: Timestamp,
+}
+
+/// The record of a room, after its secrets.
+#[derive(Serialize, Deserialize)]
+struct Record {
+    status: RoomStatus,
+    departed: Vec<Departed>,
+    last_renewal: Timestamp,
+    seniority: Vec<PublicIdentity>,
+    pending: Option<PendingCommit>,
+    stored: Stored,
+}
+
+fn encode_record(keys: &RoomKeys, record: &Record) -> Result<Zeroizing<Vec<u8>>, RoomError> {
+    let size = postcard::experimental::serialized_size(record).map_err(|_| RoomError::Damaged)?;
+    // Full capacity at once: growing would leave unwiped copies behind.
+    let mut out = Vec::with_capacity(HEADER_LEN + size);
+    out.push(VERSION);
+    out.extend_from_slice(&*keys.service.seed());
+    out.extend_from_slice(&*keys.client.to_bytes());
+    out.extend_from_slice(&*keys.probe.to_bytes());
+    postcard::to_extend(record, out)
+        .map(Zeroizing::new)
+        .map_err(|_| RoomError::Damaged)
+}
+
+fn parse_record(bytes: &[u8]) -> Result<(RoomKeys, Record), RoomError> {
+    let (header, body) = bytes
+        .split_at_checked(HEADER_LEN)
+        .ok_or(RoomError::Damaged)?;
+    let (&VERSION, secrets) = header.split_first().ok_or(RoomError::Damaged)? else {
+        return Err(RoomError::Damaged);
+    };
+    let ([service, client, probe], []) = secrets.as_chunks::<32>() else {
+        return Err(RoomError::Damaged);
+    };
+    let (record, rest) =
+        postcard::take_from_bytes::<Record>(body).map_err(|_| RoomError::Damaged)?;
+    let bounded = rest.is_empty()
+        && record.departed.len() <= MAX_DEPARTED
+        && record.seniority.len() <= MAX_MEMBERS;
+    if !bounded {
+        return Err(RoomError::Damaged);
+    }
+    let keys = RoomKeys {
+        service: OnionIdentity::from_seed(service),
+        client: ClientAuthSecret::from_bytes(client),
+        probe: ClientAuthSecret::from_bytes(probe),
+    };
+    Ok((keys, record))
+}
+
+fn chain_key(room: RoomId, kind: u8, epoch: u64) -> [u8; 41] {
+    let mut key = [0; 41];
+    key[..32].copy_from_slice(&room.0);
+    key[32] = kind;
+    key[33..].copy_from_slice(&epoch.to_be_bytes());
+    key
+}
+
+fn put_index<'a>(
+    txn: &mut StoreTxn<'_>,
+    ids: impl Iterator<Item = &'a RoomId>,
+) -> Result<(), StoreError> {
+    let mut index = vec![VERSION];
+    ids.for_each(|id| index.extend_from_slice(&id.0));
+    txn.put(Table::Rooms, INDEX_KEY, &index)
+}
+
+fn parse_index(index: &[u8]) -> Option<Vec<RoomId>> {
+    let (&VERSION, ids) = index.split_first()? else {
+        return None;
+    };
+    let (ids, rest) = ids.as_chunks::<32>();
+    if !rest.is_empty() || ids.len() > MAX_ROOMS {
+        return None;
+    }
+    let unique = (1..ids.len()).all(|i| !ids[..i].contains(&ids[i]));
+    unique.then(|| ids.iter().map(|id| RoomId(*id)).collect())
+}
+
+/// Writes the states or authorities of the chain that the store lacks, those
+/// after the epoch `changed` again, and deletes those the chain dropped.
+fn save_marks(
+    txn: &mut StoreTxn<'_>,
+    room: RoomId,
+    kind: u8,
+    old: &[u64],
+    changed: u64,
+    marks: impl Iterator<Item = (u64, Vec<u8>)>,
+) -> Result<Vec<u64>, RoomError> {
+    let mut epochs = Vec::new();
+    for (epoch, value) in marks {
+        if epoch > changed || !old.contains(&epoch) {
+            txn.put(Table::RoomChain, &chain_key(room, kind, epoch), &value)?;
+        }
+        epochs.push(epoch);
+    }
+    for epoch in old.iter().filter(|e| !epochs.contains(e)) {
+        txn.delete(Table::RoomChain, &chain_key(room, kind, *epoch))?;
+    }
+    Ok(epochs)
+}
+
+/// Writes what changed in the chain and the commit bytes, then purges the old
+/// ones. Returns what the store holds now.
+fn save_chain(
+    txn: &mut StoreTxn<'_>,
+    room: &mut Room,
+    old: Stored,
+    now: Timestamp,
+) -> Result<Stored, RoomError> {
+    let (id, chain) = (room.id, &room.chain);
+    let next = chain.next_epoch();
+    let first = chain.since(0).first().map_or(next, |c| c.epoch);
+    // The first epoch whose stored cert is not the chain's: a branch taken
+    // since the last save replaced the certs from there on.
+    let mut changed = old.next.min(next);
+    while changed > first {
+        let cert = chain.at(changed - 1).ok_or(RoomError::Damaged)?;
+        let stored = txn.get(Table::RoomChain, &chain_key(id, CERT, changed - 1))?;
+        if stored.is_some_and(|s| *s == cert.encode()) {
+            break;
+        }
+        changed -= 1;
+    }
+    for cert in chain.since(changed) {
+        txn.put(
+            Table::RoomChain,
+            &chain_key(id, CERT, cert.epoch),
+            &cert.encode(),
+        )?;
+    }
+    for epoch in next..old.next {
+        txn.delete(Table::RoomChain, &chain_key(id, CERT, epoch))?;
+    }
+    let states = chain.states().iter().map(|(e, s)| (*e, s.encode()));
+    let states = save_marks(txn, id, STATE, &old.states, changed, states)?;
+    let authorities = chain
+        .authorities()
+        .iter()
+        .map(|(e, a)| postcard::to_allocvec(a).map(|bytes| (*e, bytes)))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| RoomError::Damaged)?;
+    let authorities = save_marks(
+        txn,
+        id,
+        AUTHORITY,
+        &old.authorities,
+        changed,
+        authorities.into_iter(),
+    )?;
+
+    let (mut kept, replaced): (Vec<Kept>, Vec<Kept>) =
+        old.bytes.into_iter().partition(|k| k.epoch < changed);
+    for gone in replaced {
+        txn.delete(Table::RoomChain, &chain_key(id, BYTES, gone.epoch))?;
+    }
+    // Those of the certs stored before went with them, those of a branch left
+    // go nowhere.
+    room.unsaved.retain(|(epoch, _, bytes)| {
+        let of_the_chain = chain
+            .at(*epoch)
+            .is_some_and(|c| c.hash == <[u8; 32]>::from(Sha256::digest(bytes)));
+        *epoch >= changed && of_the_chain
+    });
+    for (epoch, at, bytes) in &room.unsaved {
+        txn.put(Table::RoomChain, &chain_key(id, BYTES, *epoch), bytes)?;
+        kept.push(Kept {
+            epoch: *epoch,
+            len: bytes.len() as u64,
+            at: *at,
+        });
+    }
+    kept.sort_by_key(|k| k.epoch);
+    let budget = room.commit_budget as u64;
+    let fresh = |k: &Kept| now.0 < k.at.0.saturating_add(COMMIT_BYTES_KEPT_MS);
+    let mut total: u64 = kept.iter().filter(|k| fresh(k)).map(|k| k.len).sum();
+    let mut bytes = Vec::with_capacity(kept.len());
+    for entry in kept {
+        if fresh(&entry) && total <= budget {
+            bytes.push(entry);
+            continue;
+        }
+        if fresh(&entry) {
+            total -= entry.len;
+        }
+        txn.delete(Table::RoomChain, &chain_key(id, BYTES, entry.epoch))?;
+    }
+    Ok(Stored {
+        first,
+        next,
+        authorities,
+        states,
+        bytes,
+    })
+}
+
+fn load_room(store: &EncryptedStore, id: RoomId) -> Result<Room, RoomError> {
+    let record = store.get(Table::Rooms, &id.0)?.ok_or(RoomError::Damaged)?;
+    let (keys, record) = parse_record(&record)?;
+    let read = |kind, epoch| {
+        store
+            .get(Table::RoomChain, &chain_key(id, kind, epoch))?
+            .ok_or(RoomError::Damaged)
+    };
+    let certs = (record.stored.first..record.stored.next)
+        .map(|e| CommitCert::decode(&read(CERT, e)?).map_err(|_| RoomError::Damaged))
+        .collect::<Result<_, _>>()?;
+    let states = record
+        .stored
+        .states
+        .iter()
+        .map(|&e| {
+            let state = RoomState::decode(&read(STATE, e)?).map_err(|_| RoomError::Damaged)?;
+            Ok((e, state))
+        })
+        .collect::<Result<_, RoomError>>()?;
+    let authorities = record
+        .stored
+        .authorities
+        .iter()
+        .map(|&e| {
+            let authority = postcard::from_bytes::<Authority>(&read(AUTHORITY, e)?)
+                .map_err(|_| RoomError::Damaged)?;
+            Ok((e, authority))
+        })
+        .collect::<Result<_, RoomError>>()?;
+    let chain = Chain::restore(id, certs, authorities, states)?;
+    let group = RoomGroup::load(store, &id.0)?.ok_or(RoomError::Damaged)?;
+    let pending = record.pending.as_ref().map(|p| p.cert.hash);
+    // A group this member was taken out of stays behind its chain.
+    let behind = group.is_member() && !chain.fits(&group);
+    if behind || group.pending_commit_hash() != pending {
+        return Err(RoomError::Damaged);
+    }
+    Ok(Room {
+        id,
+        keys,
+        group,
+        chain,
+        status: record.status,
+        departed: record.departed,
+        last_renewal: record.last_renewal,
+        seniority: record.seniority,
+        pending: record.pending,
+        unsaved: Vec::new(),
+        commit_budget: COMMIT_BYTES_BUDGET,
+    })
+}
+
+/// Every room of the profile, in the order they were added.
+pub struct RoomBook {
+    rooms: Vec<Room>,
+}
+
+impl fmt::Debug for RoomBook {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "RoomBook({} rooms)", self.rooms.len())
+    }
+}
+
+impl RoomBook {
+    pub fn load(store: &EncryptedStore) -> Result<RoomBook, RoomError> {
+        let ids = match store.get(Table::Rooms, INDEX_KEY)? {
+            Some(index) => parse_index(&index).ok_or(RoomError::Damaged)?,
+            None => Vec::new(),
+        };
+        let rooms = ids
+            .into_iter()
+            .map(|id| load_room(store, id))
+            .collect::<Result<_, _>>()?;
+        Ok(RoomBook { rooms })
+    }
+
+    pub fn get(&self, id: &RoomId) -> Option<&Room> {
+        self.rooms.iter().find(|r| r.id == *id)
+    }
+
+    pub fn get_mut(&mut self, id: &RoomId) -> Option<&mut Room> {
+        self.rooms.iter_mut().find(|r| r.id == *id)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &Room> {
+        self.rooms.iter()
+    }
+
+    /// Adds a room just created or joined, and saves it.
+    pub fn insert(
+        &mut self,
+        store: &EncryptedStore,
+        mut room: Room,
+        now: Timestamp,
+    ) -> Result<(), RoomError> {
+        if self.get(&room.id).is_some() {
+            return Err(RoomError::Exists);
+        }
+        if self.rooms.len() >= MAX_ROOMS {
+            return Err(RoomError::Full { max: MAX_ROOMS });
+        }
+        store.update(|txn| {
+            RoomBook::save(txn, &mut room, now)?;
+            let ids = self.rooms.iter().map(|r| &r.id);
+            put_index(txn, ids.chain([&room.id]))?;
+            Ok::<_, RoomError>(())
+        })?;
+        self.rooms.push(room);
+        Ok(())
+    }
+
+    /// Writes a room of the book: its group, the new certificates and commit
+    /// bytes, and where it stands, all in `txn`. To commit before anything of
+    /// it is sent.
+    pub fn save(txn: &mut StoreTxn<'_>, room: &mut Room, now: Timestamp) -> Result<(), RoomError> {
+        room.ensure_staged()?;
+        let old = match txn.get(Table::Rooms, &room.id.0)? {
+            Some(record) => parse_record(&record)?.1.stored,
+            None => Stored::default(),
+        };
+        room.group.save(txn)?;
+        let stored = save_chain(txn, room, old, now)?;
+        let record = Record {
+            status: room.status,
+            departed: room.departed.clone(),
+            last_renewal: room.last_renewal,
+            seniority: room.seniority.clone(),
+            pending: room.pending.clone(),
+            stored,
+        };
+        let record = encode_record(&room.keys, &record)?;
+        txn.put(Table::Rooms, &room.id.0, &record)?;
+        Ok(())
+    }
+
+    /// The bytes of the commit made in `epoch`, while they are kept.
+    pub fn commit_bytes(
+        store: &EncryptedStore,
+        id: &RoomId,
+        epoch: u64,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, RoomError> {
+        Ok(store.get(Table::RoomChain, &chain_key(*id, BYTES, epoch))?)
+    }
+
+    /// Forgets a room: its keys, its group and its chain. Its service must be
+    /// stopped. Its messages stay. Returns whether it was a room.
+    pub fn remove(&mut self, store: &EncryptedStore, id: &RoomId) -> Result<bool, RoomError> {
+        let Some(position) = self.rooms.iter().position(|r| r.id == *id) else {
+            return Ok(false);
+        };
+        store.update(|txn| {
+            if let Some(record) = txn.get(Table::Rooms, &id.0)? {
+                let stored = parse_record(&record)?.1.stored;
+                let certs = (stored.first..stored.next).map(|e| (CERT, e));
+                let states = stored.states.iter().map(|&e| (STATE, e));
+                let authorities = stored.authorities.iter().map(|&e| (AUTHORITY, e));
+                let bytes = stored.bytes.iter().map(|k| (BYTES, k.epoch));
+                for (kind, epoch) in certs.chain(states).chain(authorities).chain(bytes) {
+                    txn.delete(Table::RoomChain, &chain_key(*id, kind, epoch))?;
+                }
+            }
+            txn.delete(Table::Rooms, &id.0)?;
+            txn.delete(Table::MlsState, &id.0)?;
+            let ids = self.rooms.iter().map(|r| &r.id);
+            put_index(txn, ids.filter(|other| *other != id))?;
+            Ok::<_, RoomError>(())
+        })?;
+        self.rooms.remove(position);
+        Ok(true)
+    }
+}

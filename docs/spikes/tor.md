@@ -280,3 +280,14 @@ Pour le plan 2 : passer ces avis dans `deny.toml` avec leur justification au mom
 2. Exécuter les étapes 2 et 3 sous Linux et macOS (WSL2, Mac d'un proche ou GitHub Actions).
 3. Capture pktmon : faite le 23/12/2026 (étape 5), à refaire sur l'application.
 4. Plan 2 : nouveau groupe d'isolation à chaque nouvel essai vers un pair, délai par essai à régler, compte des clés autorisées côté application, ne pas se fier à `State::Running` pour savoir si le service est joignable. Les erreurs de dépôt de descripteur trop grand ne sont visibles que dans les journaux d'arti : plafonner les clés en amont, et au besoin capter ces erreurs par une couche `tracing` du transport.
+
+## Six services privés ensemble (24/12/2026, plan 3, tâche 12)
+
+Un service privé par salon (ADR 0011) : le coût d'un service arti de plus est mesuré avant d'en dépendre.
+
+- **Test** : `six_private_services_run_together` (`crates/akiba-tor/tests/arti.rs`), sur le vrai réseau Tor, sous Windows 11, profil de compilation « test » (sans optimisation).
+- **Montage** : un même processus avec un transport hôte et un transport client ; six services lancés d'un coup, chacun avec 150 clés autorisées (le plafond) ; le client a une clé par adresse.
+- **Joignabilité** : les six services joints entre 5,6 s et 8,4 s après leur lancement. Aucun échec d'essai.
+- **Mémoire** (ensemble de travail du processus) : 70 Mio les deux transports connectés, 89 Mio une fois les six services joints, 18 Mio de plus qu'au départ 90 s plus tard. Ce chiffre comprend les circuits du client.
+- **Dépôts de descripteurs** : 5 refus par des annuaires, sans effet sur la joignabilité ; aucun descripteur jugé trop grand.
+- **Conclusion** : très en dessous des seuils d'arrêt (5 min, 200 Mo). On garde un service par salon. Vingt salons (le plafond) resteraient dans le même ordre, par extrapolation : non mesuré. Linux et macOS non mesurés (le test tourne dans le flux « Tor » de la CI, lancé à la main).

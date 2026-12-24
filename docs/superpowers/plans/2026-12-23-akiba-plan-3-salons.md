@@ -674,7 +674,7 @@ proptest! { #[test] fn room_frame_decode_never_panics(..) }
   - `Room::authorized() -> AuthorizedClients` : sonde, co-membres, partis depuis moins de 7 jours. `Room::client_keys() -> Vec<(OnionAddress, &ClientAuthSecret)>`.
   - Deux cartes de membres avec la même adresse ou la même clé d'accès : la seconde arrivée n'est jamais appelée ni autorisée, le salon continue (une seule est honnête, l'autre s'enferme seule).
 
-- [ ] **Étape 1 : tests**
+- [x] **Étape 1 : tests**
 
 ```rust
 #[test] fn each_room_has_its_own_address_and_keys()
@@ -687,12 +687,12 @@ proptest! { #[test] fn room_frame_decode_never_panics(..) }
 #[tokio::test] #[ignore = "needs the Tor network"] async fn six_private_services_run_together() // all reachable, time and memory noted
 ```
 
-- [ ] **Étape 2 : lancer** `cargo test -q --locked -p akiba-core --test rooms`. Attendu : échec de compilation.
-- [ ] **Étape 3 : implémenter.**
-- [ ] **Étape 4 : mesurer** (vrai réseau Tor, sous Windows) `six_private_services_run_together`, noter les valeurs dans `docs/spikes/tor.md`. Si un service n'est pas joignable en 5 min, ou au-delà de 200 Mo de mémoire en plus : s'arrêter et demander au porteur (repli : regrouper les petits salons sur un même service).
-- [ ] **Étape 5 : ADR 0011** : un service privé pour les contacts, un par salon.
-- [ ] **Étape 6 : vérifier** la crate, clippy, fmt.
-- [ ] **Étape 7 : commit** `git commit -m "feat(core): one private onion service per room"`
+- [x] **Étape 2 : lancer** `cargo test -q --locked -p akiba-core --test rooms`. Attendu : échec de compilation.
+- [x] **Étape 3 : implémenter.**
+- [x] **Étape 4 : mesurer** (vrai réseau Tor, sous Windows) `six_private_services_run_together`, noter les valeurs dans `docs/spikes/tor.md`. Si un service n'est pas joignable en 5 min, ou au-delà de 200 Mo de mémoire en plus : s'arrêter et demander au porteur (repli : regrouper les petits salons sur un même service).
+- [x] **Étape 5 : ADR 0011** : un service privé pour les contacts, un par salon.
+- [x] **Étape 6 : vérifier** la crate, clippy, fmt.
+- [x] **Étape 7 : commit** `git commit -m "feat(core): one private onion service per room"`
 - [ ] **Étape 8 : `/security-review`.**
 
 ### Task 13: Session de salon - chaîne, commits, messages en direct

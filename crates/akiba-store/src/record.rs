@@ -31,6 +31,10 @@ pub enum Table {
     MlsState = 8,
     Onion = 9,
     Outbox = 10,
+    /// Private rooms: their keys and where they stand.
+    Rooms = 11,
+    /// Commit certificates, states, authorities and commit bytes of the rooms.
+    RoomChain = 12,
     /// Space taken by permanent messages, per room and per author in a room.
     Usage = 14,
 }
