@@ -669,6 +669,43 @@ fn an_accepted_invitation_enters_the_room() {
 }
 
 #[test]
+fn an_invitation_under_another_name_does_not_bring_in() {
+    let mut bench = Bench::new(&["lina"]);
+    let (kenji, lina) = (0, 1);
+    bench.befriend(kenji, lina);
+    bench.invite(kenji, lina, false).unwrap();
+    // kenji's client says #book for the room called #den.
+    let book = RoomName::parse("#book").unwrap();
+    for (_, _, bytes) in bench.dm.iter_mut() {
+        if let Ok(DmPayload::RoomInvite {
+            id,
+            room,
+            members,
+            by_phrase,
+            ..
+        }) = decode_payload(bytes)
+        {
+            let forged = DmPayload::RoomInvite {
+                id,
+                room,
+                name: book.clone(),
+                members,
+                by_phrase,
+            };
+            *bytes = encode_payload(&forged).to_vec();
+        }
+    }
+    bench.settle();
+    let (id, _, name) = bench.nodes[lina].asked[0].clone();
+    assert_eq!(name, book);
+    bench.answer(lina, id, true);
+    bench.settle();
+    assert!(!bench.has_room(lina), "never in a room it did not accept");
+    assert_eq!(bench.nodes[kenji].over, [id]);
+    assert!(bench.idle(lina));
+}
+
+#[test]
 fn a_declined_invitation_changes_nothing() {
     let mut bench = Bench::new(&["lina"]);
     let (kenji, lina) = (0, 1);

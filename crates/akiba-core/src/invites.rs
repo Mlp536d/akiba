@@ -962,7 +962,8 @@ impl Invites {
     }
 
     /// The room the join info `bytes` brings into, by the inviter's Welcome,
-    /// for the room invited into.
+    /// for the room invited into: the one accepted, by its id and the name
+    /// shown (asked, or under the phrase's code).
     fn enter(&self, env: &InviteEnv<'_>, at: usize, bytes: &[u8]) -> Result<Room, InviteError> {
         let received = &self.record.received[at];
         let ReceivedStep::Accepted { join, secrets, .. } = &received.step else {
@@ -971,7 +972,7 @@ impl Invites {
         let info = JoinInfo::decode(bytes).map_err(|_| InviteError::Damaged)?;
         let pending = PendingRoomJoin::load(env.store, join)?.ok_or(InviteError::Unknown)?;
         let group = pending.finish(env.me, &info.welcome, received.from)?;
-        if group.room() != received.room {
+        if group.room() != received.room || group.state().name != received.name {
             return Err(InviteError::Damaged);
         }
         let chain = Chain::from_join(group.room(), info.certs, info.authorities)

@@ -853,7 +853,7 @@ proptest! { #[test] fn room_frame_decode_never_panics(..) }
 - [x] **Étape 3 : implémenter.** Étendre la cible `dm_payload`.
 - [x] **Étape 4 : vérifier** les deux crates, clippy, fmt. Mettre à jour « Entrer dans un salon privé » dans `docs/securite.md`.
 - [x] **Étape 5 : commit** `git commit -m "feat(core): room invitations by conversation and passphrase"`
-- [ ] **Étape 6 : `/security-review`.**
+- [x] **Étape 6 : `/security-review`.** Fait le 24/12/2026 : un défaut retenu et corrigé (confiance 0,7, retenu car il touche au consentement) : l'invité vérifiait l'identifiant du salon mais pas son nom, et un owner ou modérateur pouvait annoncer un nom pour en faire entrer dans un autre de ses salons, y compris sans demander après une phrase. L'invité n'entre plus que si le nom du salon est celui qu'il a accepté. Limite ajoutée à `docs/securite.md` : un KeyPackage n'est pas lié à un salon.
 
 **Écarts à l'exécution (24/12/2026)**
 
