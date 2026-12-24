@@ -2946,3 +2946,35 @@ fn the_keyboard_reaches_rooms_and_members_once() {
     main.app.key(Key::Return);
     assert_eq!(focused(&main.app), "Message #family");
 }
+
+// Security review of task 18.
+
+#[test]
+fn a_member_never_passes_for_a_contact_who_is_not_in_the_room() {
+    let main = Main::with(&["lina"]);
+    let mallory = stranger();
+    let id = room_id(1);
+    let members = vec![
+        member(main.me, "kenji", Role::Owner, true),
+        member(mallory, "Lina", Role::Member, true),
+    ];
+    main.event(Event::Rooms(vec![room(id, "#family", &main.me, members)]));
+    main.app.click("#family, private room");
+    main.in_room(id, mallory, "hi");
+    let shown = format!("Lina#{}", mallory.fingerprint());
+    main.shows(&[&format!("{shown}, member, online"), &format!("{shown}, ")]);
+    main.say("/op lina");
+    assert!(main.commands().is_empty());
+    let notice = main.notice();
+    assert!(
+        notice.contains(&mallory.fingerprint().to_string()),
+        "{notice}"
+    );
+    assert!(notice.contains("not in this room"), "{notice}");
+    let prefix = &mallory.fingerprint().to_string()[..6];
+    main.say(&format!("/op lina#{prefix}"));
+    match main.commands().as_slice() {
+        [Command::ChangeRoom { op, .. }] => assert_eq!(*op, RoomOp::Op(mallory)),
+        other => panic!("{other:?}"),
+    }
+}

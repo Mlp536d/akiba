@@ -170,11 +170,14 @@ impl Conversations {
     }
 
     /// Whether someone else of the room, this person included, could be taken for them.
+    /// The contacts count, in the room or not: a stranger's card must never pass for one
+    /// of them.
     fn member_ambiguous(&self, room: &RoomView, who: &PublicIdentity, name: &Nick) -> bool {
         let others = room.members.iter().map(|m| m.identity);
         let others = others.chain([room.me]).filter(|other| other != who);
         let mut names = others.filter_map(|other| self.base_name(room, &other));
-        names.any(|other| other.looks_like(name))
+        let mut contacts = self.contacts.iter().filter(|c| c.identity != *who);
+        names.any(|other| other.looks_like(name)) || contacts.any(|c| c.local_name.looks_like(name))
     }
 
     /// `sam`, or `sam#a3f9c2e1` when the name alone could mislead.
@@ -289,6 +292,22 @@ impl Conversations {
         let matching: Vec<_> = matching.map(|(who, _)| who).collect();
         match matching.as_slice() {
             [] => Ok(None),
+            // The name of a contact who is not this member: the key must say which.
+            [one] if prefix.is_none() => {
+                let contacts = self.contacts.iter();
+                let mut contacts = contacts.filter(|c| c.identity != *one);
+                match contacts.find(|c| c.local_name.looks_like(&name)) {
+                    Some(contact) => Err(format!(
+                        "Which one? {} is not in this room. To name the member, write {}#{}.",
+                        self.label(contact),
+                        self.base_name(room, one)
+                            .map(|n| n.to_string())
+                            .unwrap_or_default(),
+                        one.fingerprint()
+                    )),
+                    None => Ok(Some(*one)),
+                }
+            }
             [one] => Ok(Some(*one)),
             several => {
                 let names = several.iter().map(|who| {
