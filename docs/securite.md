@@ -105,9 +105,9 @@ L'interface native (Slint, ADR 0007) supprime la surface « webview » de la ver
 - **« Ephemeral only »** : un message permanent daté après le réglage est refusé, en direct comme par rattrapage. Ceux d'avant restent et sont toujours transmis.
 - **Suppression pour tous** dans un salon : par l'auteur, ou par quelqu'un qui est ou a été owner ou modérateur du salon. Elle est signée, gardée, et atteint les absents par le rattrapage. Toute autre suppression reçue est ignorée.
 - **Effacement** : un salon effacé sur cet ordinateur ne se remplit pas de nouveau avec ce que les autres membres gardent d'avant l'effacement.
-- **Horloge** : un éphémère daté de plus de 5 min dans le futur est refusé, et l'écart est signalé. Une horloge fausse ne donne pas accès aux messages écrits avant l'arrivée.
+- **Horloge** : un éphémère daté de plus de 5 min dans le futur est refusé, et l'écart est signalé. Une horloge fausse chez le nouveau venu ne lui donne pas accès aux messages écrits avant son arrivée.
 - **Limites assumées** :
-  - la date d'un message est choisie par son auteur : un auteur malveillant peut antidater un message permanent pour contourner « Ephemeral only ». Il ne peut le faire que pour ses propres messages ;
+  - la date d'un message est choisie par son auteur : un auteur malveillant peut antidater un message permanent pour contourner « Ephemeral only ». Il ne peut le faire que pour ses propres messages. Une horloge en avance chez un auteur a un effet voisin : ses messages permanents écrits peu avant l'arrivée d'un nouveau venu lui parviennent même sans « History for new members » ;
   - la date d'arrivée inscrite dans le salon vient de l'horloge de celui qui invite. Si elle retarde, un nouveau venu au client modifié peut recevoir des membres honnêtes les messages écrits peu avant son arrivée, d'autant que cette horloge retarde ;
   - comme pour une conversation, une suppression ne retire que les copies des clients non modifiés, et un membre peut garder ce qu'il a lu.
 

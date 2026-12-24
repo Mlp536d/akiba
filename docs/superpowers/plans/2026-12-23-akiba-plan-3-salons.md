@@ -800,7 +800,7 @@ proptest! { #[test] fn room_frame_decode_never_panics(..) }
 - [x] **Étape 3 : implémenter.** Limite à noter dans `docs/securite.md` : une date choisie par un auteur malveillant peut contourner « Ephemeral only ».
 - [x] **Étape 4 : vérifier** les deux crates, clippy, fmt.
 - [x] **Étape 5 : commit** `git commit -m "feat(core): room catch-up, history for new members and deletions"`
-- [ ] **Étape 6 : `/security-review`.**
+- [x] **Étape 6 : `/security-review`.** Fait le 24/12/2026 : aucune faille retenue (aucune à confiance 0,7 ou plus). La ligne « Horloge » de `docs/securite.md` est précisée : une horloge en avance chez un auteur fait passer ses permanents écrits peu avant l'arrivée d'un nouveau venu. Pour la tâche 15 : n'accepter `JoinInfo` que de celui qui a validé son propre ajout, car `may_delete` se fie aux autorités de la chaîne.
 
 **Écarts à l'exécution (24/12/2026)**
 
