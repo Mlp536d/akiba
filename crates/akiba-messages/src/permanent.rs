@@ -678,6 +678,17 @@ impl<'a> PermanentLog<'a> {
         Ok(())
     }
 
+    /// Erases `room` and then the record of its erases: nothing of it is left,
+    /// as for a room never seen. [`PermanentLog::erase`] keeps the date, for a
+    /// conversation that goes on.
+    pub fn forget(&self, room: &RoomId, now: Timestamp) -> Result<(), PermanentError> {
+        self.erase(room, now)?;
+        self.store.update(|txn| {
+            txn.delete(Table::RoomLogs, &room.0)?;
+            Ok::<_, PermanentError>(())
+        })
+    }
+
     /// One batch of [`PermanentLog::erase`], in one transaction. Returns whether the
     /// erase is finished; until then, [`PermanentLog::pending_erase`] gives its date.
     pub fn erase_step(&self, room: &RoomId, now: Timestamp) -> Result<bool, PermanentError> {

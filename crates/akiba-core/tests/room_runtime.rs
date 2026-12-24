@@ -13,9 +13,10 @@ use akiba_core::events::{
 };
 use akiba_core::framing::{read_frame, write_frame};
 use akiba_core::room_link::RoomClientAuth;
-use akiba_core::rooms::{RoomBook, RoomStatus};
+use akiba_core::rooms::{FormerRoom, RoomBook, RoomStatus};
 use akiba_core::runtime::{Runtime, RuntimeHandle};
 use akiba_messages::clock::Clock;
+use akiba_messages::permanent::PermanentLog;
 use akiba_proto::identity::{Identity, Nick, PublicIdentity};
 use akiba_proto::message::{Body, MessageKey, MessageMode, RoomId, Timestamp};
 use akiba_proto::room::{Role, RoomName, RoomOp, Topic};
@@ -942,5 +943,388 @@ async fn a_member_linking_again_at_once_is_refused() {
     assert!(again.is_none(), "linked again at once");
     tokio::time::sleep(s(11)).await;
     assert!(link_once(&transport, me, called, address).await.is_some());
+    drop(kenji);
+}
+
+// Task 17: leaving, handing over, being removed.
+
+/// What `home` keeps of `room` once out of it: neither its keys, nor its group,
+/// nor its chain; only how it ended, if it was not forgotten.
+fn left_behind(home: &Home, room: RoomId) -> Option<FormerRoom> {
+    let store = home.store();
+    let kept = |table| store.get(table, &room.0).unwrap().is_some();
+    assert!(!kept(Table::Rooms), "room keys kept");
+    assert!(!kept(Table::MlsState), "group kept");
+    let book = RoomBook::load(&store).unwrap();
+    assert!(book.get(&room).is_none(), "room still open");
+    book.formers().iter().find(|f| f.id == room).cloned()
+}
+
+/// Nothing of `room` on the disk of `home`, nor in its list of former rooms.
+fn no_record(home: &Home, room: RoomId) {
+    assert!(left_behind(home, room).is_none(), "still listed");
+    let store = home.store();
+    for table in [Table::RoomLogs, Table::Digests, Table::Usage] {
+        assert!(
+            store.get(table, &room.0).unwrap().is_none(),
+            "{table:?} kept"
+        );
+    }
+    let log = PermanentLog::new(&store);
+    assert!(
+        log.read_last(&room, 10).unwrap().is_empty(),
+        "messages kept"
+    );
+    assert!(log.pending_erase(&room).unwrap().is_none());
+}
+
+/// Lets `days` pass, a day at a time, the runtimes running in between.
+async fn days(days: u64) {
+    for _ in 0..days {
+        tokio::time::advance(s(86_400)).await;
+        tokio::time::sleep(s(5)).await;
+    }
+}
+
+fn without(view: &RoomView, who: PublicIdentity) -> bool {
+    view.members.iter().all(|m| m.identity != who)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_departure_made_alone_ends_when_someone_comes_online() {
+    let (_net, nodes, room) = den(&["lina", "noor"]).await;
+    let [kenji, mut lina, noor] = <[Node; 3]>::try_from(nodes).ok().unwrap();
+    let me_lina = lina.me();
+    let kenji_home = kenji.quit().await;
+    let noor_home = noor.quit().await;
+    lina.room(room, "alone", |r| {
+        r.members.iter().all(|m| m.identity == me_lina || !m.online)
+    })
+    .await;
+    lina.send(Command::LeaveRoom(room)).await;
+    lina.room(room, "leaving", |r| r.status == RoomStatus::Leaving)
+        .await;
+    // Nobody to commit it, and a restart in between.
+    lina.within(s(120), |_| None::<()>).await;
+    let mut lina = lina.quit().await.start();
+    lina.room(room, "still leaving", |r| r.status == RoomStatus::Leaving)
+        .await;
+    let mut kenji = kenji_home.start();
+    lina.room(room, "left", |r| r.status == RoomStatus::Left)
+        .await;
+    kenji.room(room, "lina gone", |r| without(r, me_lina)).await;
+    // noor, back later, learns it too.
+    let mut noor = noor_home.start();
+    noor.room(room, "lina gone", |r| without(r, me_lina)).await;
+    let home = lina.quit().await;
+    let former = left_behind(&home, room).unwrap();
+    assert_eq!(former.status, RoomStatus::Left);
+    drop((kenji, noor));
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_owner_leaves_and_the_oldest_moderator_takes_over() {
+    let (_net, nodes, room) = den(&["lina", "noor", "sam"]).await;
+    let [mut kenji, mut lina, mut noor, mut sam] = <[Node; 4]>::try_from(nodes).ok().unwrap();
+    for who in [lina.me(), noor.me()] {
+        kenji
+            .send(Command::ChangeRoom {
+                room,
+                op: RoomOp::Op(who),
+            })
+            .await;
+        kenji
+            .room(room, "moderator named", |r| {
+                r.members
+                    .iter()
+                    .any(|m| m.identity == who && m.role == Role::Moderator)
+            })
+            .await;
+    }
+    kenji.send(Command::LeaveRoom(room)).await;
+    let view = kenji
+        .room(room, "left", |r| r.status == RoomStatus::Left)
+        .await;
+    assert_eq!(view.my_role, None);
+    let me_kenji = kenji.me();
+    for node in [&mut lina, &mut noor, &mut sam] {
+        node.room(room, "kenji gone", |r| without(r, me_kenji))
+            .await;
+    }
+    let view = lina.room(room, "lina's view", |_| true).await;
+    assert_eq!(view.my_role, Some(Role::Owner));
+    let view = noor.room(room, "noor's view", |_| true).await;
+    assert_eq!(view.my_role, Some(Role::Moderator));
+    // The new owner names moderators.
+    lina.send(Command::ChangeRoom {
+        room,
+        op: RoomOp::Op(sam.me()),
+    })
+    .await;
+    sam.room(room, "named by lina", |r| {
+        r.my_role == Some(Role::Moderator)
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_last_in_charge_leaves_and_the_room_goes_on_without_owner() {
+    let (_net, nodes, room) = den(&["lina", "noor"]).await;
+    let [mut kenji, mut lina, mut noor] = <[Node; 3]>::try_from(nodes).ok().unwrap();
+    let me_kenji = kenji.me();
+    kenji.send(Command::LeaveRoom(room)).await;
+    kenji
+        .room(room, "left", |r| r.status == RoomStatus::Left)
+        .await;
+    let view = lina
+        .room(room, "kenji gone", |r| without(r, me_kenji))
+        .await;
+    assert!(view.members.iter().all(|m| m.role == Role::Member));
+    noor.room(room, "kenji gone", |r| without(r, me_kenji))
+        .await;
+    let words = "nobody-in-charge";
+    lina.say_in(room, MessageMode::Permanent, words).await;
+    noor.message_in(room, words).await;
+    // Nobody may bring anyone in, nor name anyone.
+    lina.send(Command::Invite {
+        room,
+        who: me_kenji,
+    })
+    .await;
+    assert_eq!(lina.error().await, UserError::RoomRight);
+    lina.send(Command::ChangeRoom {
+        room,
+        op: RoomOp::Op(noor.me()),
+    })
+    .await;
+    assert_eq!(lina.error().await, UserError::RoomRight);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_owner_with_a_lost_profile_is_never_replaced() {
+    let (_net, nodes, room) = den(&["lina", "noor"]).await;
+    let [mut kenji, mut lina, mut noor] = <[Node; 3]>::try_from(nodes).ok().unwrap();
+    let me_kenji = kenji.me();
+    let me_lina = lina.me();
+    kenji
+        .send(Command::ChangeRoom {
+            room,
+            op: RoomOp::Op(me_lina),
+        })
+        .await;
+    kenji
+        .room(room, "lina named", |r| {
+            r.members
+                .iter()
+                .any(|m| m.identity == me_lina && m.role == Role::Moderator)
+        })
+        .await;
+    lina.room(room, "named", |r| r.my_role == Some(Role::Moderator))
+        .await;
+    // Never back.
+    drop(kenji.quit().await);
+    days(60).await;
+    let view = lina.linked(room, &[noor.me()]).await;
+    let owner = view.members.iter().find(|m| m.identity == me_kenji);
+    assert_eq!(owner.map(|m| m.role), Some(Role::Owner));
+    assert_eq!(view.my_role, Some(Role::Moderator));
+    lina.send(Command::ChangeRoom {
+        room,
+        op: RoomOp::Op(noor.me()),
+    })
+    .await;
+    assert_eq!(lina.error().await, UserError::RoomRight);
+    let words = "still-owned-by-kenji";
+    noor.say_in(room, MessageMode::Permanent, words).await;
+    lina.message_in(room, words).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn someone_kicked_while_away_learns_it_on_return() {
+    let (_net, nodes, room) = den(&["lina", "sam"]).await;
+    let [mut kenji, mut lina, sam] = <[Node; 3]>::try_from(nodes).ok().unwrap();
+    let me_sam = sam.me();
+    let sam_home = sam.quit().await;
+    kenji
+        .send(Command::ChangeRoom {
+            room,
+            op: RoomOp::Kick(me_sam),
+        })
+        .await;
+    kenji.room(room, "sam kicked", |r| without(r, me_sam)).await;
+    lina.room(room, "sam kicked", |r| without(r, me_sam)).await;
+    days(3).await;
+    let mut sam = sam_home.start();
+    let removed = RoomStatus::Removed {
+        by: Some(kenji.me()),
+        banned: false,
+    };
+    let view = sam.room(room, "told", |r| r.status == removed).await;
+    assert_eq!(view.my_role, None);
+    let home = sam.quit().await;
+    assert_eq!(left_behind(&home, room).unwrap().status, removed);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_kicked_person_invited_again_finds_the_old_messages() {
+    let (_net, nodes, room) = den(&["sam"]).await;
+    let [mut kenji, mut sam] = <[Node; 2]>::try_from(nodes).ok().unwrap();
+    let before = "sam-before-the-kick";
+    sam.say_in(room, MessageMode::Permanent, before).await;
+    kenji.message_in(room, before).await;
+    let home = sam.quit().await;
+    let old_address = room_service(&home, room);
+    let mut sam = home.start();
+    sam.linked(room, &[kenji.me()]).await;
+    kenji
+        .send(Command::ChangeRoom {
+            room,
+            op: RoomOp::Kick(sam.me()),
+        })
+        .await;
+    sam.room(room, "kicked", |r| {
+        matches!(r.status, RoomStatus::Removed { .. })
+    })
+    .await;
+    kenji.room(room, "alone", |r| r.members.len() == 1).await;
+
+    bring_in(&mut kenji, &mut sam, room).await;
+    let after = "kenji-after-the-return";
+    kenji.say_in(room, MessageMode::Permanent, after).await;
+    sam.message_in(room, after).await;
+    let home = sam.quit().await;
+    assert_ne!(room_service(&home, room), old_address, "the old keys");
+    let mut sam = home.start();
+    sam.message_in(room, before).await;
+    sam.message_in(room, after).await;
+    sam.linked(room, &[kenji.me()]).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_room_left_has_no_service_left() {
+    let (_net, nodes, room) = den(&["lina"]).await;
+    let [mut kenji, lina] = <[Node; 2]>::try_from(nodes).ok().unwrap();
+    let home = lina.quit().await;
+    let address = room_service(&home, room);
+    let mut lina = home.start();
+    lina.linked(room, &[kenji.me()]).await;
+    let words = "lina-was-here";
+    lina.say_in(room, MessageMode::Permanent, words).await;
+    kenji.message_in(room, words).await;
+    lina.send(Command::LeaveRoom(room)).await;
+    let view = lina
+        .room(room, "left", |r| r.status == RoomStatus::Left)
+        .await;
+    assert_eq!(view.my_role, None);
+    let me_lina = lina.me();
+    kenji.room(room, "lina gone", |r| without(r, me_lina)).await;
+    tokio::time::sleep(s(5)).await;
+    let reached = kenji
+        .home
+        .transport
+        .connect_once(&address, IsolationToken::fresh(), s(20))
+        .await;
+    assert!(
+        matches!(reached, Err(ConnectError::NotFound)),
+        "service still up"
+    );
+    // Read only.
+    lina.send(Command::Send {
+        to: Target::Room(room),
+        mode: MessageMode::Permanent,
+        body: Body::Text("after-leaving".into()),
+    })
+    .await;
+    assert_eq!(lina.error().await, UserError::NotInRoom);
+    let home = lina.quit().await;
+    assert_eq!(left_behind(&home, room).unwrap().status, RoomStatus::Left);
+    let mut lina = home.start();
+    lina.message_in(room, words).await;
+    let view = lina.room(room, "still listed", |_| true).await;
+    assert_eq!(view.status, RoomStatus::Left);
+
+    // Alone in a room, it is left at once.
+    let attic = kenji.create_room("#attic").await;
+    let home = kenji.quit().await;
+    let address = room_service(&home, attic);
+    let mut kenji = home.start();
+    kenji
+        .room(attic, "attic open", |r| r.status == RoomStatus::Active)
+        .await;
+    kenji.send(Command::LeaveRoom(attic)).await;
+    kenji
+        .room(attic, "left at once", |r| r.status == RoomStatus::Left)
+        .await;
+    tokio::time::sleep(s(5)).await;
+    let reached = lina
+        .home
+        .transport
+        .connect_once(&address, IsolationToken::fresh(), s(20))
+        .await;
+    assert!(matches!(reached, Err(ConnectError::NotFound)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn forgetting_a_room_leaves_no_record_of_it() {
+    let (_net, nodes, room) = den(&["lina"]).await;
+    let [kenji, mut lina] = <[Node; 2]>::try_from(nodes).ok().unwrap();
+    lina.say_in(room, MessageMode::Permanent, "soon-forgotten")
+        .await;
+    // Only a room one is out of.
+    lina.send(Command::ForgetRoom(room)).await;
+    assert_eq!(lina.error().await, UserError::RoomRight);
+    lina.send(Command::LeaveRoom(room)).await;
+    lina.room(room, "left", |r| r.status == RoomStatus::Left)
+        .await;
+    lina.send(Command::ForgetRoom(room)).await;
+    lina.wait("erased", |e| {
+        matches!(e, Event::Erased(r) if *r == room).then_some(())
+    })
+    .await;
+    lina.wait("not listed", |e| match e {
+        Event::Rooms(list) => list.iter().all(|r| r.room != room).then_some(()),
+        _ => None,
+    })
+    .await;
+    let home = lina.quit().await;
+    no_record(&home, room);
+    let mut lina = home.start();
+    let shown = lina
+        .within(s(5), |e| match e {
+            Event::Rooms(list) => list.iter().any(|r| r.room == room).then_some(()),
+            Event::Message(view) => (view.room == room).then_some(()),
+            _ => None,
+        })
+        .await;
+    assert!(shown.is_empty(), "the room came back");
+
+    // Stopped once the forgetting began, after its messages went: finished at
+    // the next start.
+    let attic = lina.create_room("#attic").await;
+    lina.say_in(attic, MessageMode::Permanent, "in-the-attic")
+        .await;
+    lina.send(Command::LeaveRoom(attic)).await;
+    lina.room(attic, "left", |r| r.status == RoomStatus::Left)
+        .await;
+    let home = lina.quit().await;
+    let store = home.store();
+    RoomBook::load(&store)
+        .unwrap()
+        .start_forgetting(&store, &attic, Timestamp(START))
+        .unwrap();
+    PermanentLog::new(&store)
+        .erase(&attic, Timestamp(START))
+        .unwrap();
+    drop(store);
+    let mut lina = home.start();
+    let shown = lina
+        .within(s(5), |e| match e {
+            Event::Rooms(list) => list.iter().any(|r| r.room == attic).then_some(()),
+            _ => None,
+        })
+        .await;
+    assert!(shown.is_empty(), "a room half forgotten is listed");
+    let home = lina.quit().await;
+    no_record(&home, attic);
     drop(kenji);
 }

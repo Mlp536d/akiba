@@ -18,7 +18,7 @@ use crate::events::{RoomMember, RoomView};
 use crate::invites::{InviteEnv, InviteError, InviteOut, may_invite};
 use crate::room_link::{Access, RoomAuthStep, RoomClientAuth, RoomLink, RoomServerAuth};
 use crate::room_session::{Outs, RoomHub, RoomOut};
-use crate::rooms::{Room, RoomBook, RoomError, RoomKeys, RoomStatus};
+use crate::rooms::{FormerRoom, Room, RoomBook, RoomError, RoomKeys, RoomStatus};
 
 /// Calls to a member: after a failed one, then once 3 have failed, for
 /// [`ROOM_BURST`] after an entry or a lost link; past it.
@@ -192,6 +192,11 @@ impl<C: Clock + Clone> Local<C> {
     }
 }
 
+/// Over for this member: only its messages are kept.
+fn ended(status: RoomStatus) -> bool {
+    matches!(status, RoomStatus::Left | RoomStatus::Removed { .. })
+}
+
 fn own(me: &PublicIdentity, message: &SignedMessage) -> MessageState {
     if message.message.author == *me {
         MessageState::Delivered
@@ -204,12 +209,38 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
     // Rooms and their services.
 
     /// At the start: the rooms of the profile, and the invitations waiting.
-    pub(super) fn open_rooms(&mut self, book: RoomBook) {
+    /// What a stop left unfinished is finished first: a room over whose keys
+    /// are still there is retired, a room being forgotten goes.
+    pub(super) fn open_rooms(&mut self, mut book: RoomBook) {
         self.unreadable = book.unreadable().to_vec();
-        for room in book.into_rooms() {
+        let (store, now) = (&self.local.store, self.local.clock.wall());
+        let over: Vec<(RoomId, RoomStatus)> = (book.iter())
+            .filter(|r| ended(r.status))
+            .map(|r| (r.id, r.status))
+            .collect();
+        for (room, status) in over {
+            if let Err(e) = book.retire(store, &room, status, now) {
+                self.out.push_back(Event::Error(e.into()));
+            }
+        }
+        self.formers = book.formers().to_vec();
+        let forgotten: Vec<RoomId> = (self.formers.iter())
+            .filter(|f| f.forgetting)
+            .map(|f| f.id)
+            .collect();
+        for room in forgotten {
+            if let Err(e) = self.finish_forgetting(&room) {
+                self.out.push_back(Event::Error(e));
+            }
+        }
+        for room in book.into_rooms().into_iter().filter(|r| !ended(r.status)) {
             self.add_run(room, None);
         }
         self.sync_joining();
+    }
+
+    pub(super) fn is_room_or_former(&self, room: &RoomId) -> bool {
+        self.is_room(room) || self.formers.iter().any(|f| f.id == *room)
     }
 
     fn run_index(&self, room: &RoomId) -> Option<usize> {
@@ -425,6 +456,8 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
                     debug!("room link closed by its session");
                     self.room_link_over(room, &to, None);
                 }
+                // Leaving: nothing more is shown.
+                RoomOut::Deliver(_) if self.is_leaving(&room) => {}
                 RoomOut::Deliver(message) => {
                     let me = self.local.me();
                     let state = if message.message.author == me {
@@ -487,13 +520,46 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
                 RoomOut::ClockDiffers { who } => self.show_room_clock(room, who),
             }
         }
-        if access {
+        let over = (self.run_index(&room)).is_some_and(|i| ended(self.rooms[i].hub.room().status));
+        // Its service stops and its links close even if it cannot be retired.
+        if access || over {
             self.sync_room(&room);
+        }
+        if over {
+            self.retire_run(&room, None);
+            changed = true;
         }
         if changed {
             self.show_rooms();
         }
         self.carry_invites(invites);
+    }
+
+    fn is_leaving(&self, room: &RoomId) -> bool {
+        (self.run_index(room))
+            .is_some_and(|i| self.rooms[i].hub.room().status == RoomStatus::Leaving)
+    }
+
+    /// The room is over for this member: its service stops, its keys, group,
+    /// chain and links go, its messages stay. `status`: how, if the session
+    /// does not say it. Kept open if that cannot be written.
+    fn retire_run(&mut self, room: &RoomId, status: Option<RoomStatus>) {
+        let Some(i) = self.run_index(room) else {
+            return;
+        };
+        let status = status.unwrap_or(self.rooms[i].hub.room().status);
+        let (store, now) = (&self.local.store, self.local.clock.wall());
+        let retired =
+            RoomBook::load(store).and_then(|mut book| book.retire(store, room, status, now));
+        match retired {
+            Ok(former) => {
+                self.close_run(room);
+                self.formers.retain(|f| f.id != *room);
+                self.formers.extend(former);
+                info!("room over");
+            }
+            Err(e) => self.out.push_back(Event::Error(e.into())),
+        }
     }
 
     fn on_joined_room(
@@ -972,30 +1038,48 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         self.with_hub(room, |hub, env| hub.request(env, op, None))
     }
 
+    /// Alone in the room, it is left at once: nobody else would commit it.
     pub(super) fn leave_room(&mut self, room: RoomId) -> Result<(), UserError> {
-        if !self.is_room(&room) {
-            return Err(UserError::NotInRoom);
+        let i = self.run_index(&room).ok_or(UserError::NotInRoom)?;
+        let run = &self.rooms[i];
+        let alone = run.active() && run.hub.room().group.state().members.len() == 1;
+        if alone {
+            self.retire_run(&room, Some(RoomStatus::Left));
+        } else {
+            self.with_hub(room, |hub, env| hub.leave(env))?;
         }
-        self.with_hub(room, |hub, env| hub.leave(env))?;
         self.show_rooms();
         Ok(())
     }
 
-    /// Only a room this member is out of: its keys, group and messages go.
+    /// Only a room this member is out of: what is left of it goes, its
+    /// messages too. Marked first, so that a stop in between is finished at
+    /// the next start.
     pub(super) fn forget_room(&mut self, room: RoomId) -> Result<(), UserError> {
-        let i = self.run_index(&room).ok_or(UserError::NotInRoom)?;
-        if self.rooms[i].active() {
-            return Err(UserError::RoomRight);
+        match self.run_index(&room) {
+            Some(i) if self.rooms[i].active() => return Err(UserError::RoomRight),
+            Some(_) => self.close_run(&room),
+            None if self.formers.iter().any(|f| f.id == room) => {}
+            None => return Err(UserError::NotInRoom),
         }
-        self.close_run(&room);
-        let (store, now) = (&self.local.store, self.local.clock.wall());
-        PermanentLog::new(store).erase(&room, now)?;
-        RoomBook::load(store)?.remove(store, &room)?;
-        store.request_compaction()?;
-        self.local.oldest.remove(&room);
-        self.forget_ephemeral(&room, false);
+        let store = &self.local.store;
+        let now = self.local.clock.wall();
+        RoomBook::load(store)?.start_forgetting(store, &room, now)?;
+        self.finish_forgetting(&room)?;
         self.out.push_back(Event::Erased(room));
         self.show_rooms();
+        Ok(())
+    }
+
+    /// The messages of a room being forgotten, then the room itself.
+    fn finish_forgetting(&mut self, room: &RoomId) -> Result<(), UserError> {
+        let (store, now) = (&self.local.store, self.local.clock.wall());
+        PermanentLog::new(store).forget(room, now)?;
+        RoomBook::load(store)?.drop_former(store, room)?;
+        store.request_compaction()?;
+        self.formers.retain(|f| f.id != *room);
+        self.local.oldest.remove(room);
+        self.forget_ephemeral(room, false);
         Ok(())
     }
 
@@ -1179,7 +1263,9 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
     }
 
     pub(super) fn show_rooms(&mut self) {
-        let views = self.rooms.iter().map(|run| self.room_view(run)).collect();
+        let mut views: Vec<RoomView> = self.rooms.iter().map(|run| self.room_view(run)).collect();
+        let shown = self.formers.iter().filter(|f| !f.forgetting);
+        views.extend(shown.map(former_view));
         self.out.push_back(Event::Rooms(views));
     }
 
@@ -1189,7 +1275,8 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         self.show_rooms();
         self.out
             .push_back(Event::RoomsUnreadable(self.unreadable.clone()));
-        let ids: Vec<RoomId> = self.rooms.iter().map(RoomRun::id).collect();
+        let runs = self.rooms.iter().map(RoomRun::id);
+        let ids: Vec<RoomId> = runs.chain(self.formers.iter().map(|f| f.id)).collect();
         for room in ids {
             match self.local.room_conversation(room) {
                 Ok((messages, more)) => {
@@ -1209,5 +1296,18 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
                 members,
             });
         }
+    }
+}
+
+/// A room this member is out of: its name, how it ended, nobody in it.
+fn former_view(former: &FormerRoom) -> RoomView {
+    RoomView {
+        room: former.id,
+        name: former.name.clone(),
+        topic: former.topic.clone(),
+        settings: Default::default(),
+        status: former.status,
+        my_role: None,
+        members: Vec::new(),
     }
 }

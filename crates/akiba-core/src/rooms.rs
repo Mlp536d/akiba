@@ -26,7 +26,7 @@ use akiba_mls::room::{IncomingRoomCommit, OwnRoomCommit, RoomGroup};
 use akiba_proto::chain::CommitCert;
 use akiba_proto::identity::{Identity, Nick, PublicIdentity};
 use akiba_proto::message::{MessageError, RoomId, Timestamp};
-use akiba_proto::room::{Authority, MAX_MEMBERS, RoomState};
+use akiba_proto::room::{Authority, MAX_MEMBERS, RoomName, RoomState, Topic};
 use akiba_store::record::{RecordError, Table};
 use akiba_store::store::{EncryptedStore, StoreError, StoreTxn};
 use akiba_tor::{
@@ -53,6 +53,9 @@ const MAX_DEPARTED: usize = MAX_AUTHORIZED_CLIENTS - 1;
 const VERSION: u8 = 1;
 /// Not 32 bytes, so never a room.
 const INDEX_KEY: &[u8] = b"index";
+const FORMERS_KEY: &[u8] = b"formers";
+/// Rooms this member is out of, kept with their messages until forgotten.
+pub const MAX_FORMER_ROOMS: usize = 256;
 /// Version, the three secrets.
 const HEADER_LEN: usize = 1 + 3 * 32;
 
@@ -185,6 +188,80 @@ pub struct Departed {
     /// The epoch of the commit that says so.
     pub epoch: u64,
     pub until: Timestamp,
+}
+
+/// A room this member is out of: its keys, group and chain are gone, its
+/// messages stay, to be read, until it is forgotten.
+#[derive(Clone, PartialEq, Eq)]
+pub struct FormerRoom {
+    pub id: RoomId,
+    pub name: RoomName,
+    pub topic: Topic,
+    /// How it ended: `Left`, `Removed`, or `Lost` for one being forgotten.
+    pub status: RoomStatus,
+    pub at: Timestamp,
+    /// Its forgetting began: what is left of it goes at the next chance.
+    pub forgetting: bool,
+}
+
+impl fmt::Debug for FormerRoom {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FormerRoom")
+            .field("status", &self.status)
+            .field("forgetting", &self.forgetting)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A [`FormerRoom`] as it is written.
+#[derive(Serialize, Deserialize)]
+struct StoredFormer {
+    id: RoomId,
+    name: String,
+    topic: String,
+    status: RoomStatus,
+    at: Timestamp,
+    forgetting: bool,
+}
+
+fn encode_formers(formers: &[FormerRoom]) -> Result<Vec<u8>, RoomError> {
+    let stored: Vec<StoredFormer> = formers
+        .iter()
+        .map(|f| StoredFormer {
+            id: f.id,
+            name: f.name.as_str().to_owned(),
+            topic: f.topic.as_str().to_owned(),
+            status: f.status,
+            at: f.at,
+            forgetting: f.forgetting,
+        })
+        .collect();
+    postcard::to_extend(&stored, vec![VERSION]).map_err(|_| RoomError::Damaged)
+}
+
+fn parse_formers(bytes: &[u8]) -> Option<Vec<FormerRoom>> {
+    let (&VERSION, body) = bytes.split_first()? else {
+        return None;
+    };
+    let (stored, rest) = postcard::take_from_bytes::<Vec<StoredFormer>>(body).ok()?;
+    if !rest.is_empty() || stored.len() > MAX_FORMER_ROOMS {
+        return None;
+    }
+    let formers = stored
+        .into_iter()
+        .map(|f| {
+            Some(FormerRoom {
+                id: f.id,
+                name: RoomName::parse(&f.name).ok()?,
+                topic: Topic::parse(&f.topic).ok()?,
+                status: f.status,
+                at: f.at,
+                forgetting: f.forgetting,
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let unique = (1..formers.len()).all(|i| formers[..i].iter().all(|f| f.id != formers[i].id));
+    unique.then_some(formers)
 }
 
 /// An own commit, certified and saved, not merged yet.
@@ -921,15 +998,18 @@ pub struct RoomBook {
     rooms: Vec<Room>,
     /// Set aside: never written nor deleted here, kept in the index.
     unreadable: Vec<RoomId>,
+    /// Out of them, in the order they were left.
+    formers: Vec<FormerRoom>,
 }
 
 impl fmt::Debug for RoomBook {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "RoomBook({} rooms, {} unreadable)",
+            "RoomBook({} rooms, {} unreadable, {} former)",
             self.rooms.len(),
-            self.unreadable.len()
+            self.unreadable.len(),
+            self.formers.len()
         )
     }
 }
@@ -943,9 +1023,14 @@ impl RoomBook {
             Some(index) => parse_index(&index).ok_or(RoomError::Damaged)?,
             None => Vec::new(),
         };
+        let formers = match store.get(Table::Rooms, FORMERS_KEY)? {
+            Some(formers) => parse_formers(&formers).ok_or(RoomError::Damaged)?,
+            None => Vec::new(),
+        };
         let mut book = RoomBook {
             rooms: Vec::new(),
             unreadable: Vec::new(),
+            formers,
         };
         for id in ids {
             match load_room(store, id) {
@@ -970,6 +1055,11 @@ impl RoomBook {
     /// are on disk and in the list of rooms, and count in [`MAX_ROOMS`].
     pub fn unreadable(&self) -> &[RoomId] {
         &self.unreadable
+    }
+
+    /// The rooms this member is out of, with their messages.
+    pub fn formers(&self) -> &[FormerRoom] {
+        &self.formers
     }
 
     pub fn get_mut(&mut self, id: &RoomId) -> Option<&mut Room> {
@@ -998,12 +1088,21 @@ impl RoomBook {
         if self.ids().count() >= MAX_ROOMS {
             return Err(RoomError::Full { max: MAX_ROOMS });
         }
+        // Back in a room once left: it is no longer a former one.
+        let formers: Vec<FormerRoom> = (self.formers.iter())
+            .filter(|f| f.id != room.id)
+            .cloned()
+            .collect();
         store.update(|txn| {
             RoomBook::save(txn, &mut room, now)?;
             put_index(txn, self.ids().chain([&room.id]))?;
+            if formers.len() != self.formers.len() {
+                txn.put(Table::Rooms, FORMERS_KEY, &encode_formers(&formers)?)?;
+            }
             Ok::<_, RoomError>(())
         })?;
         self.rooms.push(room);
+        self.formers = formers;
         Ok(())
     }
 
@@ -1059,27 +1158,122 @@ impl RoomBook {
             return Ok(false);
         };
         store.update(|txn| {
-            if let Some(record) = txn.get(Table::Rooms, &id.0)? {
-                let stored = parse_record(&record)?.1.stored;
-                let certs = (stored.first..stored.next).map(|e| (CERT, e));
-                let states = stored.states.iter().map(|&e| (STATE, e));
-                let authorities = stored.authorities.iter().map(|&e| (AUTHORITY, e));
-                let bytes = stored
-                    .bytes
-                    .iter()
-                    .flat_map(|k| [(BYTES, k.epoch), (DEPARTURE, k.epoch)]);
-                for (kind, epoch) in certs.chain(states).chain(authorities).chain(bytes) {
-                    txn.delete(Table::RoomChain, &chain_key(*id, kind, epoch))?;
-                }
-            }
-            txn.delete(Table::Rooms, &id.0)?;
-            txn.delete(Table::MlsState, &id.0)?;
+            delete_room(txn, id)?;
             put_index(txn, self.ids().filter(|other| *other != id))?;
             Ok::<_, RoomError>(())
         })?;
         self.rooms.remove(position);
         Ok(true)
     }
+
+    /// The room is over for this member: its keys, group and chain go, and it
+    /// becomes a former room, `status` saying how, all in one transaction. Its
+    /// service must be stopped. `None` if it is not a room of the book.
+    pub fn retire(
+        &mut self,
+        store: &EncryptedStore,
+        id: &RoomId,
+        status: RoomStatus,
+        now: Timestamp,
+    ) -> Result<Option<FormerRoom>, RoomError> {
+        self.retire_as(store, id, status, now, false)
+    }
+
+    fn retire_as(
+        &mut self,
+        store: &EncryptedStore,
+        id: &RoomId,
+        status: RoomStatus,
+        now: Timestamp,
+        forgetting: bool,
+    ) -> Result<Option<FormerRoom>, RoomError> {
+        let Some(position) = self.rooms.iter().position(|r| r.id == *id) else {
+            return Ok(None);
+        };
+        if self.formers.len() >= MAX_FORMER_ROOMS {
+            return Err(RoomError::Full {
+                max: MAX_FORMER_ROOMS,
+            });
+        }
+        let state = self.rooms[position].group.state();
+        let former = FormerRoom {
+            id: *id,
+            name: state.name.clone(),
+            topic: state.topic.clone(),
+            status,
+            at: now,
+            forgetting,
+        };
+        let mut formers = self.formers.clone();
+        formers.push(former.clone());
+        store.update(|txn| {
+            delete_room(txn, id)?;
+            put_index(txn, self.ids().filter(|other| *other != id))?;
+            txn.put(Table::Rooms, FORMERS_KEY, &encode_formers(&formers)?)?;
+            Ok::<_, RoomError>(())
+        })?;
+        self.rooms.remove(position);
+        self.formers = formers;
+        Ok(Some(former))
+    }
+
+    /// Marks the room as being forgotten, before its messages are erased: a
+    /// room still open is retired first, as it stands. Returns whether it was
+    /// a room of the book.
+    pub fn start_forgetting(
+        &mut self,
+        store: &EncryptedStore,
+        id: &RoomId,
+        now: Timestamp,
+    ) -> Result<bool, RoomError> {
+        if let Some(status) = self.get(id).map(|r| r.status) {
+            return Ok(self.retire_as(store, id, status, now, true)?.is_some());
+        }
+        let Some(at) = self.formers.iter().position(|f| f.id == *id) else {
+            return Ok(false);
+        };
+        let mut formers = self.formers.clone();
+        formers[at].forgetting = true;
+        let bytes = encode_formers(&formers)?;
+        store.update(|txn| txn.put(Table::Rooms, FORMERS_KEY, &bytes))?;
+        self.formers = formers;
+        Ok(true)
+    }
+
+    /// The former room goes from the list, once its messages are erased.
+    pub fn drop_former(&mut self, store: &EncryptedStore, id: &RoomId) -> Result<bool, RoomError> {
+        if !self.formers.iter().any(|f| f.id == *id) {
+            return Ok(false);
+        }
+        let formers: Vec<FormerRoom> = (self.formers.iter())
+            .filter(|f| f.id != *id)
+            .cloned()
+            .collect();
+        let bytes = encode_formers(&formers)?;
+        store.update(|txn| txn.put(Table::Rooms, FORMERS_KEY, &bytes))?;
+        self.formers = formers;
+        Ok(true)
+    }
+}
+
+/// Deletes the keys, group and chain of a room, in `txn`.
+fn delete_room(txn: &mut StoreTxn<'_>, id: &RoomId) -> Result<(), RoomError> {
+    if let Some(record) = txn.get(Table::Rooms, &id.0)? {
+        let stored = parse_record(&record)?.1.stored;
+        let certs = (stored.first..stored.next).map(|e| (CERT, e));
+        let states = stored.states.iter().map(|&e| (STATE, e));
+        let authorities = stored.authorities.iter().map(|&e| (AUTHORITY, e));
+        let bytes = stored
+            .bytes
+            .iter()
+            .flat_map(|k| [(BYTES, k.epoch), (DEPARTURE, k.epoch)]);
+        for (kind, epoch) in certs.chain(states).chain(authorities).chain(bytes) {
+            txn.delete(Table::RoomChain, &chain_key(*id, kind, epoch))?;
+        }
+    }
+    txn.delete(Table::Rooms, &id.0)?;
+    txn.delete(Table::MlsState, &id.0)?;
+    Ok(())
 }
 
 #[cfg(test)]

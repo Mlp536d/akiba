@@ -579,15 +579,18 @@ impl RoomHub {
     }
 
     /// Asks to leave. Another member commits it; asked again after each commit
-    /// that does not. Refused for the owner, who hands the room over first.
+    /// that does not, until then. The owner hands the room over first, to the
+    /// moderator named earliest, or to nobody when there is none.
     pub fn leave<C: Clock + Clone>(&mut self, env: &mut Env<'_, C>) -> Result<Outs, RoomError> {
         if !self.active() {
             return Err(RoomError::NotMember);
         }
         let me = self.me();
-        self.state()
-            .apply(me, &RoomOp::Leave(me))
-            .map_err(|e| MlsError::Refused(Refusal::Op(e)))?;
+        if self.state().role(&me) != Some(Role::Owner) {
+            self.state()
+                .apply(me, &RoomOp::Leave(me))
+                .map_err(|e| MlsError::Refused(Refusal::Op(e)))?;
+        }
         self.call(env, |hub, env, out| {
             hub.room.status = RoomStatus::Leaving;
             hub.dirty = true;
@@ -1790,12 +1793,17 @@ impl RoomHub {
         self.ask_to_leave(env, out)
     }
 
-    /// The departure asked for this member, again in a new epoch.
+    /// The departure asked for this member, again in a new epoch; while it is
+    /// the owner, the room handed over first.
     fn ask_to_leave<C: Clock + Clone>(
         &mut self,
-        env: &Env<'_, C>,
+        env: &mut Env<'_, C>,
         out: &mut Outs,
     ) -> Result<(), RoomError> {
+        let me = self.me();
+        if self.room.status == RoomStatus::Leaving && self.state().role(&me) == Some(Role::Owner) {
+            return self.hand_over(env, out);
+        }
         let epoch = self.room.group.epoch();
         let asked = self.leaving.as_ref().is_some_and(|(e, _)| *e == epoch);
         let wanted = self.room.status == RoomStatus::Leaving
@@ -1809,6 +1817,23 @@ impl RoomHub {
         self.broadcast(&leave_body(&request), &[], out);
         self.leaving = Some((epoch, request));
         Ok(())
+    }
+
+    /// The owner who leaves: `Transfer` to the moderator named earliest, else
+    /// `Abandon`, once nothing else is under way.
+    fn hand_over<C: Clock + Clone>(
+        &mut self,
+        env: &mut Env<'_, C>,
+        out: &mut Outs,
+    ) -> Result<(), RoomError> {
+        if !self.idle() || self.too_fast(env.clock.mono()) {
+            return Ok(());
+        }
+        let op = self
+            .state()
+            .successor()
+            .map_or(RoomOp::Abandon, RoomOp::Transfer);
+        self.commit_op(env, op, None, out)
     }
 
     fn on_leave<C: Clock + Clone>(

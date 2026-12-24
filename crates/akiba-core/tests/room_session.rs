@@ -770,11 +770,12 @@ fn a_member_who_leaves_is_committed_by_another() {
         "by its commit, not by coming back"
     );
 
-    // An owner hands the room over first.
-    assert!(matches!(
-        bench.try_call(kenji, |hub, env| hub.leave(env)),
-        Err(RoomError::Mls(_))
-    ));
+    // An owner hands the room over first: without a moderator, to nobody.
+    bench.call(kenji, |hub, env| hub.leave(env));
+    bench.settle();
+    assert_eq!(bench.room(kenji).status, RoomStatus::Left);
+    assert_eq!(bench.room(lina).group.state().owner, None);
+    bench.assert_agree(&[lina, noor]);
     // Out of the room, nothing goes out any more.
     assert!(matches!(
         bench.try_call(sam, |hub, env| hub.send(

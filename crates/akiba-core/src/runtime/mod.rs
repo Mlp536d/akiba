@@ -241,6 +241,7 @@ impl OpenProfile {
             joining: None,
             rooms: Vec::new(),
             unreadable: Vec::new(),
+            formers: Vec::new(),
             room_invites,
             room_registry: SessionRegistry::new(),
             room_clocks: HashSet::new(),
@@ -613,6 +614,8 @@ struct Core<T: Transport, C: Clock + Clone> {
     rooms: Vec<rooms::RoomRun>,
     /// Rooms of the profile that do not read back, left as they are.
     unreadable: Vec<RoomId>,
+    /// Rooms this member is out of: their messages, to read.
+    formers: Vec<crate::rooms::FormerRoom>,
     room_invites: Invites,
     /// One link per room and member.
     room_registry: SessionRegistry<(RoomId, PublicIdentity)>,
@@ -732,12 +735,12 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
                 let contact = self.contact_of(&room)?;
                 self.erase_conversation(&contact)?;
             }
-            Command::DeleteMessage { room, key } if self.is_room(&room) => {
+            Command::DeleteMessage { room, key } if self.is_room_or_former(&room) => {
                 self.delete_in_room(room, key)?;
             }
             Command::DeleteMessage { room, key } => self.delete_message(room, key)?,
             Command::ReadOlder { room } => {
-                let (messages, more) = if self.is_room(&room) {
+                let (messages, more) = if self.is_room_or_former(&room) {
                     self.local.room_older(room)?
                 } else {
                     let contact = self.contact_of(&room)?;
