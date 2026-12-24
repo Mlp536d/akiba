@@ -4,15 +4,17 @@ use std::{cell::RefCell, rc::Rc, time::Duration};
 
 use akiba_core::Connection;
 use akiba_core::events::{
-    Command, ContactView, Event, ExchangeId, ExchangeOutcome, MessageState, MessageView, Target,
-    UserError,
+    Command, ContactView, Event, ExchangeId, ExchangeOutcome, MessageState, MessageView,
+    RoomMember, RoomView, Target, UserError,
 };
 use akiba_core::handshake::InviteId;
 use akiba_core::phrase::VerificationCode;
+use akiba_core::rooms::RoomStatus;
 use akiba_messages::clock::{Clock, ManualClock};
 use akiba_proto::identity::{Identity, Nick, PublicIdentity};
 use akiba_proto::message::{Body, MessageId, MessageKey, MessageMode, RoomId, Timestamp};
 use akiba_proto::phrase::AbortReason;
+use akiba_proto::room::{Ban, OpRecord, Role, RoomName, RoomOp, RoomSettings, Topic};
 use akiba_tor::{BootstrapProgress, BridgeConfig, BridgeError, BridgeKind, Reachability};
 use akiba_ui::bridge::{Update, service_text};
 use akiba_ui::commands::{ParsedInput, parse};
@@ -1246,10 +1248,8 @@ fn commands_are_parsed() {
     ] {
         assert_eq!(parse(input), parsed, "{input:?}");
     }
-    for command in [
-        "list", "join", "create", "part", "invite", "op", "deop", "kick", "ban", "unban", "topic",
-        "owner", "ignore", "unignore",
-    ] {
+    // The others are parsed with the rooms: see every_room_command_is_parsed.
+    for command in ["list", "join", "ignore", "unignore"] {
         let input = format!("/{command} x");
         assert_eq!(parse(&input), NotAvailableYet(format!("/{command}")));
     }
@@ -1396,7 +1396,9 @@ fn controls(app: &App) -> Vec<(String, ElementHandle)> {
         let reached = match e.accessible_role()? {
             AccessibleRole::Button | AccessibleRole::TextInput => true,
             AccessibleRole::ListItem => e.accessible_item_selectable() == Some(true),
-            AccessibleRole::List => label.starts_with("Messages with"),
+            AccessibleRole::List => {
+                label.starts_with("Messages with") || label.starts_with("Messages in")
+            }
             _ => false,
         };
         reached.then_some((label, e))
@@ -1442,33 +1444,37 @@ fn focused(app: &App) -> String {
     label
 }
 
+/// Tab reaches each control once, in a loop, these ones among them.
+#[track_caller]
+fn every_control_once(main: &Main, place: &str, wanted: &[&str]) {
+    let mut left: Vec<String> = controls(&main.app).into_iter().map(|c| c.0).collect();
+    for label in wanted {
+        let shown = left.iter().any(|l| l.starts_with(label));
+        assert!(shown, "{place}: no {label:?} in {left:?}");
+    }
+    main.app.key(Key::Tab);
+    let start = focused(&main.app);
+    let mut here = start.clone();
+    for _ in 0..left.len() {
+        let Some(i) = left.iter().position(|label| *label == here) else {
+            panic!("{place}: {here:?} twice, left: {left:?}");
+        };
+        left.remove(i);
+        let moved = changed(&main.app, || main.app.key(Key::Tab));
+        let next: Vec<_> = moved.into_iter().filter(|label| *label != here).collect();
+        assert_eq!(next.len(), 1, "{place}: from {here:?} to {next:?}");
+        here = next[0].clone();
+    }
+    assert!(left.is_empty(), "{place}: never reached: {left:?}");
+    assert_eq!(here, start, "{place}: not a loop");
+}
+
 #[test]
 fn keyboard_reaches_every_control_once() {
     let main = Main::with(&["lina", "noor"]);
     let smallest = LogicalSize::new(640.0, 480.0);
     main.app.windows.app.window().set_size(smallest);
-    let every_control = |place: &str, wanted: &[&str]| {
-        let mut left: Vec<String> = controls(&main.app).into_iter().map(|c| c.0).collect();
-        for label in wanted {
-            let shown = left.iter().any(|l| l.starts_with(label));
-            assert!(shown, "{place}: no {label:?} in {left:?}");
-        }
-        main.app.key(Key::Tab);
-        let start = focused(&main.app);
-        let mut here = start.clone();
-        for _ in 0..left.len() {
-            let Some(i) = left.iter().position(|label| *label == here) else {
-                panic!("{place}: {here:?} twice, left: {left:?}");
-            };
-            left.remove(i);
-            let moved = changed(&main.app, || main.app.key(Key::Tab));
-            let next: Vec<_> = moved.into_iter().filter(|label| *label != here).collect();
-            assert_eq!(next.len(), 1, "{place}: from {here:?} to {next:?}");
-            here = next[0].clone();
-        }
-        assert!(left.is_empty(), "{place}: never reached: {left:?}");
-        assert_eq!(here, start, "{place}: not a loop");
-    };
+    let every_control = |place: &str, wanted: &[&str]| every_control_once(&main, place, wanted);
     every_control(
         "no conversation",
         &["lina", "noor", "Add a contact", "Bridges", "About"],
@@ -1957,6 +1963,26 @@ fn the_main_screen_fits_every_width() {
     fits("waiting");
     main.ended(3, ExchangeOutcome::Refused(AbortReason::CodeMismatch));
     fits("failed");
+
+    // A room, its members and a long topic; then the same room, left.
+    let name = format!("#{}", "r".repeat(32));
+    let mut members = vec![member(main.me, "kenji", Role::Owner, true)];
+    members.extend((0..8).map(|_| member(stranger(), &long, Role::Member, false)));
+    let mut view = room(room_id(9), &name, &main.me, members);
+    view.topic = Topic::parse(&"t".repeat(200)).unwrap();
+    main.event(Event::Rooms(vec![view.clone()]));
+    main.app.click("Close");
+    main.app.click(&format!("{name}, private room"));
+    main.notice_in(room_id(9), main.me, RoomOp::Topic(view.topic.clone()));
+    fits("room");
+    main.app.click("Members (9)");
+    fits("room, members open");
+    view.status = RoomStatus::Removed {
+        by: Some(main.me),
+        banned: true,
+    };
+    main.event(Event::Rooms(vec![view]));
+    fits("room left");
 }
 
 #[test]
@@ -2229,4 +2255,694 @@ fn older_messages_are_shown_on_demand() {
         .map(|r| r.text.to_string())
         .collect();
     assert_eq!(rows, ["long ago", "recent"]);
+}
+
+// Plan 3, task 18: private rooms in the main window.
+
+/// A member of a room, as the core describes them.
+fn member(identity: PublicIdentity, name: &str, role: Role, online: bool) -> RoomMember {
+    RoomMember {
+        identity,
+        nick: nick(name),
+        role,
+        online,
+        joined_at: Timestamp(START),
+        invited_by: None,
+        by_phrase: false,
+    }
+}
+
+fn stranger() -> PublicIdentity {
+    Identity::generate().public()
+}
+
+fn room_id(n: u8) -> RoomId {
+    RoomId([n; 32])
+}
+
+/// An active room; this person's role is the one of its member `me`, if there.
+fn room(id: RoomId, name: &str, me: &PublicIdentity, members: Vec<RoomMember>) -> RoomView {
+    RoomView {
+        room: id,
+        name: RoomName::parse(name).unwrap(),
+        topic: Topic::parse("").unwrap(),
+        settings: RoomSettings::default(),
+        status: RoomStatus::Active,
+        my_role: members.iter().find(|m| m.identity == *me).map(|m| m.role),
+        me: *me,
+        moderators: (members.iter())
+            .filter(|m| m.role == Role::Moderator)
+            .map(|m| m.identity)
+            .collect(),
+        members,
+        bans: Vec::new(),
+    }
+}
+
+impl Main {
+    fn in_room(&self, room: RoomId, author: PublicIdentity, text: &str) -> MessageKey {
+        let key = MessageKey {
+            author,
+            id: MessageId::random(),
+        };
+        let state = match author == self.me {
+            true => MessageState::Delivered,
+            false => MessageState::Received,
+        };
+        self.event(Event::Message(MessageView {
+            key,
+            room,
+            author,
+            sent_at: self.app.clock.wall(),
+            mode: MessageMode::Ephemeral,
+            body: Body::Text(text.into()),
+            state,
+        }));
+        key
+    }
+
+    fn notice_in(&self, room: RoomId, author: PublicIdentity, op: RoomOp) {
+        self.event(Event::RoomNotice {
+            room,
+            at: self.app.clock.wall(),
+            notice: OpRecord { author, op },
+        });
+    }
+
+    /// kenji owner of #family, with lina (a contact, whose card says "lin") and sam.
+    fn family(&self) -> (RoomId, PublicIdentity) {
+        let id = room_id(1);
+        let sam = stranger();
+        let members = vec![
+            member(self.me, "kenji", Role::Owner, true),
+            member(self.people[0].id, "lin", Role::Member, true),
+            member(sam, "sam", Role::Member, false),
+        ];
+        self.event(Event::Rooms(vec![room(id, "#family", &self.me, members)]));
+        (id, sam)
+    }
+
+    #[track_caller]
+    fn order(&self, labels: &[&str]) {
+        let text = self.app.text();
+        let mut from = 0;
+        for label in labels {
+            let Some(at) = text[from..].find(label) else {
+                panic!("{label:?} missing, or out of order, in:\n{text}");
+            };
+            from += at + label.len();
+        }
+    }
+}
+
+#[test]
+fn rooms_are_listed_with_their_unread_count() {
+    let main = Main::with(&["lina"]);
+    let (family, sam) = main.family();
+    main.in_room(family, sam, "hi all");
+    main.in_room(family, main.people[0].id, "hello");
+    main.order(&[
+        "My private rooms",
+        "#family, private room, 2 new",
+        "Direct",
+        "lina, contact, offline",
+        "Create a room",
+        "Add a contact",
+    ]);
+    // A room message is not one of lina's.
+    main.app.click("lina, contact, offline");
+    main.hides("hello");
+    main.app.click("#family, private room, 2 new");
+    main.shows(&["#family, private room", "hi all", "hello"]);
+    main.hides("2 new");
+    // Shown with the name of this computer for a contact, with the card's otherwise.
+    main.shows(&["lina, ", "sam, "]);
+    main.say("hello there");
+    match main.commands().as_slice() {
+        [Command::Send { to, mode, .. }] => {
+            assert_eq!(*to, Target::Room(family));
+            assert_eq!(*mode, MessageMode::Ephemeral);
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_room_is_created_from_the_left_column_or_by_command() {
+    let main = Main::with(&["lina"]);
+    main.app.click("Create a room");
+    main.app
+        .find("Name of the new private room")
+        .set_accessible_value("#family");
+    main.app.click("Create");
+    match main.commands().as_slice() {
+        [Command::CreateRoom(name)] => assert_eq!(name.as_str(), "family"),
+        other => panic!("{other:?}"),
+    }
+    main.app.click("Create a room");
+    main.app
+        .find("Name of the new private room")
+        .set_accessible_value("a b");
+    main.app.click("Create");
+    assert!(main.commands().is_empty());
+    assert!(
+        main.notice().contains("letters, digits"),
+        "{}",
+        main.notice()
+    );
+
+    main.app.click("lina, contact, offline");
+    main.say("/create #x");
+    assert!(main.commands().is_empty());
+    assert!(
+        main.notice()
+            .contains("Public rooms come later. Use /create -private #x."),
+        "{}",
+        main.notice()
+    );
+    main.say("/create -private #x");
+    match main.commands().as_slice() {
+        [Command::CreateRoom(name)] => assert_eq!(name.as_str(), "x"),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn members_are_grouped_by_role_and_folded_under_900px() {
+    let main = Main::with(&["lina"]);
+    let (orin, noor, sam, yuki) = (stranger(), stranger(), stranger(), stranger());
+    let members = vec![
+        member(orin, "orin", Role::Owner, true),
+        member(main.me, "kenji", Role::Moderator, true),
+        member(main.people[0].id, "lina", Role::Moderator, false),
+        member(noor, "noor", Role::Member, true),
+        member(sam, "sam", Role::Member, false),
+        member(yuki, "yuki", Role::Member, false),
+    ];
+    let mut view = room(room_id(1), "#akiba-dev", &main.me, members);
+    view.topic = Topic::parse("spike results").unwrap();
+    main.event(Event::Rooms(vec![view]));
+    main.app.click("#akiba-dev, private room");
+    main.shows(&["private room · 6 members · topic: spike results"]);
+    main.order(&[
+        "Owner",
+        "orin, owner, online",
+        "Moderators",
+        "kenji, moderator, online",
+        "lina, moderator, offline",
+        "Members",
+        "noor, member, online",
+        "sam, member, offline",
+        "yuki, member, offline",
+    ]);
+    main.hides("Members (6)");
+
+    main.app
+        .windows
+        .app
+        .window()
+        .set_size(LogicalSize::new(640.0, 480.0));
+    wait(0);
+    main.hides("orin, owner");
+    main.app.click("Members (6)");
+    main.shows(&["orin, owner, online", "yuki, member, offline"]);
+    main.app.click("Members (6)");
+    main.hides("orin, owner");
+}
+
+#[test]
+fn two_rooms_with_the_same_name_can_be_told_apart() {
+    let main = Main::with(&["lina"]);
+    let (orin, noor) = (stranger(), stranger());
+    let ours = room(
+        room_id(1),
+        "#family",
+        &main.me,
+        vec![
+            member(orin, "orin", Role::Owner, true),
+            member(main.me, "kenji", Role::Member, true),
+        ],
+    );
+    let theirs = room(
+        room_id(2),
+        "#Family",
+        &main.me,
+        vec![
+            member(noor, "noor", Role::Owner, true),
+            member(main.me, "kenji", Role::Member, true),
+        ],
+    );
+    let alone = room(
+        room_id(3),
+        "#dunes",
+        &main.me,
+        vec![member(main.me, "kenji", Role::Owner, true)],
+    );
+    main.event(Event::Rooms(vec![ours, theirs, alone]));
+    let first = format!("#family, owner #{}, private room", orin.fingerprint());
+    let second = format!("#Family, owner #{}, private room", noor.fingerprint());
+    main.shows(&[&first, &second, "#dunes, private room"]);
+    main.hides("#dunes, owner");
+    main.app.click(&second);
+    main.shows(&[&format!("owner #{} · private room", noor.fingerprint())]);
+}
+
+#[test]
+fn an_ambiguous_member_is_never_guessed() {
+    let main = Main::with(&["lina"]);
+    let (sam, other_sam, rnoor, moor) = (stranger(), stranger(), stranger(), stranger());
+    let members = vec![
+        member(main.me, "kenji", Role::Owner, true),
+        member(sam, "sam", Role::Member, false),
+        member(other_sam, "Sam", Role::Member, false),
+        member(rnoor, "rnoor", Role::Member, false),
+        member(moor, "moor", Role::Member, false),
+    ];
+    let id = room_id(1);
+    main.event(Event::Rooms(vec![room(id, "#family", &main.me, members)]));
+    main.app.click("#family, private room");
+    main.shows(&[
+        &format!("sam#{}, member", sam.fingerprint()),
+        &format!("Sam#{}, member", other_sam.fingerprint()),
+        &format!("rnoor#{}, member", rnoor.fingerprint()),
+    ]);
+    for (typed, both) in [("sam", [sam, other_sam]), ("moor", [rnoor, moor])] {
+        main.say(&format!("/kick {typed}"));
+        assert!(main.commands().is_empty(), "{typed}");
+        let notice = main.notice();
+        assert!(notice.starts_with("Which one?"), "{notice}");
+        for who in both {
+            assert!(notice.contains(&who.fingerprint().to_string()), "{notice}");
+        }
+    }
+    main.say("/kick orin");
+    assert!(main.commands().is_empty());
+    assert!(
+        main.notice().contains("orin is not in this room."),
+        "{}",
+        main.notice()
+    );
+    let prefix = &other_sam.fingerprint().to_string()[..6];
+    main.say(&format!("/kick sam#{prefix}"));
+    match main.commands().as_slice() {
+        [Command::ChangeRoom { room, op }] => {
+            assert_eq!(*room, id);
+            assert_eq!(*op, RoomOp::Kick(other_sam));
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn room_commands_ask_the_core() {
+    let main = Main::with(&["lina", "noor"]);
+    let (family, sam) = main.family();
+    let lina = main.people[0].id;
+    main.app.click("#family, private room");
+    let op = |line: &str| {
+        main.say(line);
+        let commands = main.commands();
+        let notice = main.notice();
+        match commands.as_slice() {
+            [Command::ChangeRoom { room, op }] if *room == family => op.clone(),
+            other => panic!("{line}: {other:?} {notice}"),
+        }
+    };
+    assert_eq!(op("/op lina"), RoomOp::Op(lina));
+    assert_eq!(op("/deop lina"), RoomOp::Deop(lina));
+    assert_eq!(op("/kick sam"), RoomOp::Kick(sam));
+    assert_eq!(
+        op("/ban sam"),
+        RoomOp::Ban {
+            who: sam,
+            nick: nick("sam"),
+        }
+    );
+    assert_eq!(op("/owner lina"), RoomOp::Transfer(lina));
+    assert_eq!(
+        op("/topic spike results"),
+        RoomOp::Topic(Topic::parse("spike results").unwrap())
+    );
+    // Gone from the room: found in its bans.
+    let members = vec![
+        member(main.me, "kenji", Role::Owner, true),
+        member(lina, "lin", Role::Member, true),
+    ];
+    let mut view = room(family, "#family", &main.me, members);
+    view.bans = vec![Ban {
+        who: sam,
+        nick: nick("sam"),
+    }];
+    main.event(Event::Rooms(vec![view]));
+    assert_eq!(op("/unban sam"), RoomOp::Unban(sam));
+    main.say("/kick sam");
+    assert!(main.commands().is_empty());
+    assert!(
+        main.notice().contains("sam is not in this room."),
+        "{}",
+        main.notice()
+    );
+    main.say("/unban lina");
+    assert!(
+        main.notice().contains("lina is not banned here."),
+        "{}",
+        main.notice()
+    );
+
+    // A contact: lina is in, noor not yet.
+    main.say("/invite noor");
+    match main.commands().as_slice() {
+        [Command::Invite { room, who }] => {
+            assert_eq!((*room, *who), (family, main.people[1].id));
+        }
+        other => panic!("{other:?}"),
+    }
+    for (line, why) in [
+        ("/kick", "Write: /kick nickname"),
+        ("/invite orin", "orin is not one of your contacts."),
+        ("/topic \u{202e}x", "control"),
+        ("/clear", "Leave the room, then forget it"),
+    ] {
+        main.say(line);
+        assert!(main.commands().is_empty(), "{line}");
+        assert!(main.notice().contains(why), "{line}: {}", main.notice());
+    }
+
+    // A command of the rooms, out of one.
+    main.app.click("lina, contact, offline");
+    main.say("/kick sam");
+    assert!(main.commands().is_empty());
+    assert!(
+        main.notice().contains("/kick works in a room."),
+        "{}",
+        main.notice()
+    );
+    main.say("/part");
+    assert!(main.commands().is_empty());
+}
+
+#[test]
+fn leaving_a_room_asks_the_owner_first() {
+    let main = Main::with(&["lina"]);
+    let (family, _) = main.family();
+    main.app.click("#family, private room");
+    // The owner, without a moderator: the room stays without one.
+    main.say("/part");
+    assert!(main.commands().is_empty());
+    main.shows(&["Nobody will be able to invite, remove or ban anyone after you leave."]);
+    main.app.click("Stay in #family");
+    assert!(main.commands().is_empty());
+    main.say("/part");
+    main.app.click("Leave #family");
+    assert!(matches!(
+        main.commands().as_slice(),
+        [Command::LeaveRoom(room)] if *room == family
+    ));
+    // With a moderator, they become the owner.
+    let members = vec![
+        member(main.me, "kenji", Role::Owner, true),
+        member(main.people[0].id, "lin", Role::Moderator, true),
+    ];
+    main.event(Event::Rooms(vec![room(
+        family, "#family", &main.me, members,
+    )]));
+    main.say("/part");
+    main.shows(&["lina becomes the owner."]);
+    // A plain member leaves at once.
+    let members = vec![
+        member(main.people[0].id, "lin", Role::Owner, true),
+        member(main.me, "kenji", Role::Member, true),
+    ];
+    main.event(Event::Rooms(vec![room(
+        family, "#family", &main.me, members,
+    )]));
+    main.app.click("Stay in #family");
+    main.say("/part");
+    assert!(matches!(
+        main.commands().as_slice(),
+        [Command::LeaveRoom(room)] if *room == family
+    ));
+}
+
+#[test]
+fn an_ephemeral_only_room_locks_the_mode_button() {
+    let main = Main::with(&["lina"]);
+    let (family, _) = main.family();
+    main.app.click("#family, private room");
+    main.say("/perm");
+    main.shows(&["Message mode: permanent"]);
+    let members = vec![member(main.me, "kenji", Role::Owner, true)];
+    let mut view = room(family, "#family", &main.me, members);
+    view.settings.ephemeral_since = Some(Timestamp(START));
+    main.event(Event::Rooms(vec![view]));
+    main.shows(&["Message mode: ephemeral only, set for this room"]);
+    main.app
+        .click("Message mode: ephemeral only, set for this room");
+    main.shows(&["Message mode: ephemeral only, set for this room"]);
+    main.say("/perm");
+    assert!(main.commands().is_empty());
+    assert!(
+        main.notice()
+            .contains("This room takes ephemeral messages only."),
+        "{}",
+        main.notice()
+    );
+    main.say("hi");
+    match main.commands().as_slice() {
+        [Command::Send { mode, .. }] => assert_eq!(*mode, MessageMode::Ephemeral),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_topic_and_a_notice_are_drawn_raw() {
+    let main = Main::with(&["lina"]);
+    let (family, _) = main.family();
+    let raw = "<b>x</b> **x** [a](b) _y_";
+    let members = vec![member(main.me, "kenji", Role::Owner, true)];
+    let mut view = room(family, "#family", &main.me, members);
+    view.topic = Topic::parse(raw).unwrap();
+    main.event(Event::Rooms(vec![view]));
+    main.notice_in(family, main.me, RoomOp::Topic(Topic::parse(raw).unwrap()));
+    main.app.click("#family, private room");
+    main.shows(&[
+        &format!("private room · 1 member · topic: {raw}"),
+        &format!("* topic: {raw}"),
+    ]);
+}
+
+#[test]
+fn room_notices_say_what_happened_and_who_did_it() {
+    let main = Main::with(&["lina"]);
+    let (family, sam) = main.family();
+    let (me, lina) = (main.me, main.people[0].id);
+    let added = |by_phrase| RoomOp::Add {
+        who: sam,
+        at: Timestamp(START),
+        by_phrase,
+    };
+    for (author, op, text) in [
+        (
+            me,
+            added(true),
+            "sam joined with a passphrase from kenji (code verified)",
+        ),
+        (me, added(false), "sam joined, invited by kenji"),
+        (lina, RoomOp::Leave(lina), "lina left"),
+        (me, RoomOp::Kick(sam), "sam was removed by kenji"),
+        (
+            me,
+            RoomOp::Ban {
+                who: sam,
+                nick: nick("sam"),
+            },
+            "sam was banned by kenji",
+        ),
+        (me, RoomOp::Unban(sam), "sam is no longer banned, by kenji"),
+        (me, RoomOp::Op(lina), "lina is now a moderator"),
+        (me, RoomOp::Deop(lina), "lina is no longer a moderator"),
+        (me, RoomOp::Transfer(lina), "lina is now the owner"),
+        (me, RoomOp::Abandon, "kenji left the room without an owner"),
+        (
+            me,
+            RoomOp::EphemeralOnly(Some(Timestamp(START))),
+            "ephemeral messages only from now on",
+        ),
+        (
+            me,
+            RoomOp::EphemeralOnly(None),
+            "permanent messages allowed again",
+        ),
+        (
+            me,
+            RoomOp::History(true),
+            "new members will see the history",
+        ),
+        (
+            me,
+            RoomOp::History(false),
+            "new members will not see the history",
+        ),
+    ] {
+        main.notice_in(family, author, op);
+        main.app.click("#family, private room");
+        main.shows(&[&format!("* {text}")]);
+    }
+    // Not counted as new messages.
+    main.app.click("lina, contact, offline");
+    main.notice_in(family, me, RoomOp::Kick(sam));
+    main.shows(&["#family, private room"]);
+    main.hides("#family, private room, 1 new");
+}
+
+#[test]
+fn a_removed_room_is_read_only_and_says_by_whom() {
+    let main = Main::with(&["lina"]);
+    let (family, _) = main.family();
+    let lina = main.people[0].id;
+    main.in_room(family, lina, "before");
+    main.app.click("#family, private room, 1 new");
+    let ended = |status| RoomView {
+        room: family,
+        name: RoomName::parse("#family").unwrap(),
+        topic: Topic::parse("").unwrap(),
+        settings: RoomSettings::default(),
+        status,
+        my_role: None,
+        me: main.me,
+        members: Vec::new(),
+        moderators: Vec::new(),
+        bans: Vec::new(),
+    };
+    for (status, label, says) in [
+        (
+            RoomStatus::Removed {
+                by: Some(lina),
+                banned: false,
+            },
+            "#family, private room, removed",
+            "You were removed from #family by lina.",
+        ),
+        (
+            RoomStatus::Removed {
+                by: Some(lina),
+                banned: true,
+            },
+            "#family, private room, banned",
+            "You were banned from #family by lina.",
+        ),
+        (
+            RoomStatus::Left,
+            "#family, private room, left",
+            "You left #family.",
+        ),
+        (
+            RoomStatus::Leaving,
+            "#family, private room, leaving",
+            "Leaving #family: a member online will confirm it.",
+        ),
+    ] {
+        main.event(Event::Rooms(vec![ended(status)]));
+        main.app.click(label);
+        main.shows(&[says, "before"]);
+        let elements = main.app.windows.app.root_element().query_descendants();
+        let fields = elements.match_predicate(|e| {
+            let label = e.accessible_label().unwrap_or_default();
+            label.starts_with("Message ") && e.accessible_value().is_some()
+        });
+        assert!(
+            fields.find_first().is_none(),
+            "{label}: a field to write in"
+        );
+    }
+    main.event(Event::Rooms(vec![ended(RoomStatus::Left)]));
+    main.app.click("Forget this room");
+    main.shows(&["Forget #family? Its messages are erased from this computer."]);
+    assert_eq!(focused(&main.app), "Keep the room");
+    main.app.click("Keep the room");
+    assert!(main.commands().is_empty());
+    main.app.click("Forget this room");
+    main.app.click("Forget the room");
+    assert!(matches!(
+        main.commands().as_slice(),
+        [Command::ForgetRoom(room)] if *room == family
+    ));
+    // Leaving still: nothing to forget yet.
+    main.event(Event::Rooms(vec![ended(RoomStatus::Leaving)]));
+    main.hides("Forget this room");
+    main.event(Event::Rooms(Vec::new()));
+    main.event(Event::Erased(family));
+    main.hides("#family");
+}
+
+#[test]
+fn an_unreadable_room_is_listed_and_can_be_forgotten() {
+    let main = Main::with(&["lina"]);
+    let id = room_id(0xab);
+    main.event(Event::RoomsUnreadable(vec![id]));
+    let label = "unreadable room #abababab";
+    main.app.click(label);
+    main.shows(&[
+        "This room does not read back from your profile. Akiba keeps its data as it is, encrypted, and shows nothing of it.",
+    ]);
+    main.app.click("Forget this room");
+    main.shows(&[
+        "Forget this room? What is left of it on this computer is erased, its messages too.",
+    ]);
+    assert_eq!(focused(&main.app), "Keep the room");
+    main.app.click("Forget the room");
+    assert!(matches!(
+        main.commands().as_slice(),
+        [Command::ForgetRoom(room)] if *room == id
+    ));
+    main.event(Event::Erased(id));
+    main.event(Event::RoomsUnreadable(Vec::new()));
+    main.hides(label);
+}
+
+#[test]
+fn the_keyboard_reaches_rooms_and_members_once() {
+    let main = Main::with(&["lina"]);
+    let (family, _) = main.family();
+    main.in_room(family, main.people[0].id, "hi");
+    main.app.click("#family, private room, 1 new");
+    assert_eq!(focused(&main.app), "Message #family", "ready to write");
+    every_control_once(
+        &main,
+        "room",
+        &[
+            "#family, private room",
+            "lina, contact",
+            "Create a room",
+            "Add a contact",
+            "kenji, owner",
+            "lina, member",
+            "sam, member",
+            "Messages in #family",
+            "Message mode",
+            "Message #family",
+            "Bridges",
+            "About",
+        ],
+    );
+    main.app
+        .windows
+        .app
+        .window()
+        .set_size(LogicalSize::new(640.0, 480.0));
+    wait(0);
+    every_control_once(&main, "room, narrow", &["Members (3)", "Message #family"]);
+    main.app.click("Members (3)");
+    every_control_once(&main, "room, members open", &["Members (3)", "sam, member"]);
+    // Enter on a room opens it.
+    main.app.click("lina, contact, offline");
+    main.app.key(Key::Tab);
+    let mut tries = 0;
+    while focused(&main.app) != "#family, private room" {
+        main.app.key(Key::Backtab);
+        tries += 1;
+        assert!(tries < 40, "never reached the room");
+    }
+    main.app.key(Key::Return);
+    assert_eq!(focused(&main.app), "Message #family");
 }

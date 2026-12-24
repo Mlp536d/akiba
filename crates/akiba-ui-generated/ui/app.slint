@@ -1,6 +1,6 @@
 import { AboutWindow } from "about.slint";
 import { Btn } from "button.slint";
-import { ConversationScreen, SideColumn, TalkView } from "conversation.slint";
+import { ConversationScreen, CreateRoomPanel, SideColumn, TalkView } from "conversation.slint";
 import { Notice, Paragraph } from "form.slint";
 import { PhrasePanel, PhraseView } from "phrase.slint";
 import { CreateProfileScreen, UnlockScreen } from "profile.slint";
@@ -203,11 +203,20 @@ export component AppWindow inherits AkibaWindow {
                                 width: content.column;
                             }
                         }
-                        if !PhraseView.open && TalkView.open: ConversationScreen {
+                        if !PhraseView.open && TalkView.creating: Rectangle {
+                            vertical-stretch: 1;
+                            CreateRoomPanel {
+                                x: 24px;
+                                y: 16px;
+                                width: content.column;
+                            }
+                        }
+                        if !PhraseView.open && !TalkView.creating && TalkView.open: ConversationScreen {
                             vertical-stretch: 1;
                             font-size: root.default-font-size;
+                            wide: root.width >= 900px;
                         }
-                        if !PhraseView.open && !TalkView.open: Rectangle {
+                        if !PhraseView.open && !TalkView.creating && !TalkView.open: Rectangle {
                             vertical-stretch: 1;
                             Paragraph {
                                 x: 24px;

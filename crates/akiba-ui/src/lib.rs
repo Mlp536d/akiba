@@ -13,8 +13,8 @@ use akiba_proto::identity::Nick;
 use akiba_tor::problems::TorProblems;
 use akiba_tor::{BridgeConfig, BridgeKind, bridges};
 pub use akiba_ui_generated::{
-    AboutWindow, AppWindow, Asking, BridgeOption, ContactRow, MessageRow, PhraseStep, PhraseView,
-    Screen, TalkView,
+    AboutWindow, AppWindow, Asking, BridgeOption, ContactRow, MemberRow, MessageRow, PhraseStep,
+    PhraseView, RoomRow, Screen, TalkView,
 };
 use slint::{
     CloseRequestResponse, ComponentHandle, ModelRc, PlatformError, SharedString, Timer, TimerMode,
@@ -30,6 +30,7 @@ mod main_screen;
 mod password;
 mod phrase_panel;
 pub mod profile_dir;
+mod rooms;
 
 use bridge::Update;
 use flow::Request;
@@ -154,6 +155,19 @@ fn wire_main(app: &AppWindow, main: &Rc<RefCell<MainScreen>>) {
             main.refresh(&app);
         }
     });
+    let (window, opened) = (weak(), main.clone());
+    talk.on_open_room(move |index| {
+        if let Some(app) = window.upgrade() {
+            let mut main = opened.borrow_mut();
+            main.open_room_at(index);
+            main.refresh(&app);
+        }
+    });
+    talk.on_open_create(act(weak(), MainScreen::open_create));
+    talk.on_close_create(act(weak(), MainScreen::close_create));
+    talk.on_create_room(take(weak(), MainScreen::create_room));
+    talk.on_forget(act(weak(), MainScreen::forget));
+    talk.on_leave(act(weak(), MainScreen::leave));
     talk.on_toggle_mode(act(weak(), MainScreen::toggle_mode));
     let (window, submitted) = (weak(), main.clone());
     talk.on_submit(move |line| {

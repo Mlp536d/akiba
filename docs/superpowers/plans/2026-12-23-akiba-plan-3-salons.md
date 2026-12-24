@@ -956,7 +956,7 @@ proptest! { #[test] fn room_frame_decode_never_panics(..) }
 
 - **Ajout (tâche 14)** : un salon illisible apparaît dans la colonne de gauche, sans contenu, avec un texte qui dit que ses données sont gardées telles quelles (texte à fixer ici). L'oublier demande une confirmation.
 
-- [ ] **Étape 1 : tests**
+- [x] **Étape 1 : tests**
 
 ```rust
 #[test] fn rooms_are_listed_with_their_unread_count()
@@ -970,10 +970,10 @@ proptest! { #[test] fn room_frame_decode_never_panics(..) }
 #[test] fn the_keyboard_reaches_rooms_and_members_once()
 ```
 
-- [ ] **Étape 2 : lancer** `cargo test -q --locked -p akiba-ui`. Attendu : échecs.
-- [ ] **Étape 3 : implémenter**, d'après la maquette 2 (section 1) et la maquette 4.
-- [ ] **Étape 4 : vérifier** `akiba-ui`, `akiba-policy`, clippy, fmt.
-- [ ] **Étape 5 : commit** `git commit -m "feat(ui): private rooms, members and room commands"`
+- [x] **Étape 2 : lancer** `cargo test -q --locked -p akiba-ui`. Attendu : échecs.
+- [x] **Étape 3 : implémenter**, d'après la maquette 2 (section 1) et la maquette 4.
+- [x] **Étape 4 : vérifier** `akiba-ui`, `akiba-policy`, clippy, fmt.
+- [x] **Étape 5 : commit** `git commit -m "feat(ui): private rooms, members and room commands"`
 
 ### Task 19: Inviter, régler, sanctionner
 
