@@ -693,7 +693,17 @@ proptest! { #[test] fn room_frame_decode_never_panics(..) }
 - [x] **Étape 5 : ADR 0011** : un service privé pour les contacts, un par salon.
 - [x] **Étape 6 : vérifier** la crate, clippy, fmt.
 - [x] **Étape 7 : commit** `git commit -m "feat(core): one private onion service per room"`
-- [ ] **Étape 8 : `/security-review`.**
+- [x] **Étape 8 : `/security-review`.** Fait le 24/12/2026 : un défaut retenu et corrigé, et un défaut d'ordre des cartes corrigé avec lui, voir les deux derniers écarts ci-dessous.
+
+**Écarts à l'exécution (24/12/2026)**
+
+- `Room::authorized(now)` prend l'heure. `RoomBook::save(txn, room, now)` est une fonction associée. En plus : `get_mut`, `commit_bytes`, `Room::{new, stage, pending, merge_own, merge_incoming, clear_own, set_commit_budget}` et `RoomKeys::{generate, card}`. Les commits se fusionnent par `Room`, jamais sur `room.group` ; un commit en attente est enregistré avec le salon, et un commit non préparé par `stage` est refusé (`Unstaged`).
+- `client_keys()` comprend notre propre adresse, avec la clé de la sonde.
+- « Seconde arrivée » : seconde à avoir montré l'adresse ou la clé (un nouveau venu départage par date d'arrivée).
+- Changements dans `akiba-mls`, hors des fichiers listés : un seul commit en attente par époque (`MlsError::PendingCommit`) ; le membre retiré n'exige plus le contexte du certificat de son retrait (défaut de la tâche 10 : il ne pouvait jamais le vérifier) ; `Chain::restore`.
+- `.github/workflows/tor.yml` inchangé : le nouveau test réseau est déjà lancé avec les autres.
+- **Revue de sécurité : salon quitté illisible au redémarrage.** Le commit qui nous retire est fusionné sans que son chemin soit ouvert, donc sans contrôle des clés de l'arbre, contrôlées seulement à la relecture : un chemin forgé aurait rendu tout le carnet des salons illisible. L'arbre d'un salon quitté n'est plus relu (il n'a plus de cartes). Commit forgé non reproduit ; la cause l'est (`a_removed_member_keeps_its_room_until_it_is_forgotten`).
+- **Carte copiée dans le commit d'ajout.** Celui qui ajoute pouvait, dans le même commit, prendre l'adresse du nouveau venu et passer devant lui. Une carte changée passe désormais derrière les arrivants du même commit (`a_card_copied_in_the_commit_that_brings_its_owner_is_ignored`).
 
 ### Task 13: Session de salon - chaîne, commits, messages en direct
 
