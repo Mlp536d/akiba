@@ -26,7 +26,9 @@
 //!
 //! Ranks and hashes decide which branch wins, but they come from certs alone:
 //! before coming back, a member of the losing branch checks the winning one
-//! ([`Chain::check_winner`]). From its own state at the fork, it replays each
+//! ([`Chain::check_winner`]). So does a member merely behind, when the commits
+//! it missed are no longer kept: its fork is its own head. From its own state
+//! at the fork, it replays each
 //! state change the winning member sends ([`Chain::changes`]): every
 //! committer a member with the rank its cert states, every change allowed
 //! by the rules and made by its committer (a departure: asked by the leaver,
@@ -78,7 +80,7 @@ pub enum ChainError {
     /// A state that is not the one the last cert names.
     #[error("state does not match the chain")]
     BadState,
-    /// Their certs do not win against this chain.
+    /// Their certs neither win against this chain nor extend it.
     #[error("not the winning branch")]
     NotWinner,
     /// The winning branch breaks the rules of the room, or this chain does
@@ -357,15 +359,17 @@ impl Chain {
         }
     }
 
-    /// Checks `theirs`, certs a member of the winning branch sent, and
-    /// `changes`, its states after the fork ([`Chain::changes`]): see the
-    /// module documentation.
+    /// Checks `theirs`, certs of the winning branch or of one that extends
+    /// this chain, and `changes`, its states after the fork
+    /// ([`Chain::changes`]): see the module documentation.
     pub fn check_winner(
         &self,
         theirs: &[CommitCert],
         changes: &[RoomState],
     ) -> Result<Winner, ChainError> {
-        let Verdict::TakeTheirs { fork } = compare(self, theirs) else {
+        let (Verdict::TakeTheirs { fork } | Verdict::TheyAreAhead { from: fork }) =
+            compare(self, theirs)
+        else {
             return Err(ChainError::NotWinner);
         };
         let first = theirs

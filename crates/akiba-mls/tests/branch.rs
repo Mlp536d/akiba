@@ -1221,6 +1221,47 @@ fn a_winning_branch_must_follow_the_rules_of_the_room() {
     assert_eq!(taken.authority_at(fork + 1), Some(&gone.authority()));
 }
 
+/// The commits are gone (too old): a member behind comes back by an external
+/// commit, after the same checks as from a losing branch.
+#[test]
+fn a_member_behind_comes_back_without_the_commits_it_missed() {
+    let mut p = found(&["lina", "sam"]);
+    let (kenji, lina, sam) = (0, 1, 2);
+    let fork = p[sam].chain.next_epoch();
+    for i in 0..3 {
+        let topic = RoomOp::Topic(Topic::parse(&format!("round {i}")).unwrap());
+        let own = p[kenji].commit(topic, None);
+        spread(&mut p, kenji, &own, &[kenji, lina]);
+    }
+    let theirs = p[lina].chain.since(fork);
+    assert_eq!(
+        compare(&p[sam].chain, theirs),
+        Verdict::TheyAreAhead { from: fork }
+    );
+    // The states they reached are needed, and must follow the rules.
+    assert_eq!(
+        p[sam].chain.check_winner(theirs, &[]),
+        Err(ChainError::BadBranch)
+    );
+    let changes = p[lina].chain.changes(fork);
+    let winner = p[sam].chain.check_winner(theirs, &changes).unwrap();
+    assert_eq!(winner.fork(), fork);
+    assert_eq!(winner.state(), p[lina].group.state());
+
+    let info = p[lina].group.group_info(&p[lina].id).unwrap();
+    let (group, own) = RoomGroup::rejoin(&p[sam].id, card("sam"), &info, &winner).unwrap();
+    p[sam].chain.adopt(&winner).unwrap();
+    let cert = own.certify(&p[sam].id, group.room(), p[sam].chain.head());
+    p[sam]
+        .chain
+        .push(cert.clone(), &group.state().authority())
+        .unwrap();
+    p[sam].chain.set_state(group.state()).unwrap();
+    p[sam].group = group;
+    accept_rejoin(&mut p, &own, &cert, &[kenji, lina]);
+    assert_agree(&p);
+}
+
 #[test]
 fn a_member_100_commits_late_catches_up_in_order() {
     let mut p = found(&["lina", "sam"]);

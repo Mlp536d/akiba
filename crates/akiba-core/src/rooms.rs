@@ -16,14 +16,16 @@
 use std::collections::HashSet;
 use std::fmt;
 
+use akiba_messages::ephemeral::EphemeralError;
+use akiba_messages::permanent::PermanentError;
 use akiba_mls::MlsError;
-use akiba_mls::branch::{Chain, ChainError};
+use akiba_mls::branch::{Chain, ChainError, Winner};
 use akiba_mls::card::MemberCard;
 use akiba_mls::checks::Refusal;
 use akiba_mls::room::{IncomingRoomCommit, OwnRoomCommit, RoomGroup};
 use akiba_proto::chain::CommitCert;
 use akiba_proto::identity::{Identity, Nick, PublicIdentity};
-use akiba_proto::message::{RoomId, Timestamp};
+use akiba_proto::message::{MessageError, RoomId, Timestamp};
 use akiba_proto::room::{Authority, MAX_MEMBERS, RoomState};
 use akiba_store::record::Table;
 use akiba_store::store::{EncryptedStore, StoreError, StoreTxn};
@@ -59,6 +61,8 @@ const CERT: u8 = b'c';
 const STATE: u8 = b's';
 const AUTHORITY: u8 = b'a';
 const BYTES: u8 = b'b';
+/// The proposal of a departure, next to the bytes of its commit.
+const DEPARTURE: u8 = b'p';
 
 #[derive(Debug, thiserror::Error)]
 pub enum RoomError {
@@ -71,6 +75,21 @@ pub enum RoomError {
     /// The group holds a commit that is not the one staged here.
     #[error("the pending commit was not staged")]
     Unstaged,
+    /// Out of the room: left, or removed.
+    #[error("not a member of this room")]
+    NotMember,
+    /// More changes than the others accept from one member.
+    #[error("too many changes: wait a few minutes")]
+    TooFast,
+    /// A save failed: the room must be opened again from the profile.
+    #[error("the room must be opened again")]
+    Broken,
+    #[error(transparent)]
+    Message(#[from] MessageError),
+    #[error(transparent)]
+    Ephemeral(#[from] EphemeralError),
+    #[error(transparent)]
+    Log(#[from] PermanentError),
     #[error(transparent)]
     Chain(#[from] ChainError),
     #[error(transparent)]
@@ -145,6 +164,17 @@ pub struct PendingCommit {
     pub bytes: Vec<u8>,
     /// For the newcomer an Add brings in.
     pub welcome: Option<Vec<u8>>,
+    /// The leaver's proposal, for a departure: those behind need it to read
+    /// the commit.
+    pub departure: Option<Vec<u8>>,
+}
+
+/// A commit merged and not saved yet.
+struct Unsaved {
+    epoch: u64,
+    at: Timestamp,
+    bytes: Vec<u8>,
+    departure: Option<Vec<u8>>,
 }
 
 /// What a commit changes, as it was before.
@@ -169,8 +199,10 @@ pub struct Room {
     /// The members, in the order their address and access key appeared here.
     seniority: Vec<PublicIdentity>,
     pending: Option<PendingCommit>,
-    /// Commits merged since the last save: epoch, when, bytes.
-    unsaved: Vec<(u64, Timestamp, Vec<u8>)>,
+    /// Commits merged since the last save.
+    unsaved: Vec<Unsaved>,
+    /// The proposal of the departure committed in that epoch, not merged yet.
+    departure: Option<(u64, Vec<u8>)>,
     commit_budget: usize,
 }
 
@@ -234,6 +266,7 @@ impl Room {
             seniority,
             pending: None,
             unsaved: Vec::new(),
+            departure: None,
             commit_budget: COMMIT_BYTES_BUDGET,
         })
     }
@@ -318,8 +351,24 @@ impl Room {
             cert: cert.clone(),
             bytes: own.bytes,
             welcome: own.welcome,
+            departure: None,
         });
         cert
+    }
+
+    /// Keeps, with the own pending commit, the proposal of the departure it
+    /// makes: saved with its bytes once merged.
+    pub fn keep_own_departure(&mut self, proposal: Vec<u8>) {
+        if let Some(pending) = self.pending.as_mut()
+            && pending.cert.leave.is_some()
+        {
+            pending.departure = Some(proposal);
+        }
+    }
+
+    /// The same for a commit received, of `epoch`, about to be merged.
+    pub fn keep_departure(&mut self, epoch: u64, proposal: Vec<u8>) {
+        self.departure = Some((epoch, proposal));
     }
 
     /// The own commit waiting to be merged.
@@ -365,7 +414,7 @@ impl Room {
         let pending = self.pending.take().ok_or(MlsError::NoPendingCommit)?;
         // Any commit of ours renews our keys.
         self.last_renewal = now;
-        self.merged(pending.cert, pending.bytes, before, now)
+        self.merged(pending.cert, pending.bytes, pending.departure, before, now)
     }
 
     /// Applies a commit received, with its certificate, at `now`. The own
@@ -386,7 +435,69 @@ impl Room {
         let before = self.before();
         self.group.merge_incoming(commit)?;
         self.pending = None;
-        self.merged(cert, bytes, before, now)
+        let departure = self
+            .departure
+            .take()
+            .filter(|(epoch, _)| *epoch == cert.epoch && cert.leave.is_some())
+            .map(|(_, proposal)| proposal);
+        self.merged(cert, bytes, departure, before, now)
+    }
+
+    /// Takes the winning branch this member came back into: `group` and `own`
+    /// as [`RoomGroup::rejoin`] gave them, from `winner`. The pending commit of
+    /// the branch left is dropped. Returns the certificate of the return, to
+    /// send with its bytes once saved.
+    pub fn take_branch(
+        &mut self,
+        me: &Identity,
+        group: RoomGroup,
+        winner: &Winner,
+        own: OwnRoomCommit,
+        now: Timestamp,
+    ) -> Result<CommitCert, RoomError> {
+        let before = self.before();
+        let fork = winner.fork();
+        let at_fork = self
+            .chain
+            .states()
+            .iter()
+            .rev()
+            .find(|(epoch, _)| *epoch <= fork)
+            .map(|(_, state)| state.clone());
+        self.chain.adopt(winner)?;
+        let cert = own.certify(me, self.id, self.chain.head());
+        self.chain.push(cert.clone(), &group.state().authority())?;
+        self.chain.set_state(group.state())?;
+        self.group = group;
+        self.pending = None;
+        self.departure = None;
+        self.last_renewal = now;
+        self.unsaved.push(Unsaved {
+            epoch: own.epoch,
+            at: now,
+            bytes: own.bytes,
+            departure: None,
+        });
+        let known = self.departed.len();
+        self.follow(before, own.epoch, now);
+        // Only those of the room when it split were removed on the other side:
+        // the others were added on the branch left.
+        let states = self.chain.states();
+        let mut new = self.departed.split_off(known.min(self.departed.len()));
+        new.retain_mut(|gone| {
+            let was_in = at_fork
+                .as_ref()
+                .is_some_and(|s| s.role(&gone.who).is_some());
+            if let Some((epoch, _)) = states
+                .iter()
+                .find(|(epoch, s)| *epoch > fork && s.role(&gone.who).is_none())
+            {
+                gone.epoch = epoch.saturating_sub(1);
+            }
+            was_in
+        });
+        self.departed.append(&mut new);
+        Ok(cert)
     }
 
     /// Drops the own pending commit: another one took its place.
@@ -401,13 +512,19 @@ impl Room {
         &mut self,
         cert: CommitCert,
         bytes: Vec<u8>,
+        departure: Option<Vec<u8>>,
         before: Before,
         now: Timestamp,
     ) -> Result<(), RoomError> {
         let epoch = cert.epoch;
         self.chain.push(cert, &before.authority)?;
         self.chain.set_state(self.group.state())?;
-        self.unsaved.push((epoch, now, bytes));
+        self.unsaved.push(Unsaved {
+            epoch,
+            at: now,
+            bytes,
+            departure,
+        });
         // Removed ourselves, we know nothing more of the others.
         if self.group.is_member() {
             self.follow(before, epoch, now);
@@ -620,21 +737,32 @@ fn save_chain(
         old.bytes.into_iter().partition(|k| k.epoch < changed);
     for gone in replaced {
         txn.delete(Table::RoomChain, &chain_key(id, BYTES, gone.epoch))?;
+        txn.delete(Table::RoomChain, &chain_key(id, DEPARTURE, gone.epoch))?;
     }
     // Those of the certs stored before went with them, those of a branch left
     // go nowhere.
-    room.unsaved.retain(|(epoch, _, bytes)| {
+    room.unsaved.retain(|commit| {
         let of_the_chain = chain
-            .at(*epoch)
-            .is_some_and(|c| c.hash == <[u8; 32]>::from(Sha256::digest(bytes)));
-        *epoch >= changed && of_the_chain
+            .at(commit.epoch)
+            .is_some_and(|c| c.hash == <[u8; 32]>::from(Sha256::digest(&commit.bytes)));
+        commit.epoch >= changed && of_the_chain
     });
-    for (epoch, at, bytes) in &room.unsaved {
-        txn.put(Table::RoomChain, &chain_key(id, BYTES, *epoch), bytes)?;
+    for commit in &room.unsaved {
+        let epoch = commit.epoch;
+        txn.put(
+            Table::RoomChain,
+            &chain_key(id, BYTES, epoch),
+            &commit.bytes,
+        )?;
+        let mut len = commit.bytes.len();
+        if let Some(proposal) = &commit.departure {
+            txn.put(Table::RoomChain, &chain_key(id, DEPARTURE, epoch), proposal)?;
+            len += proposal.len();
+        }
         kept.push(Kept {
-            epoch: *epoch,
-            len: bytes.len() as u64,
-            at: *at,
+            epoch,
+            len: len as u64,
+            at: commit.at,
         });
     }
     kept.sort_by_key(|k| k.epoch);
@@ -651,6 +779,7 @@ fn save_chain(
             total -= entry.len;
         }
         txn.delete(Table::RoomChain, &chain_key(id, BYTES, entry.epoch))?;
+        txn.delete(Table::RoomChain, &chain_key(id, DEPARTURE, entry.epoch))?;
     }
     Ok(Stored {
         first,
@@ -710,6 +839,7 @@ fn load_room(store: &EncryptedStore, id: RoomId) -> Result<Room, RoomError> {
         seniority: record.seniority,
         pending: record.pending,
         unsaved: Vec::new(),
+        departure: None,
         commit_budget: COMMIT_BYTES_BUDGET,
     })
 }
@@ -748,6 +878,11 @@ impl RoomBook {
 
     pub fn iter(&self) -> impl Iterator<Item = &Room> {
         self.rooms.iter()
+    }
+
+    /// The rooms themselves, to open their sessions.
+    pub fn into_rooms(self) -> Vec<Room> {
+        self.rooms
     }
 
     /// Adds a room just created or joined, and saves it.
@@ -806,6 +941,16 @@ impl RoomBook {
         Ok(store.get(Table::RoomChain, &chain_key(*id, BYTES, epoch))?)
     }
 
+    /// The proposal of the departure committed in `epoch`, kept as long as
+    /// its commit.
+    pub fn departure_bytes(
+        store: &EncryptedStore,
+        id: &RoomId,
+        epoch: u64,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, RoomError> {
+        Ok(store.get(Table::RoomChain, &chain_key(*id, DEPARTURE, epoch))?)
+    }
+
     /// Forgets a room: its keys, its group and its chain. Its service must be
     /// stopped. Its messages stay. Returns whether it was a room.
     pub fn remove(&mut self, store: &EncryptedStore, id: &RoomId) -> Result<bool, RoomError> {
@@ -818,7 +963,10 @@ impl RoomBook {
                 let certs = (stored.first..stored.next).map(|e| (CERT, e));
                 let states = stored.states.iter().map(|&e| (STATE, e));
                 let authorities = stored.authorities.iter().map(|&e| (AUTHORITY, e));
-                let bytes = stored.bytes.iter().map(|k| (BYTES, k.epoch));
+                let bytes = stored
+                    .bytes
+                    .iter()
+                    .flat_map(|k| [(BYTES, k.epoch), (DEPARTURE, k.epoch)]);
                 for (kind, epoch) in certs.chain(states).chain(authorities).chain(bytes) {
                     txn.delete(Table::RoomChain, &chain_key(*id, kind, epoch))?;
                 }

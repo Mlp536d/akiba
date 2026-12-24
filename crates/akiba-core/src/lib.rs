@@ -12,6 +12,7 @@ mod link;
 pub mod outbox;
 pub mod phrase;
 pub mod room_link;
+pub mod room_session;
 pub mod rooms;
 pub mod runtime;
 pub mod session;

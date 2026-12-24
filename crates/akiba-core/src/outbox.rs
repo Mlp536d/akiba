@@ -28,9 +28,12 @@ struct Waiting {
     wall: u64,
 }
 
+/// What the messages wait for: a contact (its identity) or a room (its id).
+type Queue = [u8; 32];
+
 #[derive(Default)]
 pub struct Outbox {
-    ephemeral: HashMap<PublicIdentity, Vec<Waiting>>,
+    ephemeral: HashMap<Queue, Vec<Waiting>>,
 }
 
 /// The own messages waiting for `contact`, from the store.
@@ -88,13 +91,33 @@ impl Outbox {
         contact: &PublicIdentity,
         message: SignedMessage,
     ) -> Result<(), PermanentError> {
+        self.queue(store, clock, contact.to_bytes(), message)
+    }
+
+    /// [`Outbox::push`] for an own message of a room, until a member has it.
+    pub fn push_room(
+        &mut self,
+        store: &EncryptedStore,
+        clock: &impl Clock,
+        message: SignedMessage,
+    ) -> Result<(), PermanentError> {
+        self.queue(store, clock, message.message.room.0, message)
+    }
+
+    fn queue(
+        &mut self,
+        store: &EncryptedStore,
+        clock: &impl Clock,
+        queue: Queue,
+        message: SignedMessage,
+    ) -> Result<(), PermanentError> {
         match message.message.mode {
             MessageMode::Ephemeral => {
                 let ttl = u64::try_from(EPHEMERAL_TTL.as_millis()).unwrap_or(0);
                 let wall = message.message.sent_at.0.saturating_add(ttl);
                 // Never longer than the lifetime, even if the date is ahead.
                 let left = wall.saturating_sub(clock.wall().0).min(ttl);
-                self.ephemeral.entry(*contact).or_default().push(Waiting {
+                self.ephemeral.entry(queue).or_default().push(Waiting {
                     message,
                     mono: clock.mono().saturating_add(Duration::from_millis(left)),
                     wall,
@@ -104,12 +127,11 @@ impl Outbox {
             MessageMode::Permanent => store.update(|txn| {
                 // Our own messages: never limited.
                 append_in(txn, &message, &Quota::NONE)?;
-                let key = contact.to_bytes();
-                let record = txn.get(Table::Outbox, &key)?;
+                let record = txn.get(Table::Outbox, &queue)?;
                 let mut ids = parse_ids(record.as_ref().map(|r| r.as_slice()))?;
                 if !ids.contains(&message.message.id) {
                     ids.push(message.message.id);
-                    txn.put(Table::Outbox, &key, &encode_ids(&ids))?;
+                    txn.put(Table::Outbox, &queue, &encode_ids(&ids))?;
                 }
                 Ok(())
             }),
@@ -137,10 +159,36 @@ impl Outbox {
         limit: usize,
         permanent: bool,
     ) -> Result<Vec<SignedMessage>, PermanentError> {
+        let route = (me, contact.to_bytes(), room);
+        self.waiting(store, clock, route, skip, limit, permanent)
+    }
+
+    /// At most `limit` messages of `me` in `room` that no member has yet.
+    pub fn next_in_room(
+        &mut self,
+        store: &EncryptedStore,
+        clock: &impl Clock,
+        me: &PublicIdentity,
+        room: &RoomId,
+        limit: usize,
+    ) -> Result<Vec<SignedMessage>, PermanentError> {
+        let route = (me, room.0, room);
+        self.waiting(store, clock, route, &HashSet::new(), limit, true)
+    }
+
+    fn waiting(
+        &mut self,
+        store: &EncryptedStore,
+        clock: &impl Clock,
+        (me, queue, room): (&PublicIdentity, Queue, &RoomId),
+        skip: &HashSet<MessageKey>,
+        limit: usize,
+        permanent: bool,
+    ) -> Result<Vec<SignedMessage>, PermanentError> {
         self.purge_expired(clock);
         let mut out: Vec<SignedMessage> = self
             .ephemeral
-            .get(contact)
+            .get(&queue)
             .into_iter()
             .flatten()
             .map(|w| &w.message)
@@ -151,7 +199,7 @@ impl Outbox {
         if !permanent {
             return Ok(out);
         }
-        let record = store.get(Table::Outbox, &contact.to_bytes())?;
+        let record = store.get(Table::Outbox, &queue)?;
         for id in parse_ids(record.as_ref().map(|r| r.as_slice()))? {
             if out.len() >= limit {
                 break;
@@ -164,7 +212,7 @@ impl Outbox {
                 Some(StoredEntry::Message { message, .. }) => out.push(message),
                 // Deleted since: nothing left to send.
                 Some(StoredEntry::Deleted { .. }) | None => {
-                    self.delivered(store, contact, &key)?;
+                    self.done(store, queue, &key)?;
                 }
             }
         }
@@ -174,14 +222,18 @@ impl Outbox {
     /// Removes an ephemeral message the contact did not take; returns whether it
     /// was waiting.
     pub fn refused(&mut self, contact: &PublicIdentity, key: &MessageKey) -> bool {
-        let Some(waiting) = self.ephemeral.get_mut(contact) else {
+        self.drop_ephemeral(contact.to_bytes(), key)
+    }
+
+    fn drop_ephemeral(&mut self, queue: Queue, key: &MessageKey) -> bool {
+        let Some(waiting) = self.ephemeral.get_mut(&queue) else {
             return false;
         };
         let before = waiting.len();
         waiting.retain(|w| w.message.key() != *key);
         let removed = waiting.len() < before;
         if waiting.is_empty() {
-            self.ephemeral.remove(contact);
+            self.ephemeral.remove(&queue);
         }
         removed
     }
@@ -193,18 +245,36 @@ impl Outbox {
         contact: &PublicIdentity,
         key: &MessageKey,
     ) -> Result<bool, PermanentError> {
-        if self.refused(contact, key) {
+        self.done(store, contact.to_bytes(), key)
+    }
+
+    /// A member of `room` has the message; returns whether it was waiting.
+    pub fn delivered_in_room(
+        &mut self,
+        store: &EncryptedStore,
+        room: &RoomId,
+        key: &MessageKey,
+    ) -> Result<bool, PermanentError> {
+        self.done(store, room.0, key)
+    }
+
+    fn done(
+        &mut self,
+        store: &EncryptedStore,
+        queue: Queue,
+        key: &MessageKey,
+    ) -> Result<bool, PermanentError> {
+        if self.drop_ephemeral(queue, key) {
             return Ok(true);
         }
         // Read first: a contact may acknowledge anything, as often as it likes, and
         // each write is a commit to the disk.
-        let record = store.get(Table::Outbox, &contact.to_bytes())?;
+        let record = store.get(Table::Outbox, &queue)?;
         if !parse_ids(record.as_ref().map(|r| r.as_slice()))?.contains(&key.id) {
             return Ok(false);
         }
         store.update(|txn| {
-            let contact = contact.to_bytes();
-            let record = txn.get(Table::Outbox, &contact)?;
+            let record = txn.get(Table::Outbox, &queue)?;
             let mut ids = parse_ids(record.as_ref().map(|r| r.as_slice()))?;
             let before = ids.len();
             ids.retain(|id| *id != key.id);
@@ -212,9 +282,9 @@ impl Outbox {
                 return Ok(false);
             }
             if ids.is_empty() {
-                txn.delete(Table::Outbox, &contact)?;
+                txn.delete(Table::Outbox, &queue)?;
             } else {
-                txn.put(Table::Outbox, &contact, &encode_ids(&ids))?;
+                txn.put(Table::Outbox, &queue, &encode_ids(&ids))?;
             }
             Ok(true)
         })
@@ -227,8 +297,8 @@ impl Outbox {
         store: &EncryptedStore,
         contact: &PublicIdentity,
     ) -> Result<(), PermanentError> {
-        self.ephemeral.remove(contact);
         let key = contact.to_bytes();
+        self.ephemeral.remove(&key);
         if store.get(Table::Outbox, &key)?.is_some() {
             store.delete(Table::Outbox, &key)?;
         }
@@ -309,7 +379,7 @@ impl Outbox {
         store: &EncryptedStore,
         contact: &PublicIdentity,
     ) -> Result<bool, StoreError> {
-        Ok(!self.ephemeral.contains_key(contact)
+        Ok(!self.ephemeral.contains_key(&contact.to_bytes())
             && store.get(Table::Outbox, &contact.to_bytes())?.is_none()
             && store.get(Table::Outbox, &deletions_key(contact))?.is_none())
     }

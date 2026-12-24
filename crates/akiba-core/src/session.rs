@@ -31,11 +31,11 @@ use crate::random;
 pub const RATE_LIMIT: usize = 30;
 pub const RATE_PERIOD: Duration = Duration::from_secs(10);
 /// Frames of any kind accepted per [`RATE_PERIOD`].
-const FRAME_LIMIT: usize = 120;
+pub(crate) const FRAME_LIMIT: usize = 120;
 /// Own messages sent per [`RATE_PERIOD`], and sent but not acknowledged: half
 /// the limit, so that a stalled connection releasing two periods at once stays
 /// within it.
-const SEND_LIMIT: usize = RATE_LIMIT / 2;
+pub(crate) const SEND_LIMIT: usize = RATE_LIMIT / 2;
 /// Without an answer for this long, a message no longer holds back the others.
 const ACK_TIMEOUT: Duration = Duration::from_secs(60);
 /// Longest wait for the other side to settle the group's state.
@@ -342,21 +342,29 @@ impl From<StoreError> for SessionError {
     }
 }
 
-/// Counts events over the last [`RATE_PERIOD`].
+/// Counts events over the last [`RATE_PERIOD`], or over a period of its own.
 #[derive(Default)]
-struct Rate(VecDeque<Duration>);
+pub(crate) struct Rate(VecDeque<Duration>);
 
 impl Rate {
-    fn count(&mut self, now: Duration) -> usize {
-        while self.0.front().is_some_and(|t| *t + RATE_PERIOD <= now) {
+    pub(crate) fn count(&mut self, now: Duration) -> usize {
+        self.count_over(now, RATE_PERIOD)
+    }
+
+    pub(crate) fn count_over(&mut self, now: Duration, period: Duration) -> usize {
+        while self.0.front().is_some_and(|t| *t + period <= now) {
             self.0.pop_front();
         }
         self.0.len()
     }
 
     /// Whether one more stays within `limit`.
-    fn hit(&mut self, now: Duration, limit: usize) -> bool {
-        let within = self.count(now) < limit;
+    pub(crate) fn hit(&mut self, now: Duration, limit: usize) -> bool {
+        self.hit_over(now, limit, RATE_PERIOD)
+    }
+
+    pub(crate) fn hit_over(&mut self, now: Duration, limit: usize, period: Duration) -> bool {
+        let within = self.count_over(now, period) < limit;
         if within {
             self.0.push_back(now);
         }

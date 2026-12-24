@@ -1044,6 +1044,22 @@ impl RoomGroup {
         self.group.is_active()
     }
 
+    /// Whether a message can be sealed now: OpenMLS refuses while a departure
+    /// waits to be committed.
+    pub fn can_seal(&self) -> bool {
+        self.group.is_active() && self.group.pending_proposals().next().is_none()
+    }
+
+    /// Who the departure `proposal` is of, if it was opened in this epoch: it
+    /// cannot be opened a second time.
+    pub fn opened_departure(&self, proposal: &[u8]) -> Option<PublicIdentity> {
+        let hash = sha256(proposal);
+        self.opened_leaves
+            .iter()
+            .find(|(h, _)| *h == hash)
+            .map(|(_, who)| *who)
+    }
+
     pub fn ciphersuite(&self) -> Ciphersuite {
         self.group.ciphersuite()
     }
