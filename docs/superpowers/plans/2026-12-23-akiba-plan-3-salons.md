@@ -778,7 +778,7 @@ proptest! { #[test] fn room_frame_decode_never_panics(..) }
   - Un élément reçu n'est gardé que si : signature valide, bon salon, auteur dans `members`, `former` ou `bans`. Suppression : `by` est l'auteur, ou a un rôle dans l'état actuel, ou en a eu un à une époque de la chaîne connue ici.
   - « Ephemeral only » : un permanent daté d'après `ephemeral_since` est refusé, à l'envoi (`RoomError::EphemeralOnly`) comme à la réception.
 
-- [ ] **Étape 1 : tests**
+- [x] **Étape 1 : tests**
 
 ```rust
 #[test] fn equal_rooms_exchange_only_the_digest()
@@ -796,11 +796,22 @@ proptest! { #[test] fn room_frame_decode_never_panics(..) }
 #[test] fn ten_thousand_messages_catch_up_within_the_link_limits()
 ```
 
-- [ ] **Étape 2 : lancer** `cargo test -q --locked -p akiba-core --test catch_up`. Attendu : échec de compilation.
-- [ ] **Étape 3 : implémenter.** Limite à noter dans `docs/securite.md` : une date choisie par un auteur malveillant peut contourner « Ephemeral only ».
-- [ ] **Étape 4 : vérifier** les deux crates, clippy, fmt.
-- [ ] **Étape 5 : commit** `git commit -m "feat(core): room catch-up, history for new members and deletions"`
+- [x] **Étape 2 : lancer** `cargo test -q --locked -p akiba-core --test catch_up`. Attendu : échec de compilation.
+- [x] **Étape 3 : implémenter.** Limite à noter dans `docs/securite.md` : une date choisie par un auteur malveillant peut contourner « Ephemeral only ».
+- [x] **Étape 4 : vérifier** les deux crates, clippy, fmt.
+- [x] **Étape 5 : commit** `git commit -m "feat(core): room catch-up, history for new members and deletions"`
 - [ ] **Étape 6 : `/security-review`.**
+
+**Écarts à l'exécution (24/12/2026)**
+
+- `RoomDigest` devient `{ ephemeral_from, permanent_from, buckets }` : chacun dit depuis quand il prend les messages (arrivée, historique, effacement), l'autre ne compte ni n'envoie rien de plus ancien. `Keys` porte des `KeyEntry { key, at, held }` (éphémère, permanent ou supprimé), et la somme d'une période distingue une suppression de son message (SHA-256 de la clé et d'un octet « supprimé ») : sinon une suppression n'atteint jamais un absent qui a encore le message.
+- Interface en plus : `RoomHub::delete(env, key)`, sorties `RoomOut::Deleted(MessageKey)` et `RoomOut::ClockDiffers { who }`, erreurs `RoomError::{EphemeralOnly, CannotDelete}`. `Room` garde la date de son arrivée sur cet ordinateur (`arrived`) : la vue du membre lui-même part de la plus tardive de celle de l'état et de celle-ci, donc une horloge fausse chez celui qui invite n'ouvre pas le passé à un client honnête.
+- Résumés tenus dans `Table::Digests` pour tout le journal permanent, conversations comprises : par salon la liste des jours, par jour des paquets de 64 entrées (le magasin n'a pas de parcours par plage). Mis à jour dans `append_in` et `delete_in`, vidés au début d'un effacement.
+- Un message direct (`Live`) n'est jamais de l'historique : pour un permanent, seul « Ephemeral only » est vérifié ; un éphémère trop en avance donne `ClockDiffers`.
+- Les demandes de rattrapage attendent que la chaîne soit suivie (aucune demande de certificats, de commits ou de branche en cours) : c'est l'état qui dit qui et quoi accepter.
+- Fin des réponses : des `Keys` de moins de 4 096 entrées finissent une réponse ; des `Items` vides la finissent quand des clés n'ont pas été servies. `KeysWanted` et `ItemsWanted` comptent comme demandes chez celui qui sert ; ses propres demandes vont par 30 par 10 s.
+- Seuls les refus définitifs sont retenus (10 000 clés au plus) ; un refus qui peut changer (place, état) remet la période à explorer.
+- Changements hors des fichiers listés : `akiba-proto/src/room_link.rs` (formes ci-dessus), `akiba-store/src/record.rs` (`Table::Digests`), `akiba-messages/src/seen.rs` (`contains`), `akiba-core/src/rooms.rs`, et dans `Cargo.toml` l'optimisation des crates de crypto en profil de développement (1 500 ajouts : 21 s, puis 5 s).
 
 ## Partie D - Invitations et runtime
 

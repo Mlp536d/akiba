@@ -4,6 +4,7 @@
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
 )]
 
+pub mod catch_up;
 pub mod contacts;
 pub mod events;
 pub mod framing;

@@ -17,14 +17,19 @@
 //!   sealed bytes of the messages kept, for the room and for each author in it. A
 //!   deletion kept ahead of its message counts for the author of its target.
 //!
+//! - `Digests`: the digest of the log by day ([`crate::digest`]).
+//!
 //! Every append, deletion and erase batch is one read-modify-write transaction
-//! ([`EncryptedStore::update`]), so concurrent writers cannot lose or reuse a sequence.
+//! ([`EncryptedStore::update`]), so concurrent writers cannot lose or reuse a sequence,
+//! and the digest always counts what the log holds.
 
+use crate::digest::{self, Since};
 use akiba_proto::deletion::SignedDeletion;
 use akiba_proto::identity::PublicIdentity;
 use akiba_proto::message::{
     MessageError, MessageId, MessageKey, MessageMode, RoomId, SignedMessage, Timestamp,
 };
+use akiba_proto::room_link::{Bucket, BucketSum, KeyEntry};
 use akiba_proto::wire;
 use akiba_store::record::{self, RecordError, Table};
 use akiba_store::store::{EncryptedStore, StoreError, StoreTxn};
@@ -221,7 +226,8 @@ fn sealed(len: usize) -> Result<u64, PermanentError> {
 }
 
 /// Record reader: inside a write transaction, or plain reads on the store.
-type Read<'r> = dyn Fn(Table, &[u8]) -> Result<Option<Zeroizing<Vec<u8>>>, StoreError> + 'r;
+pub(crate) type Read<'r> =
+    dyn Fn(Table, &[u8]) -> Result<Option<Zeroizing<Vec<u8>>>, StoreError> + 'r;
 
 fn read_logs(read: &Read<'_>, room: &RoomId) -> Result<Logs, PermanentError> {
     match read(Table::RoomLogs, &room.0)? {
@@ -444,7 +450,47 @@ pub fn append_in(
         &index_value(seq, &hash),
     )?;
     charge(txn, &room, &key.author, size)?;
+    digest::add_in(txn, &room, &key, msg.message.sent_at, false)?;
     Ok(AppendOutcome::Appended(seq))
+}
+
+/// [`PermanentLog::delete_dated`] as part of a larger transaction.
+pub fn delete_in(
+    txn: &mut StoreTxn<'_>,
+    deletion: &SignedDeletion,
+    at: Timestamp,
+    quota: &Quota,
+) -> Result<bool, PermanentError> {
+    deletion
+        .verify()
+        .map_err(|_| PermanentError::InvalidDeletion)?;
+    let room = deletion.room;
+    let key = deletion.target;
+    let value = deletion_value(deletion);
+    let found = indexed_entry(&|t, k| txn.get(t, k), &room, &key)?;
+    match found {
+        Some((StoredEntry::Deleted { .. }, _)) => Ok(false),
+        Some((StoredEntry::Message { seq, message }, len)) => {
+            // The index entry stays so a replayed message is still a duplicate.
+            txn.put(Table::Messages, &message_key(&room, seq), &value)?;
+            refund(txn, &room, &message.message.author, sealed(len)?)?;
+            digest::mark_deleted_in(txn, &room, &key, message.message.sent_at)?;
+            Ok(true)
+        }
+        None => {
+            let size = sealed(value.len())?;
+            check_quota(txn, &room, &key.author, size, quota)?;
+            let seq = push_entry(txn, &room, &value)?;
+            txn.put(
+                Table::MessageIndex,
+                &index_key(&room, &key),
+                &index_value(seq, &NO_HASH),
+            )?;
+            charge(txn, &room, &key.author, size)?;
+            digest::add_in(txn, &room, &key, at, true)?;
+            Ok(true)
+        }
+    }
 }
 
 impl<'a> PermanentLog<'a> {
@@ -566,41 +612,61 @@ impl<'a> PermanentLog<'a> {
 
     /// [`PermanentLog::delete_for_everyone`], where a deletion kept ahead of its
     /// message takes space like a message of the target's author, under `quota`.
-    /// Replacing a message that is there is never refused.
+    /// Replacing a message that is there is never refused. A deletion kept ahead
+    /// is counted in the digest on the day of its own date.
     pub fn delete_with(
         &self,
         deletion: &SignedDeletion,
         quota: &Quota,
     ) -> Result<bool, PermanentError> {
-        deletion
-            .verify()
-            .map_err(|_| PermanentError::InvalidDeletion)?;
-        let room = deletion.room;
-        let key = deletion.target;
-        let value = deletion_value(deletion);
-        self.store.update(|txn| {
-            let found = indexed_entry(&|t, k| txn.get(t, k), &room, &key)?;
-            match found {
-                Some((StoredEntry::Deleted { .. }, _)) => Ok(false),
-                Some((StoredEntry::Message { seq, message }, len)) => {
-                    // The index entry stays so a replayed message is still a duplicate.
-                    txn.put(Table::Messages, &message_key(&room, seq), &value)?;
-                    refund(txn, &room, &message.message.author, sealed(len)?)?;
-                    Ok(true)
-                }
-                None => {
-                    let size = sealed(value.len())?;
-                    check_quota(txn, &room, &key.author, size, quota)?;
-                    let seq = push_entry(txn, &room, &value)?;
-                    txn.put(
-                        Table::MessageIndex,
-                        &index_key(&room, &key),
-                        &index_value(seq, &NO_HASH),
-                    )?;
-                    charge(txn, &room, &key.author, size)?;
-                    Ok(true)
-                }
-            }
+        self.delete_dated(deletion, deletion.at, quota)
+    }
+
+    /// [`PermanentLog::delete_with`], where a deletion kept ahead of its message is
+    /// counted in the digest at `at`, the date its message is said to have.
+    pub fn delete_dated(
+        &self,
+        deletion: &SignedDeletion,
+        at: Timestamp,
+        quota: &Quota,
+    ) -> Result<bool, PermanentError> {
+        self.store.update(|txn| delete_in(txn, deletion, at, quota))
+    }
+
+    /// Sealed bytes taken in `room` by all the messages kept.
+    pub fn room_usage(&self, room: &RoomId) -> Result<u64, PermanentError> {
+        read_usage(&|t, k| self.store.get(t, k), &room.0)
+    }
+
+    /// The periods of `room`'s log, counting what is dated from `since` on.
+    pub fn digest(
+        &self,
+        room: &RoomId,
+        since: Timestamp,
+    ) -> Result<Vec<(Bucket, BucketSum)>, PermanentError> {
+        digest::digest(&|t, k| self.store.get(t, k), room, since)
+    }
+
+    /// The entries of `day` (as in [`Bucket::Day`]) dated from `since` on.
+    pub fn keys(
+        &self,
+        room: &RoomId,
+        day: u64,
+        since: Timestamp,
+    ) -> Result<Vec<KeyEntry>, PermanentError> {
+        digest::keys(&|t, k| self.store.get(t, k), room, day, since)
+    }
+
+    /// Nothing dated before this is kept any more: the start of the last erase,
+    /// finished or not, as a bound for both kinds.
+    pub fn erased_since(&self, room: &RoomId) -> Result<Since, PermanentError> {
+        let at = self
+            .erased_until(room)?
+            .max(self.pending_erase(room)?)
+            .unwrap_or(Timestamp(0));
+        Ok(Since {
+            ephemeral: at,
+            permanent: at,
         })
     }
 
@@ -621,6 +687,10 @@ impl<'a> PermanentLog<'a> {
             let (target, at) = pending.unwrap_or((logs.next, now));
             if target < logs.first || target > logs.next {
                 return Err(PermanentError::Damaged);
+            }
+            if pending.is_none() {
+                // What comes during the erase is counted again from nothing.
+                digest::wipe_in(txn, room)?;
             }
             let end = target.min(logs.first.saturating_add(ERASE_BATCH));
             for seq in logs.first..end {

@@ -35,6 +35,8 @@ pub enum Table {
     Rooms = 11,
     /// Commit certificates, states, authorities and commit bytes of the rooms.
     RoomChain = 12,
+    /// Digests of the rooms' permanent messages, by day, and the keys they count.
+    Digests = 13,
     /// Space taken by permanent messages, per room and per author in a room.
     Usage = 14,
 }

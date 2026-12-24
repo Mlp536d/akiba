@@ -84,6 +84,12 @@ pub enum RoomError {
     /// A save failed: the room must be opened again from the profile.
     #[error("the room must be opened again")]
     Broken,
+    /// "Ephemeral only" is on: no permanent message.
+    #[error("this room takes only ephemeral messages")]
+    EphemeralOnly,
+    /// Not a permanent message here, or not this member's to delete.
+    #[error("this message cannot be deleted")]
+    CannotDelete,
     #[error(transparent)]
     Message(#[from] MessageError),
     #[error(transparent)]
@@ -196,6 +202,9 @@ pub struct Room {
     /// Oldest first.
     pub departed: Vec<Departed>,
     pub last_renewal: Timestamp,
+    /// When this member came in, by its own clock: nothing older is taken
+    /// without the history, whatever date the one who added it gave.
+    arrived: Timestamp,
     /// The members, in the order their address and access key appeared here.
     seniority: Vec<PublicIdentity>,
     pending: Option<PendingCommit>,
@@ -263,12 +272,18 @@ impl Room {
             status: RoomStatus::Active,
             departed: Vec::new(),
             last_renewal: now,
+            arrived: now,
             seniority,
             pending: None,
             unsaved: Vec::new(),
             departure: None,
             commit_budget: COMMIT_BYTES_BUDGET,
         })
+    }
+
+    /// When this member came in, by its own clock.
+    pub fn arrived(&self) -> Timestamp {
+        self.arrived
     }
 
     /// Lowers the bytes of commits kept for this room, in this run.
@@ -589,6 +604,7 @@ struct Record {
     status: RoomStatus,
     departed: Vec<Departed>,
     last_renewal: Timestamp,
+    arrived: Timestamp,
     seniority: Vec<PublicIdentity>,
     pending: Option<PendingCommit>,
     stored: Stored,
@@ -837,6 +853,7 @@ fn load_room(store: &EncryptedStore, id: RoomId) -> Result<Room, RoomError> {
         status: record.status,
         departed: record.departed,
         last_renewal: record.last_renewal,
+        arrived: record.arrived,
         seniority: record.seniority,
         pending: record.pending,
         unsaved: Vec::new(),
@@ -924,6 +941,7 @@ impl RoomBook {
             status: room.status,
             departed: room.departed.clone(),
             last_renewal: room.last_renewal,
+            arrived: room.arrived,
             seniority: room.seniority.clone(),
             pending: room.pending.clone(),
             stored,

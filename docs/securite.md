@@ -97,6 +97,20 @@ L'interface native (Slint, ADR 0007) supprime la surface « webview » de la ver
 - Seul le owner nomme et retire les modérateurs, règle le salon et le transmet.
 - Validations simultanées : owner, puis modérateur le plus ancien, puis plus petite empreinte.
 
+### Rattrapage d'un salon privé (plan 3)
+
+- À l'ouverture d'un lien, puis toutes les 5 min, deux membres comparent un résumé de ce qu'ils ont : par heure pour les éphémères, par jour pour les permanents. Seuls les messages manquants sont demandés : 100 au plus par demande, 32 Kio au plus par réponse, 30 demandes par 10 s. Les réponses demandées ne comptent pas dans la limite de débit du lien, les demandes si.
+- Chaque message reçu par rattrapage est vérifié avant d'être gardé : signature de l'auteur, bon salon, auteur membre, ancien membre ou banni, date dans ce que ce membre a le droit de recevoir, et réglage « Ephemeral only ». Un message modifié par le membre qui le retransmet, ou écrit par quelqu'un qui n'a jamais été dans le salon, est refusé et le lien est coupé.
+- **« History for new members »** désactivé : chacun ne sert à un nouveau venu que ce qui est daté après son arrivée, et le client du nouveau venu refuse lui-même ce qui est plus ancien que son arrivée, à l'heure de son propre ordinateur. Un membre au client modifié ne peut donc pas lui faire accepter le passé.
+- **« Ephemeral only »** : un message permanent daté après le réglage est refusé, en direct comme par rattrapage. Ceux d'avant restent et sont toujours transmis.
+- **Suppression pour tous** dans un salon : par l'auteur, ou par quelqu'un qui est ou a été owner ou modérateur du salon. Elle est signée, gardée, et atteint les absents par le rattrapage. Toute autre suppression reçue est ignorée.
+- **Effacement** : un salon effacé sur cet ordinateur ne se remplit pas de nouveau avec ce que les autres membres gardent d'avant l'effacement.
+- **Horloge** : un éphémère daté de plus de 5 min dans le futur est refusé, et l'écart est signalé. Une horloge fausse ne donne pas accès aux messages écrits avant l'arrivée.
+- **Limites assumées** :
+  - la date d'un message est choisie par son auteur : un auteur malveillant peut antidater un message permanent pour contourner « Ephemeral only ». Il ne peut le faire que pour ses propres messages ;
+  - la date d'arrivée inscrite dans le salon vient de l'horloge de celui qui invite. Si elle retarde, un nouveau venu au client modifié peut recevoir des membres honnêtes les messages écrits peu avant son arrivée, d'autant que cette horloge retarde ;
+  - comme pour une conversation, une suppression ne retire que les copies des clients non modifiés, et un membre peut garder ce qu'il a lu.
+
 ### Salons publics et lobby
 
 - Pas de chiffrement de bout en bout : n'importe qui peut entrer. Messages et opérations (sujet, rôles, bannissements) signés en Ed25519.

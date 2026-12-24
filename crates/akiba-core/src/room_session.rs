@@ -14,7 +14,9 @@
 //!   missed by the rules. One such return per [`SWITCH_PERIOD`];
 //! - a message is encrypted once and sent to everyone linked; it is kept until
 //!   one member says it has it;
-//! - a departure is asked by the leaver and committed by another member.
+//! - a departure is asked by the leaver and committed by another member;
+//! - what a member missed, and the history a newcomer may see, come by the
+//!   catch-up of [`crate::catch_up`], from any member linked.
 //!
 //! Someone removed or gone, still linked, only gets what leads to the commit
 //! that says so, and nothing from it is taken. The room is saved before any
@@ -25,8 +27,11 @@ use std::fmt;
 use std::time::Duration;
 
 use akiba_messages::clock::Clock;
-use akiba_messages::ephemeral::InsertOutcome;
-use akiba_messages::permanent::{AppendOutcome, PermanentError, PermanentLog};
+use akiba_messages::digest::{MemberView, Since};
+use akiba_messages::ephemeral::{EPHEMERAL_TTL, EphemeralError, InsertOutcome, MAX_FUTURE_SKEW};
+use akiba_messages::permanent::{
+    AppendOutcome, PermanentError, PermanentLog, Quota, StoredEntry, append_in, delete_in,
+};
 use akiba_mls::MlsError;
 use akiba_mls::branch::{Verdict, compare};
 use akiba_mls::checks::Refusal;
@@ -37,14 +42,18 @@ use akiba_mls::room_epoch::{
     Candidate, IDLE_EPOCH, OwnKind, ROOM_WINDOW, RoomAction, RoomEpochs, leave_delay, renewal_due,
 };
 use akiba_proto::chain::{CommitCert, JoinInfo, LeaveNote, state_digest};
+use akiba_proto::deletion::SignedDeletion;
 use akiba_proto::identity::PublicIdentity;
 use akiba_proto::message::{Body, MessageKey, MessageMode, SignedMessage, Timestamp};
-use akiba_proto::room::{OpRecord, RoomOp, RoomState};
-use akiba_proto::room_link::{MAX_CERTS, MAX_STATES, RoomBody};
+use akiba_proto::room::{OpRecord, Role, RoomOp, RoomState};
+use akiba_proto::room_link::{
+    Bucket, Held as Holding, KeyEntry, MAX_CERTS, MAX_STATES, RoomBody, RoomDigest, RoomItem,
+};
 use akiba_proto::wire;
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
+use crate::catch_up::{self, CatchUp, DIGEST_PERIOD, Judge};
 use crate::room_link::Access;
 use crate::rooms::{Room, RoomBook, RoomError, RoomStatus};
 use crate::session::{CloseReason, Env, FRAME_LIMIT, RATE_LIMIT, Rate, SEND_LIMIT};
@@ -73,6 +82,8 @@ const STATES_BYTES: usize = 400 * 1024;
 const MAX_QUEUED: usize = 1000;
 /// Commits opened in one epoch and kept.
 const MAX_HELD: usize = 64;
+/// Keys refused for good, remembered so they are not asked for again.
+const MAX_REFUSED: usize = 10_000;
 /// Commits, messages and departures of an epoch not reached yet.
 const MAX_EARLY_COMMITS: usize = 32;
 const MAX_EARLY_MESSAGES: usize = 64;
@@ -116,6 +127,11 @@ pub enum RoomOut {
     AccessChanged,
     /// Once per hub: no space is left for the room's permanent messages.
     StorageFull,
+    /// A permanent message was replaced by its deletion here.
+    Deleted(MessageKey),
+    /// An ephemeral message of `who` was refused: dated too far ahead of this
+    /// clock, or this one is behind.
+    ClockDiffers { who: PublicIdentity },
 }
 
 pub type Outs = Vec<RoomOut>;
@@ -159,6 +175,7 @@ struct Link {
     /// A commit claimed as merged ranks below one of the window: compare again
     /// once the window is over.
     later: Option<Duration>,
+    catch: CatchUp,
 }
 
 impl Link {
@@ -178,6 +195,7 @@ impl Link {
             again: None,
             wants_branch: false,
             later: None,
+            catch: CatchUp::new(now),
         }
     }
 
@@ -306,6 +324,8 @@ pub struct RoomHub {
     blocked_since: Option<Duration>,
     switched: Option<Duration>,
     reach: Reach,
+    /// Received items that can never be taken.
+    refused: HashSet<MessageKey>,
     started: bool,
     /// The room changed since it was last saved.
     dirty: bool,
@@ -350,6 +370,7 @@ impl RoomHub {
             blocked_since: None,
             switched: None,
             reach: Reach::default(),
+            refused: HashSet::new(),
             started: false,
             dirty: false,
             broken: false,
@@ -404,6 +425,7 @@ impl RoomHub {
             hub.links.insert(key, Link::new(who, granted, now));
             hub.send_head(&key, now, out);
             if granted == Access::Member {
+                hub.send_digest(env, &key, out)?;
                 hub.send_candidates(&key, out);
                 if let Some((epoch, request)) = &hub.leaving
                     && *epoch == hub.room.group.epoch()
@@ -473,6 +495,9 @@ impl RoomHub {
         self.ensure_in()?;
         self.call(env, |hub, env, out| {
             let wall = env.clock.wall();
+            if mode == MessageMode::Permanent && catch_up::ephemeral_only(hub.state(), wall) {
+                return Err(RoomError::EphemeralOnly);
+            }
             let message = SignedMessage::sign(env.me, hub.room.id, wall, mode, body)?;
             if mode == MessageMode::Ephemeral {
                 env.ephemeral.insert(message.clone())?;
@@ -484,6 +509,35 @@ impl RoomHub {
                 if link.access == Access::Member {
                     enqueue(link, message.clone());
                 }
+            }
+            Ok(())
+        })
+    }
+
+    /// Deletes a permanent message for everyone: one of this member's, or any
+    /// as the owner or a moderator. The others take it by catch-up.
+    pub fn delete<C: Clock + Clone>(
+        &mut self,
+        env: &mut Env<'_, C>,
+        key: MessageKey,
+    ) -> Result<Outs, RoomError> {
+        self.ensure_in()?;
+        self.call(env, |hub, env, out| {
+            let me = hub.me();
+            let staff = matches!(hub.state().role(&me), Some(Role::Owner | Role::Moderator));
+            let log = PermanentLog::new(env.store);
+            let Some(StoredEntry::Message { message, .. }) = log.get(&hub.room.id, &key)? else {
+                return Err(RoomError::CannotDelete);
+            };
+            if key.author != me && !staff {
+                return Err(RoomError::CannotDelete);
+            }
+            let deletion = SignedDeletion::sign(env.me, hub.room.id, key, env.clock.wall());
+            log.delete_dated(&deletion, message.message.sent_at, &Quota::NONE)?;
+            out.push(RoomOut::Deleted(key));
+            let linked: Vec<_> = hub.members_linked();
+            for key in linked {
+                hub.send_digest(env, &key, out)?;
             }
             Ok(())
         })
@@ -658,7 +712,8 @@ impl RoomHub {
         if granted == Access::Refused {
             return Err(Stop::Hangup(CloseReason::Refused));
         }
-        if !link.awaits(&body) && !link.frames.hit(now, FRAME_LIMIT) {
+        let answer = link.awaits(&body) || link.catch.awaits(&body);
+        if !answer && !link.frames.hit(now, FRAME_LIMIT) {
             return Err(Stop::Hangup(CloseReason::RateLimited));
         }
         let asks = matches!(
@@ -666,6 +721,8 @@ impl RoomHub {
             RoomBody::CertsWanted { .. }
                 | RoomBody::CommitsWanted { .. }
                 | RoomBody::GroupInfoWanted
+                | RoomBody::KeysWanted(_)
+                | RoomBody::ItemsWanted(_)
         );
         if asks && !link.asks.hit(now, ASK_LIMIT) {
             return Err(Stop::Hangup(CloseReason::RateLimited));
@@ -692,13 +749,12 @@ impl RoomHub {
             RoomBody::GroupInfo(info) => self.on_group_info(env, &key, &info, out)?,
             RoomBody::Live(bytes) => self.on_live(env, &key, bytes, out)?,
             RoomBody::Stored(keys) => self.on_stored(env, &keys, out)?,
-            // Catch-up comes with task 14.
-            RoomBody::Pong
-            | RoomBody::Digest(_)
-            | RoomBody::KeysWanted(_)
-            | RoomBody::Keys(_)
-            | RoomBody::ItemsWanted(_)
-            | RoomBody::Items(_) => {}
+            RoomBody::Digest(digest) => self.on_digest(env, &key, digest, out)?,
+            RoomBody::KeysWanted(buckets) => self.serve_keys(env, &key, &buckets, out)?,
+            RoomBody::Keys(entries) => self.on_keys(env, &key, entries, out)?,
+            RoomBody::ItemsWanted(keys) => self.serve_items(env, &key, &keys, out)?,
+            RoomBody::Items(items) => self.on_items(env, &key, items, out)?,
+            RoomBody::Pong => {}
             // Put together by the link, never seen here.
             RoomBody::Part { .. } => return Err(BAD),
         }
@@ -1972,9 +2028,20 @@ impl RoomHub {
         let new = match message.message.mode {
             MessageMode::Ephemeral => match env.ephemeral.insert(message.clone()) {
                 Ok(outcome) => outcome == InsertOutcome::Inserted,
-                // Dated wrong, contradictory, or no room left.
+                Err(EphemeralError::TooFarInFuture) => {
+                    out.push(RoomOut::ClockDiffers { who: sender });
+                    return Ok(());
+                }
+                // Expired, contradictory, or no room left.
                 Err(_) => return Ok(()),
             },
+            // Sealed in an epoch this member is in: never history, whatever
+            // its date. Only the setting is checked.
+            MessageMode::Permanent
+                if catch_up::ephemeral_only(self.state(), message.message.sent_at) =>
+            {
+                return Ok(());
+            }
             MessageMode::Permanent => {
                 match PermanentLog::new(env.store).append_with(&message, &env.quota) {
                     Ok(outcome) => matches!(outcome, AppendOutcome::Appended(_)),
@@ -2082,6 +2149,370 @@ impl RoomHub {
         Ok(())
     }
 
+    // Catch-up.
+
+    fn members_linked(&self) -> Vec<[u8; 32]> {
+        self.links
+            .iter()
+            .filter(|(_, l)| l.access == Access::Member)
+            .map(|(key, _)| *key)
+            .collect()
+    }
+
+    /// What this member takes: from its arrival (the later of the date it was
+    /// given and its own), all permanent ones with the history, nothing from
+    /// before an erase.
+    fn own_since<C: Clock + Clone>(&self, env: &Env<'_, C>) -> Result<Since, RoomError> {
+        let me = self.me();
+        let erased = PermanentLog::new(env.store).erased_since(&self.room.id)?;
+        let Some(view) = catch_up::view_of(self.state(), &me) else {
+            let never = Timestamp(u64::MAX);
+            return Ok(Since {
+                ephemeral: never,
+                permanent: never,
+            });
+        };
+        let view = MemberView {
+            joined_at: view.joined_at.max(self.room.arrived()),
+            history: view.history,
+        };
+        Ok(view.since().narrow(erased))
+    }
+
+    /// What the peer of `key` may receive, narrowed by what it said it takes.
+    fn peer_since(&self, key: &[u8; 32]) -> Option<Since> {
+        let link = self.links.get(key)?;
+        let since = catch_up::view_of(self.state(), &link.peer)?.since();
+        Some(link.catch.said().map_or(since, |said| since.narrow(said)))
+    }
+
+    fn judge(&self, own: Since) -> Judge<'_> {
+        Judge {
+            room: self.room.id,
+            state: self.state(),
+            chain: &self.room.chain,
+            own,
+        }
+    }
+
+    fn send_digest<C: Clock + Clone>(
+        &mut self,
+        env: &mut Env<'_, C>,
+        key: &[u8; 32],
+        out: &mut Outs,
+    ) -> Result<(), RoomError> {
+        let Some(since) = self.peer_since(key).filter(|_| self.active()) else {
+            return Ok(());
+        };
+        let own = self.own_since(env)?;
+        let digest = catch_up::digest_for(env, &self.room.id, since, own)?;
+        if let Some(link) = self.links.get_mut(key) {
+            link.catch.digest_at = env.clock.mono();
+            out.push(send(link.peer, RoomBody::Digest(digest)));
+        }
+        Ok(())
+    }
+
+    /// The next ask on the link of `key`, once the chain is followed: the
+    /// state says who and what may be taken.
+    fn ask_more(&mut self, now: Duration, key: &[u8; 32], out: &mut Outs) {
+        let following = self.links.values().any(|l| l.asked.is_some());
+        if following || !self.active() {
+            return;
+        }
+        if let Some(link) = self.links.get_mut(key)
+            && let Some(body) = link.catch.next(now)
+        {
+            out.push(send(link.peer, body));
+        }
+    }
+
+    fn on_digest<C: Clock + Clone>(
+        &mut self,
+        env: &mut Env<'_, C>,
+        key: &[u8; 32],
+        digest: RoomDigest,
+        out: &mut Outs,
+    ) -> Step {
+        if !self.active() {
+            return Ok(());
+        }
+        let own = self.own_since(env)?;
+        let ours = catch_up::digest_for(env, &self.room.id, own, own)?.buckets;
+        if let Some(link) = self.links.get_mut(key) {
+            link.catch.on_digest(digest, &ours, own);
+        }
+        self.ask_more(env.clock.mono(), key, out);
+        Ok(())
+    }
+
+    fn serve_keys<C: Clock + Clone>(
+        &mut self,
+        env: &mut Env<'_, C>,
+        key: &[u8; 32],
+        buckets: &[Bucket],
+        out: &mut Outs,
+    ) -> Step {
+        let Some(since) = self.peer_since(key).filter(|_| self.active()) else {
+            return Ok(());
+        };
+        let bodies = catch_up::keys_for(env, &self.room.id, since, buckets)?;
+        if let Some(link) = self.links.get(key) {
+            out.extend(bodies.into_iter().map(|body| send(link.peer, body)));
+        }
+        Ok(())
+    }
+
+    fn serve_items<C: Clock + Clone>(
+        &mut self,
+        env: &mut Env<'_, C>,
+        key: &[u8; 32],
+        keys: &[MessageKey],
+        out: &mut Outs,
+    ) -> Step {
+        let Some(since) = self.peer_since(key).filter(|_| self.active()) else {
+            return Ok(());
+        };
+        let bodies = catch_up::items_for(env, &self.room.id, since, keys)?;
+        if let Some(link) = self.links.get(key) {
+            out.extend(bodies.into_iter().map(|body| send(link.peer, body)));
+        }
+        Ok(())
+    }
+
+    fn on_keys<C: Clock + Clone>(
+        &mut self,
+        env: &mut Env<'_, C>,
+        key: &[u8; 32],
+        entries: Vec<KeyEntry>,
+        out: &mut Outs,
+    ) -> Step {
+        let Some(entries) = self
+            .links
+            .get_mut(key)
+            .and_then(|link| link.catch.take_keys(entries))
+        else {
+            return Ok(());
+        };
+        if !self.active() {
+            return Ok(());
+        }
+        let own = self.own_since(env)?;
+        let log = PermanentLog::new(env.store);
+        let quota = env.quota;
+        let full = quota.room.is_some_and(|limit| {
+            log.room_usage(&self.room.id)
+                .is_ok_and(|used| used >= limit)
+        });
+        let mut authors_full: HashMap<PublicIdentity, bool> = HashMap::new();
+        let (wall, skew, ttl) = (
+            env.clock.wall().0,
+            u64::try_from(MAX_FUTURE_SKEW.as_millis()).unwrap_or(0),
+            u64::try_from(EPHEMERAL_TTL.as_millis()).unwrap_or(0),
+        );
+        let mut wanted = Vec::new();
+        for entry in entries {
+            let mode = match entry.held {
+                Holding::Ephemeral => MessageMode::Ephemeral,
+                Holding::Permanent | Holding::Deleted => MessageMode::Permanent,
+            };
+            let author = entry.key.author;
+            let worth = !self.refused.contains(&entry.key)
+                && own.admits(mode, entry.at)
+                && catch_up::known(self.state(), &author);
+            if !worth {
+                continue;
+            }
+            let here = match entry.held {
+                Holding::Ephemeral => None,
+                _ => log.get(&self.room.id, &entry.key)?,
+            };
+            let want = match entry.held {
+                Holding::Ephemeral => {
+                    !env.ephemeral.knows(&entry.key)
+                        && entry.at.0.saturating_add(ttl) > wall
+                        && entry.at.0 <= wall.saturating_add(skew)
+                }
+                Holding::Permanent => {
+                    let author_full = *authors_full.entry(author).or_insert_with(|| {
+                        quota.author.is_some_and(|limit| {
+                            log.usage(&self.room.id, &author)
+                                .is_ok_and(|used| used >= limit)
+                        })
+                    });
+                    here.is_none()
+                        && !full
+                        && !author_full
+                        && !catch_up::ephemeral_only(self.state(), entry.at)
+                }
+                Holding::Deleted => !matches!(here, Some(StoredEntry::Deleted { .. })),
+            };
+            if want {
+                wanted.push(entry);
+            }
+        }
+        if let Some(link) = self.links.get_mut(key) {
+            link.catch.want(wanted);
+        }
+        self.ask_more(env.clock.mono(), key, out);
+        Ok(())
+    }
+
+    fn refuse(&mut self, key: MessageKey) {
+        if self.refused.len() >= MAX_REFUSED {
+            self.refused.clear();
+        }
+        self.refused.insert(key);
+    }
+
+    /// Items asked for: each judged, then those taken stored in one
+    /// transaction. One the relay changed closes its link.
+    fn on_items<C: Clock + Clone>(
+        &mut self,
+        env: &mut Env<'_, C>,
+        key: &[u8; 32],
+        items: Vec<RoomItem>,
+        out: &mut Outs,
+    ) -> Step {
+        let Some(taken) = self
+            .links
+            .get_mut(key)
+            .and_then(|link| link.catch.take_items(items))
+        else {
+            return Ok(());
+        };
+        if !self.active() {
+            return Ok(());
+        }
+        let own = self.own_since(env)?;
+        let log = PermanentLog::new(env.store);
+        let mut forged = false;
+        let mut permanents = Vec::new();
+        let mut deletions = Vec::new();
+        let mut again = Vec::new();
+        let mut last = Vec::new();
+        for (item, entry) in taken {
+            match item {
+                RoomItem::Message(message) => match self.judge(own).message(&message) {
+                    catch_up::Verdict::Take => match message.message.mode {
+                        MessageMode::Permanent => permanents.push(message),
+                        MessageMode::Ephemeral => match env.ephemeral.insert(message.clone()) {
+                            Ok(InsertOutcome::Inserted) => out.push(RoomOut::Deliver(message)),
+                            Ok(InsertOutcome::Duplicate) => {}
+                            Err(EphemeralError::Invalid(_) | EphemeralError::NotEphemeral) => {
+                                forged = true;
+                            }
+                            Err(EphemeralError::TooFarInFuture) => {
+                                let who = message.message.author;
+                                out.push(RoomOut::ClockDiffers { who });
+                                again.push(entry);
+                            }
+                            Err(EphemeralError::Full) => again.push(entry),
+                            Err(EphemeralError::Expired | EphemeralError::Equivocation) => {
+                                last.push(entry.key);
+                            }
+                        },
+                    },
+                    catch_up::Verdict::Refused { last: true } => last.push(entry.key),
+                    catch_up::Verdict::Refused { last: false } => again.push(entry),
+                    catch_up::Verdict::Forged => forged = true,
+                },
+                RoomItem::Deletion(deletion) => {
+                    let had = match log.get(&self.room.id, &deletion.target)? {
+                        Some(StoredEntry::Message { message, .. }) => Some(message.message.sent_at),
+                        _ => None,
+                    };
+                    let at = had.unwrap_or(entry.at);
+                    match self.judge(own).deletion(&deletion, at) {
+                        catch_up::Verdict::Take => deletions.push((deletion, at, had.is_some())),
+                        catch_up::Verdict::Refused { last: true } => last.push(entry.key),
+                        catch_up::Verdict::Refused { last: false } => again.push(entry),
+                        catch_up::Verdict::Forged => forged = true,
+                    }
+                }
+            }
+        }
+        let quota = env.quota;
+        let (appended, deleted) = env.store.update(|txn| {
+            let mut appended = Vec::new();
+            for message in permanents {
+                match append_in(txn, &message, &quota) {
+                    Ok(outcome) => appended.push((message, Ok(outcome))),
+                    Err(
+                        e @ (PermanentError::Invalid(_)
+                        | PermanentError::NotPermanent
+                        | PermanentError::Equivocation
+                        | PermanentError::QuotaReached { .. }),
+                    ) => appended.push((message, Err(e))),
+                    Err(e) => return Err(e),
+                }
+            }
+            let mut deleted = Vec::new();
+            for (deletion, at, had) in deletions {
+                match delete_in(txn, &deletion, at, &quota) {
+                    Ok(changed) => deleted.push((deletion.target, changed && had)),
+                    Err(PermanentError::QuotaReached { .. }) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok::<_, PermanentError>((appended, deleted))
+        })?;
+        for (message, outcome) in appended {
+            match outcome {
+                Ok(AppendOutcome::Appended(_)) => out.push(RoomOut::Deliver(message)),
+                Ok(AppendOutcome::Duplicate(_)) => {}
+                Err(PermanentError::Equivocation) => last.push(message.key()),
+                Err(PermanentError::QuotaReached { .. }) => {
+                    if !std::mem::replace(&mut self.full, true) {
+                        out.push(RoomOut::StorageFull);
+                    }
+                }
+                Err(_) => forged = true,
+            }
+        }
+        for (target, shown) in deleted {
+            if shown {
+                out.push(RoomOut::Deleted(target));
+            }
+        }
+        for key in last {
+            self.refuse(key);
+        }
+        if let Some(link) = self.links.get_mut(key) {
+            for entry in &again {
+                link.catch.again(entry);
+            }
+        }
+        if forged {
+            return Err(BAD);
+        }
+        self.ask_more(env.clock.mono(), key, out);
+        Ok(())
+    }
+
+    /// Unanswered asks, the periodic digest, and the asks the pace held back.
+    fn tick_catch_up<C: Clock + Clone>(
+        &mut self,
+        env: &mut Env<'_, C>,
+        out: &mut Outs,
+    ) -> Result<(), RoomError> {
+        let now = env.clock.mono();
+        for key in self.members_linked() {
+            let due = match self.links.get_mut(&key) {
+                Some(link) => {
+                    link.catch.tick(now);
+                    now >= link.catch.digest_at + DIGEST_PERIOD
+                }
+                None => continue,
+            };
+            if due {
+                self.send_digest(env, &key, out)?;
+            }
+            self.ask_more(now, &key, out);
+        }
+        Ok(())
+    }
+
     // Time.
 
     fn tick<C: Clock + Clone>(
@@ -2100,6 +2531,7 @@ impl RoomHub {
             return Ok(());
         }
         self.tick_links(now, out);
+        self.tick_catch_up(env, out)?;
         self.commit_departure(env, out)?;
         self.ask_to_leave(env, out)?;
         if self.room.status == RoomStatus::Active {

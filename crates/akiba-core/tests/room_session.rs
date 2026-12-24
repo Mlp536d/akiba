@@ -545,7 +545,7 @@ fn four_members_see_each_others_messages() {
     bench.settle();
     assert!(bench.delivered(3).contains(&key));
     assert!(bench.logged(1, &key));
-    assert!(!bench.logged(0, &key), "live only: the rest is catch-up");
+    assert!(bench.logged(0, &key), "and the others by catch-up");
 }
 
 #[test]

@@ -4,10 +4,10 @@ use akiba_proto::identity::Identity;
 use akiba_proto::message::{Body, MessageKey, MessageMode, RoomId, SignedMessage, Timestamp};
 use akiba_proto::room::{Rank, RoomName, RoomState};
 use akiba_proto::room_link::{
-    Bucket, BucketSum, MAX_BATCH, MAX_BULK_BYTES, MAX_CERTS, MAX_JOINED_BYTES, MAX_LEAVE_BYTES,
-    MAX_LIVE_BYTES, MAX_OPENING_BYTES, MAX_ROOM_FRAME_BYTES, MAX_STATES, PART_BYTES, Parts,
-    RoomBody, RoomDigest, RoomItem, RoomOpening, decode_body, decode_opening, decode_proof,
-    encode_opening, encode_proof,
+    Bucket, BucketSum, Held, KeyEntry, MAX_BATCH, MAX_BULK_BYTES, MAX_CERTS, MAX_JOINED_BYTES,
+    MAX_LEAVE_BYTES, MAX_LIVE_BYTES, MAX_OPENING_BYTES, MAX_ROOM_FRAME_BYTES, MAX_STATES,
+    PART_BYTES, Parts, RoomBody, RoomDigest, RoomItem, RoomOpening, decode_body, decode_opening,
+    decode_proof, encode_opening, encode_proof,
 };
 use akiba_proto::wire::WireError;
 use proptest::prelude::*;
@@ -87,15 +87,23 @@ fn samples() -> Vec<RoomBody> {
         RoomBody::GroupInfo(vec![8; 2000]),
         RoomBody::Live(vec![9; 1024]),
         RoomBody::Stored(vec![key]),
-        RoomBody::Digest(RoomDigest(vec![(
-            Bucket::Hour(5),
-            BucketSum {
-                count: 1,
-                sum: [1; 32],
-            },
-        )])),
+        RoomBody::Digest(RoomDigest {
+            ephemeral_from: T,
+            permanent_from: Timestamp(0),
+            buckets: vec![(
+                Bucket::Hour(5),
+                BucketSum {
+                    count: 1,
+                    sum: [1; 32],
+                },
+            )],
+        }),
         RoomBody::KeysWanted(vec![Bucket::Day(3)]),
-        RoomBody::Keys(vec![key]),
+        RoomBody::Keys(vec![KeyEntry {
+            key,
+            at: T,
+            held: Held::Deleted,
+        }]),
         RoomBody::ItemsWanted(vec![key]),
         RoomBody::Items(vec![RoomItem::Message(m), RoomItem::Deletion(deletion)]),
         RoomBody::Ping,

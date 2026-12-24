@@ -5,8 +5,11 @@
 
 use crate::clock::Clock;
 use crate::seen::{SeenCache, SeenOutcome};
-use akiba_proto::message::{MessageError, MessageKey, MessageMode, RoomId, SignedMessage};
-use std::collections::HashMap;
+use akiba_proto::message::{
+    MessageError, MessageKey, MessageMode, RoomId, SignedMessage, Timestamp,
+};
+use akiba_proto::room_link::{Bucket, BucketSum, Held, KeyEntry};
+use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
 /// Lifetime of an ephemeral message, from its sending date.
@@ -172,6 +175,51 @@ impl<C: Clock + Clone> EphemeralStore<C> {
             )
         });
         out
+    }
+
+    /// A live message.
+    pub fn get(&self, key: &MessageKey) -> Option<&SignedMessage> {
+        let e = self.entries.get(key)?;
+        let live = self.clock.mono() < e.deadline && self.clock.wall().0 < e.expiry_wall;
+        live.then_some(&e.msg)
+    }
+
+    /// Whether the message is stored, or was and is still remembered: it is not
+    /// to be taken again.
+    pub fn knows(&mut self, key: &MessageKey) -> bool {
+        self.entries.contains_key(key) || self.seen.contains(key)
+    }
+
+    /// The hours of `room`'s live messages, counting those dated from `since` on.
+    pub fn digest(&mut self, room: &RoomId, since: Timestamp) -> Vec<(Bucket, BucketSum)> {
+        let mut hours: BTreeMap<Bucket, BucketSum> = BTreeMap::new();
+        for m in self.messages(room) {
+            if m.message.sent_at >= since {
+                let bucket = Bucket::of(MessageMode::Ephemeral, m.message.sent_at);
+                hours
+                    .entry(bucket)
+                    .or_insert(BucketSum::EMPTY)
+                    .add(&m.key(), false);
+            }
+        }
+        hours.into_iter().collect()
+    }
+
+    /// The live messages of `room` in `hour` (as in [`Bucket::Hour`]), dated from
+    /// `since` on.
+    pub fn keys(&mut self, room: &RoomId, hour: u64, since: Timestamp) -> Vec<KeyEntry> {
+        self.messages(room)
+            .into_iter()
+            .filter(|m| {
+                m.message.sent_at >= since
+                    && Bucket::of(MessageMode::Ephemeral, m.message.sent_at) == Bucket::Hour(hour)
+            })
+            .map(|m| KeyEntry {
+                key: m.key(),
+                at: m.message.sent_at,
+                held: Held::Ephemeral,
+            })
+            .collect()
     }
 
     /// Time left before the message is purged, if it is still stored.

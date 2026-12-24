@@ -7,12 +7,13 @@ use std::fmt;
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::chain::{CommitCert, LeaveNote};
 use crate::deletion::SignedDeletion;
 use crate::identity::PublicIdentity;
-use crate::message::{MessageKey, SignedMessage, sig_bytes};
+use crate::message::{MessageKey, MessageMode, SignedMessage, Timestamp, sig_bytes};
 use crate::room::RoomState;
 use crate::wire::{WireError, peek_version};
 use crate::{PROTOCOL_VERSION, SESSION_VERSIONS};
@@ -66,15 +67,108 @@ pub enum Bucket {
     Day(u64),
 }
 
-/// How many messages a side has in a period, and the XOR of their keys' hashes.
+const HOUR_MS: u64 = 3_600_000;
+const DAY_MS: u64 = 24 * HOUR_MS;
+const DIGEST_DOMAIN: &[u8] = b"akiba/room/digest/v1";
+
+impl Bucket {
+    /// The period of a message of `mode` dated `at`.
+    pub fn of(mode: MessageMode, at: Timestamp) -> Bucket {
+        match mode {
+            MessageMode::Ephemeral => Bucket::Hour(at.0 / HOUR_MS),
+            MessageMode::Permanent => Bucket::Day(at.0 / DAY_MS),
+        }
+    }
+
+    /// The mode of the messages counted in it.
+    pub fn mode(&self) -> MessageMode {
+        match self {
+            Bucket::Hour(_) => MessageMode::Ephemeral,
+            Bucket::Day(_) => MessageMode::Permanent,
+        }
+    }
+
+    /// The first instant of the period, and the first after it.
+    pub fn span(&self) -> (Timestamp, Timestamp) {
+        let (n, len) = match self {
+            Bucket::Hour(n) => (*n, HOUR_MS),
+            Bucket::Day(n) => (*n, DAY_MS),
+        };
+        let start = n.saturating_mul(len);
+        (Timestamp(start), Timestamp(start.saturating_add(len)))
+    }
+}
+
+/// What one entry of a digest adds to its sum: SHA-256 of a domain, the key
+/// and whether the message was replaced by its deletion.
+pub fn entry_hash(key: &MessageKey, deleted: bool) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(DIGEST_DOMAIN);
+    hasher.update(key.author.to_bytes());
+    hasher.update(key.id.0);
+    hasher.update([u8::from(deleted)]);
+    hasher.finalize().into()
+}
+
+/// How many messages a side has in a period, and the XOR of their
+/// [`entry_hash`]es. A deletion keeps the key of its message: the count stays,
+/// the sum tells the two apart.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BucketSum {
     pub count: u32,
     pub sum: [u8; 32],
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RoomDigest(pub Vec<(Bucket, BucketSum)>);
+fn xor(sum: &mut [u8; 32], hash: &[u8; 32]) {
+    sum.iter_mut().zip(hash).for_each(|(s, h)| *s ^= h);
+}
+
+impl BucketSum {
+    pub const EMPTY: BucketSum = BucketSum {
+        count: 0,
+        sum: [0; 32],
+    };
+
+    /// Counts one more entry.
+    pub fn add(&mut self, key: &MessageKey, deleted: bool) {
+        self.count = self.count.saturating_add(1);
+        xor(&mut self.sum, &entry_hash(key, deleted));
+    }
+
+    /// The message of `key`, counted, is now its deletion.
+    pub fn mark_deleted(&mut self, key: &MessageKey) {
+        xor(&mut self.sum, &entry_hash(key, false));
+        xor(&mut self.sum, &entry_hash(key, true));
+    }
+}
+
+/// The periods a side holds, counted for the side it is sent to; and from
+/// when the sender itself takes messages, so the other counts and sends
+/// nothing older.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoomDigest {
+    pub ephemeral_from: Timestamp,
+    pub permanent_from: Timestamp,
+    pub buckets: Vec<(Bucket, BucketSum)>,
+}
+
+/// How a side holds a message it lists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Held {
+    Ephemeral,
+    Permanent,
+    /// Replaced by its deletion, or only the deletion came.
+    Deleted,
+}
+
+/// One message of a period: its key, its date (for a deletion, that of its
+/// message, as the sender knows it) and how the sender holds it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct KeyEntry {
+    pub key: MessageKey,
+    pub at: Timestamp,
+    pub held: Held,
+}
 
 /// What the catch-up of a room carries.
 // Kept unboxed: built and consumed a batch at a time.
@@ -124,7 +218,7 @@ pub enum RoomBody {
     Stored(Vec<MessageKey>),
     Digest(RoomDigest),
     KeysWanted(Vec<Bucket>),
-    Keys(Vec<MessageKey>),
+    Keys(Vec<KeyEntry>),
     ItemsWanted(Vec<MessageKey>),
     Items(Vec<RoomItem>),
     Ping,
@@ -154,7 +248,7 @@ impl fmt::Debug for RoomBody {
             RoomBody::GroupInfo(b) => write!(f, "GroupInfo({} bytes)", b.len()),
             RoomBody::Live(b) => write!(f, "Live({} bytes)", b.len()),
             RoomBody::Stored(k) => write!(f, "Stored({})", k.len()),
-            RoomBody::Digest(d) => write!(f, "Digest({})", d.0.len()),
+            RoomBody::Digest(d) => write!(f, "Digest({})", d.buckets.len()),
             RoomBody::KeysWanted(b) => write!(f, "KeysWanted({})", b.len()),
             RoomBody::Keys(k) => write!(f, "Keys({})", k.len()),
             RoomBody::ItemsWanted(k) => write!(f, "ItemsWanted({})", k.len()),
@@ -181,7 +275,7 @@ impl RoomBody {
             RoomBody::Items(i) => i.len() <= MAX_BATCH,
             RoomBody::Keys(k) => k.len() <= MAX_KEYS,
             RoomBody::KeysWanted(b) => b.len() <= MAX_BUCKETS,
-            RoomBody::Digest(d) => d.0.len() <= MAX_BUCKETS,
+            RoomBody::Digest(d) => d.buckets.len() <= MAX_BUCKETS,
             RoomBody::Part {
                 index,
                 total,
