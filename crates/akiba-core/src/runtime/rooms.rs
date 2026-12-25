@@ -1,6 +1,6 @@
-//! Private rooms: one onion service per room, links to every other member
-//! online, the session of each room, and the invitations, which travel in the
-//! conversations with the contacts.
+//! Private rooms: one onion service per room, links to six other members
+//! online (see [`crate::mesh`]), the session of each room, and the
+//! invitations, which travel in the conversations with the contacts.
 //!
 //! A room is never named in the logs, nor its members, its address or what is
 //! written in it.
@@ -17,6 +17,7 @@ use akiba_tor::AuthorizedClients;
 use super::*;
 use crate::events::{RoomMember, RoomView};
 use crate::invites::{InviteEnv, InviteError, InviteOut, may_invite};
+use crate::mesh::{self, LinkInfo, Neighbours};
 use crate::room_link::{Access, RoomAuthStep, RoomClientAuth, RoomLink, RoomServerAuth};
 use crate::room_session::{Outs, RoomHub, RoomOut};
 use crate::rooms::{FormerRoom, Room, RoomBook, RoomError, RoomKeys, RoomStatus};
@@ -56,6 +57,8 @@ pub(super) struct RoomCall {
     /// Attempts failed in a row.
     failures: usize,
     soon_until: Duration,
+    /// Not called before: it answered that it had all the links it takes.
+    not_before: Duration,
     running: Option<(u64, Task)>,
 }
 
@@ -74,8 +77,17 @@ impl RoomCall {
             None if now < self.soon_until => ROOM_SOON,
             None => ROOM_LATE,
         };
-        self.ended.map(|ended| ended + pause)
+        self.ended.map(|ended| (ended + pause).max(self.not_before))
     }
+}
+
+/// A link to a member of the room, or to someone who left it lately.
+#[derive(Clone, Copy)]
+pub(super) struct MemberLink {
+    connection: u64,
+    since: Duration,
+    /// This member called; otherwise the other one did.
+    called: bool,
 }
 
 /// One room and what runs for it.
@@ -87,8 +99,9 @@ pub(super) struct RoomRun {
     /// Addresses given a client key, taken back once they leave the room.
     keyed: HashSet<OnionAddress>,
     calls: HashMap<PublicIdentity, RoomCall>,
-    /// Linked members: the connection, and when it was linked.
-    links: HashMap<PublicIdentity, (u64, Duration)>,
+    links: HashMap<PublicIdentity, MemberLink>,
+    /// Whom to call, and which link to let go.
+    mesh: Neighbours,
 }
 
 impl RoomRun {
@@ -99,6 +112,14 @@ impl RoomRun {
     fn active(&self) -> bool {
         let room = self.hub.room();
         room.group.is_member() && matches!(room.status, RoomStatus::Active | RoomStatus::Leaving)
+    }
+
+    /// The links to members, but `except`'s: those who left are not counted.
+    fn member_links(&self, wall: Timestamp, except: &PublicIdentity) -> usize {
+        let links = self.links.keys().filter(|who| *who != except);
+        links
+            .filter(|who| self.hub.access(who, wall) == Access::Member)
+            .count()
     }
 }
 
@@ -272,6 +293,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         let id = room.id;
         let mut hub = RoomHub::open(room);
         hub.set_nick(self.local.profile.nick.clone());
+        let mesh = Neighbours::new(*crate::random::<32>(), self.now());
         self.rooms.push(RoomRun {
             hub,
             service,
@@ -279,6 +301,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
             keyed: HashSet::new(),
             calls: HashMap::new(),
             links: HashMap::new(),
+            mesh,
         });
         let now = self.now();
         if let Some(run) = self.rooms.last_mut() {
@@ -575,7 +598,10 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
                 RoomOut::Deleted(key) => self.out.push_back(Event::Deleted { room, key }),
                 RoomOut::ClockDiffers { who } => self.show_room_clock(room, who),
                 // Its Hangup follows: the calls go on to the next member.
-                RoomOut::Busy { .. } => debug!("room member called is busy"),
+                RoomOut::Busy { who } => {
+                    debug!("room member called has all its links");
+                    self.room_busy(room, who);
+                }
             }
         }
         let over = (self.run_index(&room)).is_some_and(|i| ended(self.rooms[i].hub.room().status));
@@ -654,7 +680,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         let Some(i) = self.run_index(&room) else {
             return;
         };
-        let Some((connection, _)) = self.rooms[i].links.get(&to).copied() else {
+        let Some(MemberLink { connection, .. }) = self.rooms[i].links.get(&to).copied() else {
             return;
         };
         let sent = match self.connections.get_mut(&connection) {
@@ -679,7 +705,11 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
             return;
         };
         let run = &mut self.rooms[i];
-        let Some((current, _)) = run.links.get(who).copied() else {
+        let Some(MemberLink {
+            connection: current,
+            ..
+        }) = run.links.get(who).copied()
+        else {
             return;
         };
         if connection.is_some_and(|c| c != current) {
@@ -720,35 +750,79 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
 
     // Calls and links between members.
 
-    /// The members of every room to call now, with when their turn came.
+    /// The members of every room to call now, with when their turn came: those
+    /// the mesh wants, among the members whose turn came. A link the mesh lets
+    /// go is closed here.
     pub(super) fn due_room_calls(
         &mut self,
         now: Duration,
         answering: &HashSet<(RoomId, PublicIdentity)>,
     ) -> Vec<(Option<Duration>, Due)> {
+        let wall = self.local.clock.wall();
         let mut due = Vec::new();
+        let mut closes = Vec::new();
         for run in self.rooms.iter_mut().filter(|r| r.active()) {
             let room = run.id();
+            // Members linked, ringing, or whose turn came: any other is not
+            // there for the mesh until it is.
+            let (mut members, mut ringing) = (Vec::new(), Vec::new());
+            let mut callable = HashMap::new();
             for (who, address) in run.hub.room().addresses() {
+                let key = who.to_bytes();
+                if run.links.contains_key(&who) {
+                    members.push(key);
+                    continue;
+                }
                 // An address kept for something else is not called for this room.
-                let kept_elsewhere = !run.keyed.contains(&address);
-                if kept_elsewhere
-                    || run.links.contains_key(&who)
-                    || answering.contains(&(room, who))
-                {
+                if !run.keyed.contains(&address) {
                     continue;
                 }
                 let call = run.calls.entry(who).or_insert_with(|| RoomCall::fresh(now));
-                if call.running.is_some() {
+                if call.running.is_some() || answering.contains(&(room, who)) {
+                    members.push(key);
+                    ringing.push(key);
                     continue;
                 }
                 let turn = call.turn(now);
                 if turn.is_none_or(|turn| now >= turn) {
+                    members.push(key);
+                    callable.insert(key, (turn, who, address));
+                }
+            }
+            let linked: Vec<LinkInfo> = (run.links.iter())
+                .filter(|(who, _)| run.hub.access(who, wall) == Access::Member)
+                .map(|(who, link)| LinkInfo {
+                    peer: who.to_bytes(),
+                    called: link.called,
+                    since: link.since,
+                })
+                .collect();
+            let plan = (run.mesh).plan(&members, &linked, &ringing, now, || *crate::random::<32>());
+            for key in plan.call {
+                if let Some((turn, who, address)) = callable.remove(&key) {
                     due.push((turn, Due::Room(room, who, address)));
                 }
             }
+            let closed = plan.close.and_then(|key| {
+                let mut peers = run.links.keys();
+                peers.find(|who| who.to_bytes() == key).copied()
+            });
+            closes.extend(closed.map(|who| (room, who)));
+        }
+        for (room, who) in closes {
+            debug!("room link let go for another");
+            self.room_send(room, who, &RoomBody::Close);
+            self.room_link_over(room, &who, None);
         }
         due
+    }
+
+    /// `who` has all the links it takes: called again after a pause.
+    fn room_busy(&mut self, room: RoomId, who: PublicIdentity) {
+        let now = self.now();
+        if let Some(i) = self.run_index(&room) {
+            self.rooms[i].calls.entry(who).or_default().not_before = now + ROOM_SOON;
+        }
     }
 
     pub(super) fn ringing_rooms(&self) -> usize {
@@ -967,7 +1041,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         let Some(i) = self.run_index(&room) else {
             return;
         };
-        let stale = |(_, at): &(u64, Duration)| now >= *at + STALE_SESSION;
+        let stale = |link: &MemberLink| now >= link.since + STALE_SESSION;
         if self.rooms[i].links.get(&peer).is_some_and(stale) {
             self.room_registry.release(&(room, peer));
         }
@@ -980,12 +1054,23 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         if client == peer {
             self.room_arrivals.insert((room, peer), now);
         }
+        let wall = self.local.clock.wall();
         let run = &mut self.rooms[i];
-        if let Some((old, _)) = run.links.remove(&peer) {
+        // Those who left are not counted, and never refused for it.
+        let full = run.hub.access(&peer, wall) == Access::Member
+            && !mesh::accepts(run.member_links(wall, &peer));
+        if let Some(MemberLink { connection, .. }) = run.links.remove(&peer) {
             run.hub.link_down(&peer);
-            self.connections.remove(&old);
+            self.connections.remove(&connection);
         }
-        run.links.insert(peer, (id, now));
+        let me = self.local.me();
+        let called = client == me;
+        let member_link = MemberLink {
+            connection: id,
+            since: now,
+            called,
+        };
+        run.links.insert(peer, member_link);
         let call = run.calls.entry(peer).or_default();
         call.running = None;
         call.failures = 0;
@@ -996,6 +1081,15 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
             None,
             Stage::RoomLinked(room, peer, Box::new(room_link)),
         );
+        if full {
+            // Told before the link closes: it calls another member.
+            debug!("room link refused: all links taken");
+            if called {
+                self.room_busy(room, peer);
+            }
+            let outs = self.rooms[i].hub.busy(peer);
+            return self.carry_room(room, outs);
+        }
         info!(connection = id, "room link up");
         self.hub_background(room, |hub, env| hub.link_up(env, peer, access));
         self.show_rooms();
@@ -1068,7 +1162,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         };
         let held = self.held_besides(room);
         let run = self.rooms.remove(i);
-        for (who, (connection, _)) in run.links {
+        for (who, MemberLink { connection, .. }) in run.links {
             self.connections.remove(&connection);
             self.room_registry.release(&(*room, who));
         }
