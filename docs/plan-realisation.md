@@ -51,7 +51,7 @@ Le reste est noté dans la [feuille de route](superpowers/plans/2026-12-18-akiba
 
 ## Phase 3 - Salons privés
 
-[Plan 3](superpowers/plans/2026-12-23-akiba-plan-3-salons.md), exécuté du 23 au 24/12/2026 sous Windows et fusionné dans `main` le 25/12/2026. Les jobs CI de la branche n'ont pas démarré (paiement ou plafond de dépenses GitHub) : la CI tourne pour la première fois sur `main` après la fusion, `tor.yml` aussi. Vérifié par les tests (en mémoire, et `three_runtimes_in_a_room_over_real_tor` : trois profils sur le vrai réseau Tor, phrase de salon, invitation, un message de chacun et `/kick`, en 7 min, le 24/12/2026). Pas encore essayé dans la vraie application.
+[Plan 3](superpowers/plans/2026-12-23-akiba-plan-3-salons.md), exécuté du 23 au 24/12/2026 sous Windows et fusionné dans `main` le 25/12/2026. Les jobs CI de la branche n'ont pas démarré (paiement ou plafond de dépenses GitHub, dépôt encore privé). Le dépôt est public depuis le 25/12/2026, les minutes des runners GitHub sont donc gratuites : la CI tourne pour la première fois sur `main` après la fusion, `tor.yml` aussi. Vérifié par les tests (en mémoire, et `three_runtimes_in_a_room_over_real_tor` : trois profils sur le vrai réseau Tor, phrase de salon, invitation, un message de chacun et `/kick`, en 7 min, le 24/12/2026). Pas encore essayé dans la vraie application.
 
 - [x] Avant les salons : choix de Tor au premier lancement, limite de 200 Mo par contact, « effacer la conversation », supprimer un message pour tous, pseudos trompeurs refusés
 - [x] Création, owner, `/op` et `/deop`, `/invite pseudo`, `/invite` avec phrase et confirmation des deux personnes, `/kick`, `/ban`, `/unban`, `/topic`, `/part`, `/owner`
