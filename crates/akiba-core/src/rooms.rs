@@ -50,7 +50,9 @@ const COMMIT_BYTES_BUDGET: usize = 64 * 1024 * 1024;
 /// Departed members kept: as many as a service could ever let in.
 const MAX_DEPARTED: usize = MAX_AUTHORIZED_CLIENTS - 1;
 
-const VERSION: u8 = 2;
+const VERSION: u8 = 3;
+/// Records saved before the last change of branch.
+const VERSION_2: u8 = 2;
 /// Records saved before the joins seen and the Add kept.
 const VERSION_1: u8 = 1;
 /// The list of rooms. Versions 1 and 2 have the same layout: builds of plan 4
@@ -407,6 +409,9 @@ pub struct Room {
     /// Oldest first.
     pub departed: Vec<Departed>,
     pub last_renewal: Timestamp,
+    /// When this member last came back on another branch, by its own clock:
+    /// the limit of one return per period holds across a restart.
+    pub switched_at: Option<Timestamp>,
     /// When this member came in, by its own clock: nothing older is taken
     /// without the history, whatever date the one who added it gave.
     arrived: Timestamp,
@@ -480,6 +485,7 @@ impl Room {
             status: RoomStatus::Active,
             departed: Vec::new(),
             last_renewal: now,
+            switched_at: None,
             arrived: now,
             seen_joins: Vec::new(),
             seniority,
@@ -726,6 +732,7 @@ impl Room {
         self.pending = None;
         self.departure = None;
         self.last_renewal = now;
+        self.switched_at = Some(now);
         self.unsaved.push(Unsaved {
             epoch: own.epoch,
             at: now,
@@ -852,11 +859,42 @@ struct Record {
     status: RoomStatus,
     departed: Vec<Departed>,
     last_renewal: Timestamp,
+    switched_at: Option<Timestamp>,
     arrived: Timestamp,
     seen_joins: Vec<(PublicIdentity, Timestamp)>,
     seniority: Vec<PublicIdentity>,
     pending: Option<PendingCommit>,
     stored: Stored,
+}
+
+/// The record of version 2, before the last change of branch.
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+struct RecordV2 {
+    status: RoomStatus,
+    departed: Vec<Departed>,
+    last_renewal: Timestamp,
+    arrived: Timestamp,
+    seen_joins: Vec<(PublicIdentity, Timestamp)>,
+    seniority: Vec<PublicIdentity>,
+    pending: Option<PendingCommit>,
+    stored: Stored,
+}
+
+impl From<RecordV2> for Record {
+    fn from(old: RecordV2) -> Record {
+        Record {
+            status: old.status,
+            departed: old.departed,
+            last_renewal: old.last_renewal,
+            switched_at: None,
+            arrived: old.arrived,
+            seen_joins: old.seen_joins,
+            seniority: old.seniority,
+            pending: old.pending,
+            stored: old.stored,
+        }
+    }
 }
 
 /// The record of version 1, before the joins seen and the Add kept.
@@ -878,6 +916,7 @@ impl From<RecordV1> for Record {
             status: old.status,
             departed: old.departed,
             last_renewal: old.last_renewal,
+            switched_at: None,
             arrived: old.arrived,
             seen_joins: Vec::new(),
             seniority: old.seniority,
@@ -905,16 +944,18 @@ fn parse_record(bytes: &[u8]) -> Result<(RoomKeys, Record), RoomError> {
         .split_at_checked(HEADER_LEN)
         .ok_or(RoomError::Damaged)?;
     let (&version, secrets) = header.split_first().ok_or(RoomError::Damaged)?;
-    if version != VERSION && version != VERSION_1 {
+    if ![VERSION, VERSION_2, VERSION_1].contains(&version) {
         return Err(RoomError::Damaged);
     }
     let ([service, client, probe], []) = secrets.as_chunks::<32>() else {
         return Err(RoomError::Damaged);
     };
-    let (record, rest) = if version == VERSION {
-        postcard::take_from_bytes::<Record>(body)
-    } else {
-        postcard::take_from_bytes::<RecordV1>(body).map(|(old, rest)| (old.into(), rest))
+    let (record, rest) = match version {
+        VERSION => postcard::take_from_bytes::<Record>(body),
+        VERSION_2 => {
+            postcard::take_from_bytes::<RecordV2>(body).map(|(old, rest)| (old.into(), rest))
+        }
+        _ => postcard::take_from_bytes::<RecordV1>(body).map(|(old, rest)| (old.into(), rest)),
     }
     .map_err(|_| RoomError::Damaged)?;
     let bounded = rest.is_empty()
@@ -1136,6 +1177,7 @@ fn load_room(store: &EncryptedStore, id: RoomId) -> Result<Room, RoomError> {
         status: record.status,
         departed: record.departed,
         last_renewal: record.last_renewal,
+        switched_at: record.switched_at,
         arrived: record.arrived,
         seen_joins: record.seen_joins,
         seniority: record.seniority,
@@ -1318,6 +1360,7 @@ impl RoomBook {
             status: room.status,
             departed: room.departed.clone(),
             last_renewal: room.last_renewal,
+            switched_at: room.switched_at,
             arrived: room.arrived,
             seen_joins: room.seen_joins.clone(),
             seniority: room.seniority.clone(),
@@ -1553,6 +1596,35 @@ mod tests {
         assert!(matches!(parse_record(&bytes), Err(RoomError::Damaged)));
         bytes[0] = VERSION + 1;
         assert!(matches!(parse_record(&bytes), Err(RoomError::Damaged)));
+    }
+
+    #[test]
+    fn a_record_of_version_2_still_reads() {
+        let old = || RecordV2 {
+            status: RoomStatus::Active,
+            departed: Vec::new(),
+            last_renewal: Timestamp(5),
+            arrived: Timestamp(7),
+            seen_joins: Vec::new(),
+            seniority: Vec::new(),
+            pending: None,
+            stored: Stored::default(),
+        };
+        let keys = RoomKeys::generate();
+        let current = encode_record(&keys, &Record::from(old())).unwrap();
+        let mut bytes = current[..HEADER_LEN].to_vec();
+        bytes[0] = VERSION_2;
+        bytes.extend(postcard::to_allocvec(&old()).unwrap());
+        let (_, record) = parse_record(&bytes).unwrap();
+        assert_eq!(
+            (record.last_renewal, record.arrived, record.switched_at),
+            (Timestamp(5), Timestamp(7), None)
+        );
+        // A record of the version now keeps the last change of branch.
+        let mut new = Record::from(old());
+        new.switched_at = Some(Timestamp(9));
+        let (_, read) = parse_record(&encode_record(&keys, &new).unwrap()).unwrap();
+        assert_eq!(read.switched_at, Some(Timestamp(9)));
     }
 
     #[test]

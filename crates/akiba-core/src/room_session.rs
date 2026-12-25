@@ -57,14 +57,12 @@ use zeroize::Zeroizing;
 use crate::catch_up::{self, CatchUp, DIGEST_PERIOD, Judge};
 use crate::room_link::Access;
 use crate::rooms::{PendingAdd, Room, RoomBook, RoomError, RoomStatus};
-use crate::session::{CloseReason, Env, FRAME_LIMIT, RATE_LIMIT, Rate, SEND_LIMIT};
+use crate::session::{
+    COMMIT_LIMIT, COMMIT_PERIOD, CloseReason, Env, FRAME_LIMIT, RATE_LIMIT, Rate, SEND_LIMIT,
+};
 
 /// At most one change of branch per room in this time.
 pub const SWITCH_PERIOD: Duration = Duration::from_secs(10 * 60);
-/// Commits of one member accepted on a link, and made by this one, per
-/// [`COMMIT_PERIOD`].
-const COMMIT_LIMIT: usize = 20;
-const COMMIT_PERIOD: Duration = Duration::from_secs(10 * 60);
 /// Requests answered on a link per rate period: each can cost a lot.
 const ASK_LIMIT: usize = 60;
 /// Without an answer for this long, a request is forgotten.
@@ -333,7 +331,8 @@ pub struct RoomHub {
     renewed_at: Option<Duration>,
     epoch_since: Duration,
     blocked_since: Option<Duration>,
-    switched: Option<Duration>,
+    /// No change of branch before this.
+    switch_from: Duration,
     reach: Reach,
     /// Received items that can never be taken.
     refused: HashSet<MessageKey>,
@@ -381,7 +380,7 @@ impl RoomHub {
             renewed_at: None,
             epoch_since: Duration::ZERO,
             blocked_since: None,
-            switched: None,
+            switch_from: Duration::ZERO,
             reach: Reach::default(),
             refused: HashSet::new(),
             started: false,
@@ -646,14 +645,26 @@ impl RoomHub {
         Ok(out)
     }
 
-    /// Once: the commit left pending by the last run goes back into the window.
+    /// Once: the commit left pending by the last run goes back into the window,
+    /// and the last change of branch still counts.
     fn start<C: Clock + Clone>(&mut self, env: &Env<'_, C>) {
         if std::mem::replace(&mut self.started, true) {
             return;
         }
-        let now = env.clock.mono();
+        let (now, wall) = (env.clock.mono(), env.clock.wall());
         self.epoch_since = now;
-        self.reach = self.reach_now(env.clock.wall());
+        self.reach = self.reach_now(wall);
+        // The last return, before the restart, counts. A clock set back since
+        // waits the whole period.
+        if let Some(at) = self.room.switched_at {
+            let ago = Duration::from_millis(wall.0.saturating_sub(at.0));
+            let left = if wall < at {
+                SWITCH_PERIOD
+            } else {
+                SWITCH_PERIOD.saturating_sub(ago)
+            };
+            self.switch_from = now + left;
+        }
         let me = self.me();
         let unchanged = state_digest(self.state());
         if let Some(pending) = self.room.pending() {
@@ -1014,7 +1025,7 @@ impl RoomHub {
     }
 
     fn may_switch(&self, now: Duration) -> bool {
-        self.switched.is_none_or(|t| now >= t + SWITCH_PERIOD)
+        now >= self.switch_from
     }
 
     /// The states follow the certs already; the group info is asked for only if
@@ -2052,7 +2063,7 @@ impl RoomHub {
             .room
             .take_branch(env.me, group, &winner, own, env.clock.wall())?;
         self.dirty = true;
-        self.switched = Some(now);
+        self.switch_from = now + SWITCH_PERIOD;
         self.unconfirmed = Some(cert.epoch);
         self.new_epoch(now);
         again.extend(self.own.take());

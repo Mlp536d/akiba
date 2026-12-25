@@ -660,6 +660,107 @@ async fn two_halves_of_a_room_meet_again() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_kick_on_the_losing_side_holds_after_the_halves_meet() {
+    let (net, mut nodes, room) = den(&["lina", "noor", "sam"]).await;
+    let ids: Vec<PublicIdentity> = nodes.iter().map(Node::me).collect();
+    let (kenji, lina, noor, sam) = (ids[0], ids[1], ids[2], ids[3]);
+    nodes[0]
+        .send(Command::ChangeRoom {
+            room,
+            op: RoomOp::Op(noor),
+        })
+        .await;
+    for node in nodes.iter_mut() {
+        node.room(room, "noor moderator", |r| r.moderators.contains(&noor))
+            .await;
+    }
+    // kenji and lina on one side, noor and sam on the other.
+    let mut homes = Vec::new();
+    for node in nodes {
+        homes.push(node.quit().await);
+    }
+    let apart = |net: &MemNetwork, homes: &[Home], apart: bool| {
+        for a in 0..2 {
+            for b in 2..4 {
+                net.set_apart(&homes[a].transport, &homes[b].transport, apart);
+            }
+        }
+    };
+    apart(&net, &homes, true);
+    let mut nodes: Vec<Node> = homes.into_iter().map(Home::start).collect();
+    nodes[0].linked(room, &[lina]).await;
+    nodes[1].linked(room, &[kenji]).await;
+    nodes[2].linked(room, &[sam]).await;
+    nodes[3].linked(room, &[noor]).await;
+
+    // The moderator removes sam on one side; the owner renews on the other,
+    // whose branch wins.
+    nodes[2]
+        .send(Command::ChangeRoom {
+            room,
+            op: RoomOp::Kick(sam),
+        })
+        .await;
+    nodes[3]
+        .room(room, "sam told", |r| {
+            matches!(r.status, RoomStatus::Removed { .. })
+        })
+        .await;
+    nodes[0].send(Command::SetNick(nick("kenjib"))).await;
+    nodes[1]
+        .room(room, "kenji renewed", |r| {
+            r.members
+                .iter()
+                .any(|m| m.identity == kenji && m.nick == nick("kenjib"))
+        })
+        .await;
+    let first = "from-the-winning-half";
+    let second = "from-the-losing-half";
+    nodes[1].say_in(room, MessageMode::Permanent, first).await;
+    nodes[0].message_in(room, first).await;
+    nodes[2].say_in(room, MessageMode::Permanent, second).await;
+
+    let mut homes = Vec::new();
+    for node in nodes {
+        homes.push(node.quit().await);
+    }
+    apart(&net, &homes, false);
+    let mut nodes: Vec<Node> = homes.into_iter().map(Home::start).collect();
+    for (i, wanted) in [(0, second), (1, second), (2, first)] {
+        nodes[i].message_in(room, wanted).await;
+    }
+    for node in nodes.iter_mut().take(3) {
+        let others: Vec<_> = [kenji, lina, noor]
+            .into_iter()
+            .filter(|o| *o != node.me())
+            .collect();
+        node.linked(room, &others).await;
+        node.room(room, "sam out", |r| {
+            r.members.len() == 3 && r.members.iter().all(|m| m.identity != sam)
+        })
+        .await;
+    }
+    nodes[2]
+        .room(room, "the owner's new name", |r| {
+            r.members
+                .iter()
+                .any(|m| m.identity == kenji && m.nick == nick("kenjib"))
+        })
+        .await;
+    // Some time after, sam is still out everywhere.
+    days(1).await;
+    for node in nodes.iter_mut() {
+        node.within(s(60), |_| None::<()>).await;
+    }
+    let view = nodes[3].room(room, "sam", |_| true).await;
+    assert!(matches!(view.status, RoomStatus::Removed { .. }));
+    for node in nodes.iter_mut().take(3) {
+        let view = node.room(room, "still three", |_| true).await;
+        assert!(view.members.iter().all(|m| m.identity != sam));
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_contact_and_co_member_removed_as_contact_stays_in_the_room() {
     let (_net, nodes, room) = den(&["lina"]).await;
     let [mut kenji, mut lina] = <[Node; 2]>::try_from(nodes).ok().unwrap();

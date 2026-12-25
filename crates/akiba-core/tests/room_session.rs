@@ -718,6 +718,55 @@ fn a_split_room_heals_and_the_kick_stands() {
 }
 
 #[test]
+fn the_switch_limit_survives_a_restart() {
+    let mut bench = Bench::with(&["lina", "noor", "sam", "yuki"]);
+    let (kenji, lina, noor, sam, yuki) = (0, 1, 2, 3, 4);
+    let switches = |bench: &Bench| {
+        bench.nodes[noor]
+            .events
+            .iter()
+            .filter(|e| matches!(e, RoomOut::BranchChanged))
+            .count()
+    };
+    let split = |bench: &mut Bench, one: &[usize], other: &[usize]| {
+        for &a in one {
+            for &b in other {
+                bench.cut(a, b);
+            }
+        }
+    };
+    // A first split: noor's half loses, and noor alone meets the other.
+    split(&mut bench, &[kenji, lina, yuki], &[noor, sam]);
+    bench.call(kenji, |hub, env| hub.request(env, topic("one"), None));
+    bench.call(noor, |hub, env| hub.renew(env));
+    bench.settle();
+    bench.isolate(sam);
+    bench.link_all(&[kenji, lina, noor, yuki]);
+    bench.settle();
+    assert_eq!(switches(&bench), 1);
+    bench.assert_agree(&[kenji, lina, noor, yuki]);
+
+    // At once a second one, and noor closes the app on the losing side.
+    split(&mut bench, &[kenji, yuki], &[noor, lina]);
+    bench.call(kenji, |hub, env| hub.request(env, topic("two"), None));
+    bench.call(noor, |hub, env| hub.renew(env));
+    bench.settle();
+    bench.restart(noor);
+    bench.link(noor, kenji);
+    bench.settle();
+    assert_eq!(switches(&bench), 1, "a second return within the period");
+    assert_eq!(bench.topic(noor), "one");
+
+    bench.pass(minutes(8));
+    bench.settle();
+    assert_eq!(switches(&bench), 2);
+    assert_eq!(bench.topic(noor), "two");
+    bench.link_all(&[kenji, lina, noor, yuki]);
+    bench.settle();
+    bench.assert_agree(&[kenji, lina, noor, yuki]);
+}
+
+#[test]
 fn a_member_removed_on_the_winning_branch_learns_it_from_the_losing_one() {
     let mut bench = Bench::with(&["lina", "noor", "sam"]);
     let (kenji, lina, noor, sam) = (0, 1, 2, 3);
