@@ -146,7 +146,8 @@ L'interface native (Slint, ADR 0007) supprime la surface « webview » de la ver
 ### Relais dans un salon privé (plan 4)
 
 - **Relais** : chaque membre se lie à 6 autres (12 au plus) et relaie les octets MLS reçus, sans les changer, une fois le message ouvert, signé par son auteur, auteur membre et non banni. Rien n'est relayé à un ancien membre, ni à un nouveau venu ce qui date d'avant son arrivée. Un non-membre ne reçoit jamais rien ([ADR 0015](decisions/0015-mesh-des-salons-prives.md)).
-- **Limites** : 30 messages par auteur et par 10 s relayés au plus ; par liaison, 300 messages et 600 trames par 10 s, sinon elle est coupée ; file de 1 000 relais, en mémoire seulement.
+- **Limites** : 30 messages par auteur et par 10 s relayés au plus ; 500 éphémères par auteur et par salon gardés au plus ; par liaison, 300 messages et 600 trames par 10 s, sinon elle est coupée ; une fausse signature la coupe aussi ; file de 1 000 relais, en mémoire seulement.
+- **Voisins choisis** : un membre plein de liaisons entrantes en ferme une à chaque quart d'heure, et une liaison qu'il appelle passe avant les entrantes : des membres complices ne peuvent pas l'isoler entre eux.
 - **Ce qu'un voisin apprend** : de quelle liaison vient chaque message, donc qui relaie quoi parmi ses voisins, et les heures de présence de ses voisins. Rien de plus que ce qu'un membre voit déjà.
 - **Limites assumées** : un voisin peut retenir un message sans être vu, jusqu'au prochain résumé (5 min) ou à la prochaine rotation (15 min) ; un membre qui inonde atteint ses voisins directs, et plus loin seulement par rattrapage.
 
