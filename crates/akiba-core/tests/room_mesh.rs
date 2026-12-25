@@ -10,22 +10,26 @@ use akiba_core::events::{
     Command, Event, ExchangeId, ExchangeOutcome, MessageView, PhraseText, RoomView, Target,
 };
 use akiba_core::framing::{read_frame, write_frame};
-use akiba_core::room_link::RoomClientAuth;
+use akiba_core::mesh::{AUTHOR_LIMIT, ROTATE_PERIOD};
+use akiba_core::room_link::{RoomClientAuth, RoomLink};
 use akiba_core::rooms::{RoomBook, RoomKeys, RoomStatus};
 use akiba_core::runtime::{Runtime, RuntimeHandle};
 use akiba_messages::clock::Clock;
 use akiba_mls::room::RoomGroup;
 use akiba_proto::identity::{Identity, Nick, PublicIdentity};
+use akiba_proto::message::SignedMessage;
 use akiba_proto::message::{Body, MessageKey, MessageMode, RoomId, Timestamp};
 use akiba_proto::room::{Role, RoomName, RoomOp};
 use akiba_proto::room_link::RoomBody;
 use akiba_proto::session::RoomInviteId;
+use akiba_proto::wire;
 use akiba_store::kdf::KdfParams;
 use akiba_store::profile::Profile;
 use akiba_store::store::EncryptedStore;
 use akiba_tor::mem::{MemNetwork, MemTransport};
 use akiba_tor::{ClientAuthSecret, ConnectError, IsolationToken, OnionAddress, Transport};
 use tempfile::TempDir;
+use tokio::io::DuplexStream;
 use tokio::time::Instant;
 
 const FAST: KdfParams = KdfParams {
@@ -501,15 +505,14 @@ fn room_service(home: &Home, room: RoomId) -> OnionAddress {
     book.get(&room).unwrap().keys.service.address()
 }
 
-/// `me` links to `called` at `address`, then reads whatever comes until the
-/// task is aborted, counting the messages.
-async fn hold_link(
+/// `me` links to `called` at `address`, proven both ways.
+async fn link_as(
     net: &MemNetwork,
     me: &Identity,
     keys: &RoomKeys,
     called: PublicIdentity,
     address: OnionAddress,
-) -> (tokio::task::JoinHandle<()>, Arc<AtomicUsize>) {
+) -> (DuplexStream, RoomLink) {
     let transport = net.transport();
     transport
         .set_client_key(&address, Some(&keys.client))
@@ -522,7 +525,20 @@ async fn hold_link(
     let proof = auth.on_frame(me, &offer).unwrap().send.unwrap();
     write_frame(&mut stream, &proof).await.unwrap();
     let theirs = read_frame(&mut stream).await.unwrap();
-    let mut link = auth.on_frame(me, &theirs).unwrap().link.unwrap();
+    let link = auth.on_frame(me, &theirs).unwrap().link.unwrap();
+    (stream, link)
+}
+
+/// `me` links to `called` at `address`, then reads whatever comes until the
+/// task is aborted, counting the messages.
+async fn hold_link(
+    net: &MemNetwork,
+    me: &Identity,
+    keys: &RoomKeys,
+    called: PublicIdentity,
+    address: OnionAddress,
+) -> (tokio::task::JoinHandle<()>, Arc<AtomicUsize>) {
+    let (mut stream, mut link) = link_as(net, me, keys, called, address).await;
     let lives = Arc::new(AtomicUsize::new(0));
     let counted = lives.clone();
     let task = tokio::spawn(async move {
@@ -731,4 +747,337 @@ async fn an_outsider_never_sees_the_room() {
         .await;
     assert!(matches!(refused, Err(ConnectError::AuthRequired)));
     drop(kenji);
+}
+
+// Catch-up, history and commits across the mesh (task 8).
+
+/// Whether `node` reads `words` in `room` within `time`.
+async fn reads_within(node: &mut Node, room: RoomId, words: &str, time: Duration) -> bool {
+    tokio::time::timeout(time, node.message_in(room, words))
+        .await
+        .is_ok()
+}
+
+/// Whether `node` has read `words` in `room` once `time` has passed.
+async fn has_read(node: &mut Node, room: RoomId, words: &str, time: Duration) -> bool {
+    let read = node
+        .within(time, |e| match e {
+            Event::Message(view) => (view.room == room && text(&view.body) == words).then_some(()),
+            _ => None,
+        })
+        .await;
+    !read.is_empty()
+}
+
+/// Every pair of one transport in `a` and one in `b` set apart, or back.
+fn set_groups_apart(net: &MemNetwork, a: &[MemTransport], b: &[MemTransport], apart: bool) {
+    for x in a {
+        for y in b {
+            net.set_apart(x, y, apart);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_absent_member_catches_up_from_neighbours_never_linked_to_the_author() {
+    let (net, mut nodes, room) = room_of(&NAMES).await;
+    tokio::time::sleep(s(120)).await;
+    // sam goes away; lina writes, and the two never reach each other again.
+    let sam = nodes.remove(3).quit().await;
+    net.set_apart(&sam.transport, &nodes[1].home.transport, true);
+    let lina = nodes[1].me();
+    nodes[1]
+        .say_in(room, MessageMode::Ephemeral, "too old for sam")
+        .await;
+    tokio::time::advance(s(13 * 3600)).await;
+    tokio::time::sleep(s(5)).await;
+    nodes[1]
+        .say_in(room, MessageMode::Permanent, "kept for sam")
+        .await;
+    nodes[1]
+        .say_in(room, MessageMode::Ephemeral, "still fresh for sam")
+        .await;
+    tokio::time::sleep(s(60)).await;
+    tokio::time::advance(s(3600)).await;
+    tokio::time::sleep(s(5)).await;
+
+    let mut sam = sam.start();
+    assert!(
+        reads_within(&mut sam, room, "kept for sam", s(300)).await,
+        "permanent message not caught up"
+    );
+    assert!(
+        reads_within(&mut sam, room, "still fresh for sam", s(60)).await,
+        "ephemeral message of less than 12 h not caught up"
+    );
+    let links = linked_to(&mut sam, room).await;
+    assert!(
+        !links.is_empty() && !links.contains(&lina),
+        "links: {links:?}"
+    );
+    assert!(
+        !has_read(&mut sam, room, "too old for sam", s(300)).await,
+        "an ephemeral message of more than 12 h came back"
+    );
+    drop(nodes);
+}
+
+#[tokio::test(start_paused = true)]
+async fn history_for_a_newcomer_comes_through_the_mesh_and_only_if_allowed() {
+    let (net, mut nodes, room) = room_with(&NAMES, 10).await;
+    // lina writes before ash and pia come in, and never reaches either.
+    for late in 10..12 {
+        net.set_apart(&nodes[1].home.transport, &nodes[late].home.transport, true);
+    }
+    let lina = nodes[1].me();
+    nodes[1]
+        .say_in(room, MessageMode::Permanent, "written before them")
+        .await;
+    nodes[1]
+        .say_in(room, MessageMode::Ephemeral, "said before them")
+        .await;
+    tokio::time::sleep(s(60)).await;
+    // ash comes in without the history, pia with it.
+    enter(&mut nodes, 10, room).await;
+    let history = RoomOp::History(true);
+    nodes[0]
+        .send(Command::ChangeRoom { room, op: history })
+        .await;
+    for node in &mut nodes[..11] {
+        node.room(room, "history on", |r| r.settings.history).await;
+    }
+    enter(&mut nodes, 11, room).await;
+
+    assert!(
+        reads_within(&mut nodes[11], room, "written before them", s(600)).await,
+        "pia has no history"
+    );
+    for late in &mut nodes[10..12] {
+        let links = linked_to(late, room).await;
+        assert!(
+            !links.is_empty() && !links.contains(&lina),
+            "links: {links:?}"
+        );
+        assert!(
+            !has_read(late, room, "said before them", Duration::ZERO).await,
+            "an ephemeral message as history"
+        );
+    }
+    assert!(
+        !has_read(&mut nodes[10], room, "written before them", s(600)).await,
+        "ash came in without the history and read it"
+    );
+    assert!(!has_read(&mut nodes[11], room, "said before them", Duration::ZERO).await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_kick_reaches_every_member_and_the_kicked_one_only_learns_it() {
+    let (net, mut nodes, room) = room_of(&NAMES).await;
+    tokio::time::sleep(s(120)).await;
+    // tao is back, and never reaches kenji again: the kick comes through others.
+    let tao = nodes.remove(8).quit().await;
+    net.set_apart(&tao.transport, &nodes[0].home.transport, true);
+    let mut tao = tao.start();
+    tokio::time::sleep(s(120)).await;
+    let (me_kenji, me_tao) = (nodes[0].me(), tao.me());
+    let links = linked_to(&mut tao, room).await;
+    assert!(
+        !links.is_empty() && !links.contains(&me_kenji),
+        "links: {links:?}"
+    );
+
+    nodes[0]
+        .send(Command::ChangeRoom {
+            room,
+            op: RoomOp::Kick(me_tao),
+        })
+        .await;
+    for node in &mut nodes {
+        let kicked = node.room(room, "tao kicked", |r| without(r, me_tao));
+        assert!(tokio::time::timeout(s(120), kicked).await.is_ok());
+    }
+    let removed = RoomStatus::Removed {
+        by: Some(me_kenji),
+        banned: false,
+    };
+    let told = tao.room(room, "told", |r| r.status == removed);
+    assert!(
+        tokio::time::timeout(s(120), told).await.is_ok(),
+        "tao not told"
+    );
+
+    // Nothing written after reaches tao.
+    let mode = MessageMode::Permanent;
+    nodes[0].say_in(room, mode, "after tao").await;
+    let neighbour = (1..nodes.len())
+        .find(|i| links.contains(&nodes[*i].me()))
+        .unwrap();
+    nodes[neighbour].say_in(room, mode, "tao gone").await;
+    for words in ["after tao", "tao gone"] {
+        assert!(reads_within(&mut nodes[2], room, words, s(30)).await || neighbour == 2);
+    }
+    assert!(!has_read(&mut tao, room, "after tao", s(600)).await);
+    assert!(!has_read(&mut tao, room, "tao gone", Duration::ZERO).await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_full_groups_of_six_become_one_room_after_a_few_rotations() {
+    let (net, mut nodes, room) = room_of(&NAMES).await;
+    tokio::time::sleep(s(120)).await;
+    // The last six go, and come back unable to reach the first six.
+    let mut homes = Vec::new();
+    for node in nodes.split_off(6) {
+        homes.push(node.quit().await);
+    }
+    let first: Vec<MemTransport> = nodes.iter().map(|n| n.home.transport.clone()).collect();
+    let second: Vec<MemTransport> = homes.iter().map(|h| h.transport.clone()).collect();
+    set_groups_apart(&net, &first, &second, true);
+    let mut others: Vec<Node> = homes.into_iter().map(Home::start).collect();
+    tokio::time::sleep(s(180)).await;
+    let (a, b): (Vec<PublicIdentity>, Vec<PublicIdentity>) = (
+        nodes.iter().map(Node::me).collect(),
+        others.iter().map(Node::me).collect(),
+    );
+    for (group, mine) in [(&mut nodes, &a), (&mut others, &b)] {
+        for node in group.iter_mut() {
+            let links = linked_to(node, room).await;
+            assert_eq!(links.len(), 5, "a group of six is all linked: {links:?}");
+            assert!(links.iter().all(|l| mine.contains(l)), "across the cut");
+        }
+    }
+    let mode = MessageMode::Permanent;
+    nodes[0].say_in(room, mode, "from the first six").await;
+    others[0].say_in(room, mode, "from the second six").await;
+    tokio::time::sleep(s(60)).await;
+    for node in &mut others {
+        assert!(!has_read(node, room, "from the first six", Duration::ZERO).await);
+    }
+
+    // Back together: within a few rotations, each group reads the other.
+    set_groups_apart(&net, &first, &second, false);
+    let deadline = Instant::now() + 4 * ROTATE_PERIOD;
+    for (i, node) in others.iter_mut().enumerate() {
+        let read = node.message_in(room, "from the first six");
+        let read = tokio::time::timeout_at(deadline, read).await;
+        assert!(read.is_ok(), "member {i} of the second six apart");
+    }
+    for (i, node) in nodes.iter_mut().enumerate() {
+        let read = node.message_in(room, "from the second six");
+        let read = tokio::time::timeout_at(deadline, read).await;
+        assert!(read.is_ok(), "member {i} of the first six apart");
+    }
+    nodes.extend(others);
+    talk_and_wait(&mut nodes, 0, room, "one room again", s(30)).await;
+    talk_and_wait(&mut nodes, 11, room, "from the other side", s(30)).await;
+
+    // The rotations go on: links change, and each member keeps six or more.
+    let mut before = Vec::new();
+    for node in &mut nodes {
+        before.push(linked_to(node, room).await);
+    }
+    tokio::time::sleep(2 * ROTATE_PERIOD).await;
+    let mut changed = 0;
+    for (i, node) in nodes.iter_mut().enumerate() {
+        let six = node.room(room, "six links", |r| {
+            r.members
+                .iter()
+                .filter(|m| m.online && m.identity != r.me)
+                .count()
+                >= 6
+        });
+        assert!(tokio::time::timeout(s(60), six).await.is_ok(), "member {i}");
+        let now = linked_to(node, room).await;
+        changed += usize::from(before[i].iter().any(|l| !now.contains(l)));
+    }
+    assert!(changed > 0, "no link rotated");
+}
+
+/// The member closed at `home` writes `count` messages of its own in `room`,
+/// sealed for it, to each of `called` straight over raw links, other ones to
+/// each: `per_second` on each link, past what its own runtime would send. The
+/// last one to the `k`th is `flood {k} {count - 1}`. Whatever comes back is
+/// read and dropped.
+async fn flood(
+    net: &MemNetwork,
+    home: &Home,
+    room: RoomId,
+    called: &[PublicIdentity],
+    count: usize,
+    per_second: usize,
+) -> Vec<tokio::task::JoinHandle<()>> {
+    let (store, profile) = Profile::unlock(home.dir.path(), PASSWORD).unwrap();
+    let mut book = RoomBook::load(&store).unwrap();
+    let den = book.get_mut(&room).unwrap();
+    let me = &profile.identity;
+    let links = called.len();
+    // In turn, so that each one sees the generations of the sender in order.
+    let mut sealed: Vec<Vec<RoomBody>> = vec![Vec::new(); links];
+    for (i, body) in (0..count * links)
+        .map(|i| {
+            let body = Body::Text(format!("flood {} {}", i % links, i / links));
+            let at = home.clock.wall();
+            let message = SignedMessage::sign(me, room, at, MessageMode::Ephemeral, body);
+            let message = message.unwrap();
+            let bytes = den.group.seal(me, &wire::encode(&message)).unwrap();
+            RoomBody::Live {
+                key: message.key(),
+                bytes,
+            }
+        })
+        .enumerate()
+    {
+        sealed[i % links].push(body);
+    }
+    let mut tasks = Vec::new();
+    let addresses = den.addresses();
+    for (k, who) in called.iter().enumerate() {
+        let Some((_, address)) = addresses.iter().copied().find(|(w, _)| w == who) else {
+            panic!("no address");
+        };
+        let who = *who;
+        let (stream, mut link) = link_as(net, me, &den.keys, who, address).await;
+        let (mut reader, mut writer) = tokio::io::split(stream);
+        tasks.push(tokio::spawn(async move {
+            while read_frame(&mut reader).await.is_ok() {}
+        }));
+        let bodies = std::mem::take(&mut sealed[k]);
+        tasks.push(tokio::spawn(async move {
+            for batch in bodies.chunks(per_second) {
+                for body in batch {
+                    for frame in link.seal(body).unwrap() {
+                        if write_frame(&mut writer, &frame).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+                tokio::time::sleep(s(1)).await;
+            }
+        }));
+    }
+    tasks
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_flooding_member_does_not_delay_the_others() {
+    let (net, mut nodes, room) = room_of(&NAMES).await;
+    tokio::time::sleep(s(120)).await;
+    // orin, past its runtime, writes to two members eight times what an author
+    // may on each link, other messages to each, for 10 s: under what a link
+    // takes, past what may be relayed.
+    let orin = nodes.remove(5).quit().await;
+    let to: Vec<PublicIdentity> = nodes[1..3].iter().map(Node::me).collect();
+    let per_second = 8 * AUTHOR_LIMIT / 10;
+    let count = 10 * per_second;
+    let tasks = flood(&net, &orin, room, &to, count, per_second).await;
+    tokio::time::sleep(s(2)).await;
+    talk_and_wait(&mut nodes, 3, room, "heard over the flood", s(30)).await;
+    talk_and_wait(&mut nodes, 1, room, "from one flooded", s(30)).await;
+    // Its messages reached the two it called, every one.
+    for (k, node) in nodes[1..3].iter_mut().enumerate() {
+        let last = format!("flood {k} {}", count - 1);
+        assert!(reads_within(node, room, &last, s(30)).await, "{last}");
+    }
+    for task in tasks {
+        task.abort();
+    }
 }
