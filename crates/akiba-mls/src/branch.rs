@@ -550,19 +550,14 @@ fn key(branch: &[CommitCert], authority: &Authority) -> (Rank, [u8; 32]) {
 /// Whether `theirs`, the chain a member got from the join info that brings it
 /// back into a room, continues `former`, what it kept of that room: their
 /// certs follow it, or part from it and win (it had lost with a branch).
-/// Past the end of `former` with a gap their certs do not cover, the owner
-/// must be the one it knew last: a successor named in the gap is not seen.
+/// Past the end of `former` with a gap their certs do not cover, nothing
+/// signed links the two: anyone who knew the room could have made it, and
+/// it is refused.
 pub fn continues(former: &Chain, theirs: &Chain) -> bool {
-    match compare(former, &theirs.certs) {
-        Verdict::Same | Verdict::TheyAreAhead { .. } | Verdict::TakeTheirs { .. } => true,
-        Verdict::Unrelated if theirs.start > former.next_epoch() => {
-            let last = former.next_epoch().saturating_sub(1);
-            let known = former.authority_at(last).map(|a| a.owner);
-            let first = theirs.authorities.first().map(|(_, a)| a.owner);
-            known.is_some() && known == first
-        }
-        _ => false,
-    }
+    matches!(
+        compare(former, &theirs.certs),
+        Verdict::Same | Verdict::TheyAreAhead { .. } | Verdict::TakeTheirs { .. }
+    )
 }
 
 /// Compares `mine` with `theirs`, certs another member sent from some epoch
