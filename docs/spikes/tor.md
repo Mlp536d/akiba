@@ -163,7 +163,7 @@ Avant lyrebird (19/12/2026), ce qui était écrit et vérifié sans lui :
 | Amorçage par Snowflake | **vérifié** : `bootstrap_through_snowflake` passe, 33 s compilation comprise, dossier de données neuf (2 ponts) |
 | Destinations hors Tor de Snowflake | **mesuré** le 25/12/2026 (voir plus bas) ; d'après les lignes du 24/12/2026 : le courtier `https://1098762253.rsc.cdn77.org/` avec les façades `app.datapacket.com` et `www.datapacket.com`, 8 serveurs STUN (`stun.epygi.com`, `stun.uls.co.za`, `stun.voipgate.com`, `stun.mixvoip.com`, `stun.telnyx.com`, `stun.hot-chilli.net`, `stun.fitauto.ru`, `stun.m-online.net`, tous sur le port 3478), puis les pairs WebRTC donnés par le courtier. Les adresses des lignes (`192.0.2.3`, `192.0.2.4`) ne sont pas jointes : ce sont des adresses de documentation |
 | obfs4 ne joint que les adresses des ponts | **vérifié** le 25/12/2026 : les 7 adresses des ponts, rien d'autre, aucune requête DNS |
-| Console ouverte par lyrebird sous Windows | **oui** avant le correctif (25/12/2026, application en mode release) : arti 0.49 lance lyrebird sans `CREATE_NO_WINDOW` (`tor-ptmgr`, `ipc.rs`). Les tests ne la montrent pas : ils tournent dans une console, dont lyrebird hérite. **Corrigé** le 25/12/2026 : Akiba lance lui-même lyrebird avec `CREATE_NO_WINDOW` et le donne à arti comme transport non géré (`crates/akiba-tor/src/lyrebird.rs`, voir l'ADR 0002). Reste à le constater dans l'application en mode release |
+| Console ouverte par lyrebird sous Windows | **oui** avant le correctif (25/12/2026, application en mode release) : arti 0.49 lance lyrebird sans `CREATE_NO_WINDOW` (`tor-ptmgr`, `ipc.rs`). Les tests ne la montrent pas : ils tournent dans une console, dont lyrebird hérite. **Corrigé** le 25/12/2026 : Akiba lance lui-même lyrebird avec `CREATE_NO_WINDOW` et le donne à arti comme transport non géré (`crates/akiba-tor/src/lyrebird.rs`, voir l'ADR 0002). **Constaté** le 25/12/2026 par le porteur, application en mode release : aucune fenêtre pendant les passages obfs4 et Snowflake |
 
 **Dans l'app (23/12/2026)** : `crates/akiba-tor/src/bridges.rs`, testé avec un faux lyrebird qui parle à arti comme le vrai (`src/arti.rs`). Restent à faire avec le vrai : les deux tests ignorés de `crates/akiba-tor/tests/bridges.rs`, les destinations, et sous Windows vérifier que lyrebird n'ouvre pas de console (arti le lance sans l'interdire).
 
@@ -179,6 +179,13 @@ Pour finir l'étape : la capture des connexions, dans un PowerShell administrate
 - **obfs4** : Akiba ne parle qu'à lyrebird, en local. lyrebird joint exactement les 7 adresses des ponts intégrés. Aucune requête DNS.
 - **Snowflake** : Akiba ne parle qu'à lyrebird, en local. lyrebird joint le courtier par le CDN (`185.93.2.196:443`), 7 serveurs STUN (port 3478) et 18 pairs WebRTC en UDP, dont un qui porte presque tout le trafic. lyrebird charge `dnsapi.dll` et demande au résolveur DNS du système `app.datapacket.com`, `www.datapacket.com` et les 8 noms des serveurs STUN : le fournisseur d'accès voit ces noms, comme avec Tor Browser. Deux processus lyrebird se sont suivis pendant ce passage, à 17 s d'écart (cause non élucidée : relance par arti ou nouveau choix à l'écran).
 - Limite : le passage sans pont n'a pas couvert l'échange d'une phrase ni les messages ; la capture du spike (23/12/2026) couvrait l'hébergement et les échanges.
+
+**Capture après le correctif** (25/12/2026, 17:20 à 17:22, `scripts/capture-app.ps1 -Passes obfs4,snowflake`, application en mode release, lyrebird lancé par Akiba, 60 589 paquets ; le trafic des autres applications, absent de `conns.csv`, est écarté) :
+
+- **Aucune fenêtre noire** (vu par le porteur).
+- **obfs4** : Akiba ne parle qu'en boucle locale, à son relais et à lyrebird ; aucun point UDP, aucun module de résolution de noms. Un seul processus lyrebird. Il joint 4 des 7 ponts intégrés (passage d'une minute), rien d'autre.
+- **Snowflake** : même chose pour Akiba. Un seul processus lyrebird : les deux processus à 17 s d'écart du matin ne se reproduisent pas. lyrebird joint le courtier par le CDN (`185.93.2.196:443`), des serveurs STUN (ports 3478 et 3479) et des pairs WebRTC en UDP, dont un qui porte presque tout le trafic, et demande comme avant au résolveur DNS du système les noms des façades et des serveurs STUN.
+- Dans les deux profils, le consensus est téléchargé par les ponts ; avec Snowflake, le service onion démarre.
 
 ## Étape 5 - Aucune fuite
 
