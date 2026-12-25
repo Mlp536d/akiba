@@ -169,7 +169,7 @@ Avant lyrebird (19/12/2026), ce qui était écrit et vérifié sans lui :
 
 **Dans l'app (24/12/2026)** : les 9 lignes sont dans `bridges::builtin()`, et les deux tests ignorés passent avec le vrai lyrebird. Un choix de ponts intégrés n'est gardé dans le profil que par sa sorte : une mise à jour d'Akiba apporte les nouvelles lignes.
 
-Pour finir l'étape : la capture des connexions pendant les deux tests, dans un PowerShell administrateur. `watch-conns.ps1` prend maintenant `-Names` pour surveiller le binaire de test (`bridges-*`) et `lyrebird`. Attendu : pour obfs4, aucune adresse distante en dehors des 7 adresses des ponts ; pour Snowflake, seulement le CDN du courtier, les serveurs STUN et des pairs WebRTC.
+Pour finir l'étape : la capture des connexions, dans un PowerShell administrateur. Depuis le 25/12/2026, `scripts/capture-app.ps1` la fait sur la vraie application, en trois passages avec des profils neufs (direct à deux profils, puis ponts obfs4 et Snowflake intégrés), et refait au passage la capture complète de l'étape 5. `watch-conns.ps1` prend maintenant `-Names` pour surveiller le binaire de test (`bridges-*`) et `lyrebird`. Attendu : pour obfs4, aucune adresse distante en dehors des 7 adresses des ponts ; pour Snowflake, seulement le CDN du courtier, les serveurs STUN et des pairs WebRTC.
 
 ## Étape 5 - Aucune fuite
 

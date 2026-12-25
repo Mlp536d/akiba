@@ -44,7 +44,7 @@ Plan 0 exécuté le 19/12/2026, sous Windows seulement. Ce qui reste est repris 
 - [x] Service onion privé avec « restricted discovery », autorisations des contacts
 - [x] Conversations privées entre deux contacts (MLS à 2), éphémères ou permanentes
 - [x] Premiers écrans : profil, déverrouillage, Tor, contacts, conversations
-- [ ] **Ponts** : ponts collés et ponts intégrés (7 obfs4 et 2 Snowflake du Tor Expert Bundle 16.0.4, aucun WebTunnel). Les deux tests ignorés de `crates/akiba-tor/tests/bridges.rs` passent avec lyrebird 0.10.0 (24/12/2026). Reste la capture des connexions pendant l'amorçage
+- [ ] **Ponts** : ponts collés et ponts intégrés (7 obfs4 et 2 Snowflake du Tor Expert Bundle 16.0.4, aucun WebTunnel). Les deux tests ignorés de `crates/akiba-tor/tests/bridges.rs` passent avec lyrebird 0.10.0 (24/12/2026). Reste la capture des connexions pendant l'amorçage, avec `scripts/capture-app.ps1` (prêt le 25/12/2026)
 - [ ] **Linux et macOS** : code compilé et testé par la CI, tests sur le vrai réseau Tor (`tor.yml`) verts sur les 3 OS le 25/12/2026. Reste : l'interface n'y a jamais été vue
 
 Le reste est noté dans la [feuille de route](superpowers/plans/2026-12-18-akiba-feuille-de-route.md) (« Contraintes reportées du plan 2 »).
