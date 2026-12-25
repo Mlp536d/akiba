@@ -19,7 +19,7 @@ Plan 0 exécuté le 19/12/2026, sous Windows seulement. Ce qui reste est repris 
   - [ ] la même chose sous macOS et Linux ;
   - [x] « restricted discovery » : fonctionnement et nombre maximal de clés autorisées (365 avec 3 points d'introduction, plafond retenu de 150) ;
   - [x] vanguards (mode « lite » fixé dans la configuration) ;
-  - [x] ponts avec lyrebird : amorçage par obfs4 et Snowflake vérifié le 24/12/2026 (lyrebird 0.10.0), connexions capturées dans l'application le 25/12/2026 ; reste à confirmer l'absence de console ouverte par lyrebird ;
+  - [x] ponts avec lyrebird : amorçage par obfs4 et Snowflake vérifié le 24/12/2026 (lyrebird 0.10.0), connexions capturées dans l'application le 25/12/2026 ; reste à corriger la console noire que lyrebird ouvre sous Windows ;
   - [x] latence, débit, fiabilité au démarrage et aux redémarrages, 100 connexions onion simultanées tenues ;
   - [x] capture réseau complète par pktmon (23/12/2026) : aucune requête DNS, uniquement des relais Tor ; refaite sur l'application le 25/12/2026, même résultat (un seul profil, sans échange de contact) ;
   - [x] `tor-interface` évalué et écarté : trait maison.
@@ -44,7 +44,7 @@ Plan 0 exécuté le 19/12/2026, sous Windows seulement. Ce qui reste est repris 
 - [x] Service onion privé avec « restricted discovery », autorisations des contacts
 - [x] Conversations privées entre deux contacts (MLS à 2), éphémères ou permanentes
 - [x] Premiers écrans : profil, déverrouillage, Tor, contacts, conversations
-- [ ] **Ponts** : ponts collés et ponts intégrés (7 obfs4 et 2 Snowflake du Tor Expert Bundle 16.0.4, aucun WebTunnel). Les deux tests ignorés de `crates/akiba-tor/tests/bridges.rs` passent avec lyrebird 0.10.0 (24/12/2026). Connexions capturées dans l'application le 25/12/2026 (`scripts/capture-app.ps1`) : obfs4 ne joint que les 7 ponts, Snowflake seulement le courtier, les serveurs STUN et des pairs WebRTC. Reste à confirmer l'absence de console ouverte par lyrebird
+- [ ] **Ponts** : ponts collés et ponts intégrés (7 obfs4 et 2 Snowflake du Tor Expert Bundle 16.0.4, aucun WebTunnel). Les deux tests ignorés de `crates/akiba-tor/tests/bridges.rs` passent avec lyrebird 0.10.0 (24/12/2026). Connexions capturées dans l'application le 25/12/2026 (`scripts/capture-app.ps1`) : obfs4 ne joint que les 7 ponts, Snowflake seulement le courtier, les serveurs STUN et des pairs WebRTC. Reste à corriger : sous Windows, une console noire s'ouvre (vu par le porteur le 25/12/2026), car arti lance lyrebird sans l'option qui la cache
 - [ ] **Linux et macOS** : code compilé et testé par la CI, tests sur le vrai réseau Tor (`tor.yml`) verts sur les 3 OS le 25/12/2026. Reste : l'interface n'y a jamais été vue
 
 Le reste est noté dans la [feuille de route](superpowers/plans/2026-12-18-akiba-feuille-de-route.md) (« Contraintes reportées du plan 2 »).

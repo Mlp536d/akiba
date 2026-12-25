@@ -163,7 +163,7 @@ Avant lyrebird (19/12/2026), ce qui était écrit et vérifié sans lui :
 | Amorçage par Snowflake | **vérifié** : `bootstrap_through_snowflake` passe, 33 s compilation comprise, dossier de données neuf (2 ponts) |
 | Destinations hors Tor de Snowflake | **mesuré** le 25/12/2026 (voir plus bas) ; d'après les lignes du 24/12/2026 : le courtier `https://1098762253.rsc.cdn77.org/` avec les façades `app.datapacket.com` et `www.datapacket.com`, 8 serveurs STUN (`stun.epygi.com`, `stun.uls.co.za`, `stun.voipgate.com`, `stun.mixvoip.com`, `stun.telnyx.com`, `stun.hot-chilli.net`, `stun.fitauto.ru`, `stun.m-online.net`, tous sur le port 3478), puis les pairs WebRTC donnés par le courtier. Les adresses des lignes (`192.0.2.3`, `192.0.2.4`) ne sont pas jointes : ce sont des adresses de documentation |
 | obfs4 ne joint que les adresses des ponts | **vérifié** le 25/12/2026 : les 7 adresses des ponts, rien d'autre, aucune requête DNS |
-| Console ouverte par lyrebird sous Windows | à confirmer par le porteur (capture du 25/12/2026) |
+| Console ouverte par lyrebird sous Windows | **oui** (25/12/2026, application en mode release) : arti 0.49 lance lyrebird sans `CREATE_NO_WINDOW` (`tor-ptmgr`, `ipc.rs`). Les tests ne la montrent pas : ils tournent dans une console, dont lyrebird hérite. À corriger |
 
 **Dans l'app (23/12/2026)** : `crates/akiba-tor/src/bridges.rs`, testé avec un faux lyrebird qui parle à arti comme le vrai (`src/arti.rs`). Restent à faire avec le vrai : les deux tests ignorés de `crates/akiba-tor/tests/bridges.rs`, les destinations, et sous Windows vérifier que lyrebird n'ouvre pas de console (arti le lance sans l'interdire).
 
