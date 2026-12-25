@@ -85,7 +85,10 @@ fn samples() -> Vec<RoomBody> {
         },
         RoomBody::GroupInfoWanted,
         RoomBody::GroupInfo(vec![8; 2000]),
-        RoomBody::Live(vec![9; 1024]),
+        RoomBody::Live {
+            key,
+            bytes: vec![9; 1024],
+        },
         RoomBody::Stored(vec![key]),
         RoomBody::Digest(RoomDigest {
             ephemeral_from: T,
@@ -109,6 +112,7 @@ fn samples() -> Vec<RoomBody> {
         RoomBody::Ping,
         RoomBody::Pong,
         RoomBody::Close,
+        RoomBody::Busy,
     ]
 }
 
@@ -168,8 +172,24 @@ fn an_opening_of_version_2_is_refused_but_says_who_it_claims() {
 fn a_debug_form_shows_no_content() {
     let body = RoomBody::Items(vec![RoomItem::Message(message("secret plans"))]);
     assert!(!format!("{body:?}").contains("secret"));
-    let body = RoomBody::Live(vec![65; 20]);
-    assert!(!format!("{body:?}").contains("65"));
+    let key = message("x").key();
+    let body = RoomBody::Live {
+        key,
+        bytes: vec![65; 20],
+    };
+    let shown = format!("{body:?}");
+    assert!(!shown.contains("65"));
+    // Nor whose message it is.
+    assert!(!shown.contains(&format!("{:?}", key.author)));
+    assert!(!shown.contains(&format!("{:?}", key.id)));
+}
+
+#[test]
+fn busy_comes_after_every_other_body() {
+    // Tags already in use keep their place: Ping 17, Part 20, then Busy.
+    let version = u8::try_from(akiba_proto::PROTOCOL_VERSION).unwrap();
+    assert_eq!(frame(&RoomBody::Ping), [version, 17]);
+    assert_eq!(frame(&RoomBody::Busy), [version, 21]);
 }
 
 #[test]
@@ -215,7 +235,10 @@ fn lists_and_blobs_are_bounded() {
         RoomBody::Stored(vec![key; MAX_BATCH + 1]),
         RoomBody::ItemsWanted(vec![key; MAX_BATCH + 1]),
         RoomBody::Items(vec![RoomItem::Message(message("x")); MAX_BATCH + 1]),
-        RoomBody::Live(vec![0; MAX_LIVE_BYTES + 1]),
+        RoomBody::Live {
+            key,
+            bytes: vec![0; MAX_LIVE_BYTES + 1],
+        },
         RoomBody::Leave {
             proposal: vec![0; MAX_LEAVE_BYTES + 1],
             note: LeaveNote([0; 64]),
@@ -353,7 +376,7 @@ proptest! {
     /// Random changes to a real body are refused or decode to something that
     /// encodes again.
     #[test]
-    fn a_damaged_body_never_panics(which in 0usize..20, at in any::<prop::sample::Index>(), bit in 0u8..8) {
+    fn a_damaged_body_never_panics(which in 0usize..21, at in any::<prop::sample::Index>(), bit in 0u8..8) {
         let body = samples().swap_remove(which);
         let mut bytes = frame(&body);
         let i = at.index(bytes.len());

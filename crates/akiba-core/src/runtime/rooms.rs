@@ -574,6 +574,8 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
                 }
                 RoomOut::Deleted(key) => self.out.push_back(Event::Deleted { room, key }),
                 RoomOut::ClockDiffers { who } => self.show_room_clock(room, who),
+                // Its Hangup follows: the calls go on to the next member.
+                RoomOut::Busy { .. } => debug!("room member called is busy"),
             }
         }
         let over = (self.run_index(&room)).is_some_and(|i| ended(self.rooms[i].hub.room().status));

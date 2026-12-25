@@ -1,12 +1,13 @@
 //! Room link frames: any input either decodes or is refused, never panics, and
 //! what decodes encodes back to the same value. The input is also fed to the
 //! assembly of bodies sent in parts, both as frames and as their pieces, and
-//! to the reading of who an opening of any version says it is.
+//! to the reading of who an opening of any version says it is. A message
+//! decoded keeps within its bound, with the key it is relayed under.
 #![no_main]
 
 use akiba_proto::PROTOCOL_VERSION;
 use akiba_proto::room_link::{
-    Parts, RoomBody, RoomOpening, claimed_opening_identity, decode_body, decode_opening,
+    MAX_LIVE_BYTES, Parts, RoomBody, RoomOpening, claimed_opening_identity, decode_body, decode_opening,
     decode_proof, encode_opening, encode_proof,
 };
 use libfuzzer_sys::fuzz_target;
@@ -24,6 +25,9 @@ fuzz_target!(|data: &[u8]| {
     if let Ok(body) = decode_body(data)
         && !matches!(body, RoomBody::Part { .. })
     {
+        if let RoomBody::Live { bytes, .. } = &body {
+            assert!(bytes.len() <= MAX_LIVE_BYTES);
+        }
         let frames = Parts::split(&body).expect("what decodes can be sent");
         let mut parts = Parts::default();
         let mut got = None;

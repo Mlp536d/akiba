@@ -4,6 +4,7 @@ use akiba_core::session::CloseReason;
 use akiba_mls::checks::Refusal;
 use akiba_mls::{MlsError, XWING_PUBLIC_KEY_LEN, hpke};
 use akiba_proto::identity::{Identity, PublicIdentity};
+use akiba_proto::message::{MessageId, MessageKey};
 use akiba_proto::room_link::{RoomBody, RoomOpening, decode_opening, encode_opening};
 use akiba_tor::{OnionAddress, OnionIdentity};
 
@@ -75,7 +76,13 @@ fn two_members_authenticate_and_share_keys() {
     assert_eq!(a.server.peer, kenji.public());
     assert_eq!(a.server.access, Access::Member);
 
-    let body = RoomBody::Live(b"see you at the tea house".to_vec());
+    let body = RoomBody::Live {
+        key: MessageKey {
+            author: kenji.public(),
+            id: MessageId([1; 16]),
+        },
+        bytes: b"see you at the tea house".to_vec(),
+    };
     let frames = a.client.seal(&body).unwrap();
     assert!(!frames[0].windows(9).any(|w| w == b"tea house"));
     assert!(a.server.open(&frames[0]).unwrap() == Some(body.clone()));

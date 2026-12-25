@@ -13,7 +13,9 @@
 //!   no longer kept, comes back by an external commit, after replaying what it
 //!   missed by the rules. One such return per [`SWITCH_PERIOD`];
 //! - a message is encrypted once and sent to everyone linked; it is kept until
-//!   one member says it has it;
+//!   one member says it has it. A member that takes a new message, opened and
+//!   checked, relays the same bytes to its other neighbours, within the limits
+//!   of [`crate::mesh`]: a key already seen is not opened again;
 //! - a departure is asked by the leaver and committed by another member;
 //! - what a member missed, and the history a newcomer may see, come by the
 //!   catch-up of [`crate::catch_up`], from any member linked.
@@ -55,12 +57,21 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use crate::catch_up::{self, CatchUp, DIGEST_PERIOD, Judge};
+use crate::mesh::{AuthorRates, Seen};
 use crate::room_link::Access;
 use crate::rooms::{PendingAdd, Room, RoomBook, RoomError, RoomStatus};
-use crate::session::{
-    COMMIT_LIMIT, COMMIT_PERIOD, CloseReason, Env, FRAME_LIMIT, RATE_LIMIT, Rate, SEND_LIMIT,
-};
+use crate::session::{COMMIT_LIMIT, COMMIT_PERIOD, CloseReason, Env, Rate, SEND_LIMIT};
 
+/// Messages accepted on a link per [`crate::session::RATE_PERIOD`]: a
+/// neighbour relays those of the others.
+pub const ROOM_MESSAGE_LIMIT: usize = 300;
+/// Frames of any kind accepted on a link per period.
+pub const ROOM_FRAME_LIMIT: usize = 600;
+/// Messages sent on a link per period, relayed and own together: what the
+/// other side accepts.
+pub const RELAY_LIMIT: usize = 300;
+/// Relays waiting for one link, in memory only.
+pub const MAX_RELAYED: usize = 1000;
 /// At most one change of branch per room in this time.
 pub const SWITCH_PERIOD: Duration = Duration::from_secs(10 * 60);
 /// Requests answered on a link per rate period: each can cost a lot.
@@ -141,6 +152,8 @@ pub enum RoomOut {
     /// An ephemeral message of `who` was refused: dated too far ahead of this
     /// clock, or this one is behind.
     ClockDiffers { who: PublicIdentity },
+    /// `who`, called, has all the links it takes: call another member.
+    Busy { who: PublicIdentity },
 }
 
 pub type Outs = Vec<RoomOut>;
@@ -171,7 +184,11 @@ struct Link {
     asks: Rate,
     commits: HashMap<PublicIdentity, Rate>,
     sending: Rate,
+    /// Every message sent, own and relayed.
+    lives: Rate,
     queue: VecDeque<SignedMessage>,
+    /// Messages of others to pass on, as they came: never on disk.
+    relay: VecDeque<(MessageKey, Vec<u8>)>,
     asked: Option<(Duration, Asked)>,
     /// The last head told, and when.
     head_sent: Option<(u64, [u8; 32])>,
@@ -197,7 +214,9 @@ impl Link {
             asks: Rate::default(),
             commits: HashMap::new(),
             sending: Rate::default(),
+            lives: Rate::default(),
             queue: VecDeque::new(),
+            relay: VecDeque::new(),
             asked: None,
             head_sent: None,
             head_at: now,
@@ -313,10 +332,14 @@ pub struct RoomHub {
     dropped: HashSet<[u8; 32]>,
     departures: HashMap<PublicIdentity, Departure>,
     early_commits: VecDeque<([u8; 32], CommitCert, Vec<u8>)>,
-    early_messages: VecDeque<([u8; 32], Vec<u8>)>,
+    early_messages: VecDeque<([u8; 32], MessageKey, Vec<u8>)>,
     early_leaves: VecDeque<([u8; 32], Vec<u8>, LeaveNote)>,
     /// Messages encrypted in this epoch.
     sealed: HashMap<MessageKey, Vec<u8>>,
+    /// Keys of the messages taken: one is not opened again.
+    seen: Seen,
+    /// Messages of each author relayed.
+    authors: AuthorRates,
     /// The change of the pending commit, to make again if it loses.
     own: Option<(RoomOp, Option<Vec<u8>>)>,
     redo: VecDeque<(RoomOp, Option<Vec<u8>>)>,
@@ -370,6 +393,8 @@ impl RoomHub {
             early_messages: VecDeque::new(),
             early_leaves: VecDeque::new(),
             sealed: HashMap::new(),
+            seen: Seen::new(),
+            authors: AuthorRates::new(),
             own: None,
             redo: VecDeque::new(),
             redo_at: Duration::ZERO,
@@ -449,6 +474,19 @@ impl RoomHub {
             }
             Ok(())
         })
+    }
+
+    /// A link to `who` is authenticated, but this member has all the links it
+    /// takes: `who` is told to call someone else.
+    pub fn busy(&mut self, who: PublicIdentity) -> Outs {
+        self.links.remove(&who.to_bytes());
+        vec![
+            send(who, RoomBody::Busy),
+            RoomOut::Hangup {
+                to: who,
+                reason: CloseReason::Refused,
+            },
+        ]
     }
 
     /// The link to `who` is gone.
@@ -766,7 +804,7 @@ impl RoomHub {
             return Err(Stop::Hangup(CloseReason::Refused));
         }
         let answer = link.awaits(&body) || link.catch.awaits(&body);
-        if !answer && !link.frames.hit(now, FRAME_LIMIT) {
+        if !answer && !link.frames.hit(now, ROOM_FRAME_LIMIT) {
             return Err(Stop::Hangup(CloseReason::RateLimited));
         }
         let asks = matches!(
@@ -783,6 +821,10 @@ impl RoomHub {
         match body {
             RoomBody::Ping => out.push(send(peer, RoomBody::Pong)),
             RoomBody::Close => return Err(Stop::Hangup(CloseReason::Peer)),
+            RoomBody::Busy => {
+                out.push(RoomOut::Busy { who: peer });
+                return Err(Stop::Hangup(CloseReason::Peer));
+            }
             RoomBody::CertsWanted { from } => self.serve_certs(&key, from, out),
             RoomBody::CommitsWanted { from } => self.serve_commits(env, &key, from, out)?,
             // Nothing else is taken from someone who is out.
@@ -805,7 +847,7 @@ impl RoomHub {
             RoomBody::Leave { proposal, note } => self.on_leave(env, &key, proposal, note)?,
             RoomBody::GroupInfoWanted => self.send_group_info(env, &key, out)?,
             RoomBody::GroupInfo(info) => self.on_group_info(env, &key, &info, out)?,
-            RoomBody::Live(bytes) => self.on_live(env, &key, bytes, out)?,
+            RoomBody::Live { key: named, bytes } => self.on_live(env, &key, named, bytes, out)?,
             RoomBody::Stored(keys) => self.on_stored(env, &keys, out)?,
             RoomBody::Digest(digest) => self.on_digest(env, &key, digest, out)?,
             RoomBody::KeysWanted(buckets) => self.serve_keys(env, &key, &buckets, out)?,
@@ -1803,6 +1845,7 @@ impl RoomHub {
                     if let Some(link) = self.links.get_mut(&key) {
                         link.access = access;
                         link.queue.clear();
+                        link.relay.clear();
                         link.asked = None;
                         link.again = None;
                     }
@@ -2101,6 +2144,7 @@ impl RoomHub {
         &mut self,
         env: &mut Env<'_, C>,
         key: &[u8; 32],
+        named: MessageKey,
         bytes: Vec<u8>,
         out: &mut Outs,
     ) -> Step {
@@ -2108,19 +2152,28 @@ impl RoomHub {
         let Some(link) = self.links.get_mut(key) else {
             return Ok(());
         };
-        if !link.messages.hit(now, RATE_LIMIT) {
+        if !link.messages.hit(now, ROOM_MESSAGE_LIMIT) {
             return Err(Stop::Hangup(CloseReason::RateLimited));
         }
-        self.open_live(env, key, bytes, out)
+        self.open_live(env, key, named, bytes, out)
     }
 
+    /// Opens a message sent under the key `named`, unless that key was seen:
+    /// the neighbour has it, and is not sent it.
     fn open_live<C: Clock + Clone>(
         &mut self,
         env: &mut Env<'_, C>,
         key: &[u8; 32],
+        named: MessageKey,
         bytes: Vec<u8>,
         out: &mut Outs,
     ) -> Step {
+        if self.seen.contains(&named, env.clock.mono()) {
+            if let Some(link) = self.links.get_mut(key) {
+                link.relay.retain(|(k, _)| *k != named);
+            }
+            return Ok(());
+        }
         if frame_kind(&bytes) != Some(FrameKind::Application) {
             return Err(BAD);
         }
@@ -2130,14 +2183,14 @@ impl RoomHub {
                 if self.early_messages.len() >= MAX_EARLY_MESSAGES {
                     self.early_messages.pop_front();
                 }
-                self.early_messages.push_back((*key, bytes));
+                self.early_messages.push_back((*key, named, bytes));
                 Ok(())
             }
             opened => {
                 self.dirty = true;
                 match opened {
                     Ok(RoomOpened::Application { sender, payload }) => {
-                        self.receive(env, key, sender, &payload, out)
+                        self.receive(env, key, named, sender, &payload, bytes, out)
                     }
                     Ok(_) => Err(BAD),
                     Err(e) if ours(&e) => Err(e.into()),
@@ -2148,63 +2201,120 @@ impl RoomHub {
         }
     }
 
-    /// Stores a message of `sender`, then says so. One that is not its own, or
-    /// not of this room, is dropped without an answer.
+    /// Takes a message of `sender`, sent under the key `named` in `bytes`. A
+    /// new one is relayed; one that is not its own, or not of this room, is
+    /// dropped without an answer. A key that is not the message's closes the
+    /// link, once what was opened is taken: its key is used up.
+    #[allow(clippy::too_many_arguments)]
     fn receive<C: Clock + Clone>(
         &mut self,
         env: &mut Env<'_, C>,
         key: &[u8; 32],
+        named: MessageKey,
         sender: PublicIdentity,
         payload: &[u8],
+        bytes: Vec<u8>,
         out: &mut Outs,
     ) -> Step {
         let message = wire::decode(payload).map_err(|_| BAD)?;
-        let named = message.key();
+        let real = message.key();
+        if let Some(new) = self.store_live(env, sender, &message, out)? {
+            let now = env.clock.mono();
+            self.seen.insert(real, now);
+            if new {
+                out.push(RoomOut::Deliver(message.clone()));
+                if self.authors.hit(&real.author, now) {
+                    self.relay(key, &message, bytes);
+                }
+            }
+            // Only the author waits for it.
+            if let Some(link) = self.links.get(key)
+                && link.peer == real.author
+            {
+                out.push(send(link.peer, RoomBody::Stored(vec![real])));
+            }
+        }
+        if named != real {
+            return Err(BAD);
+        }
+        Ok(())
+    }
+
+    /// Stores a message of `sender`: whether it is new, or `None` when it is
+    /// not taken.
+    fn store_live<C: Clock + Clone>(
+        &mut self,
+        env: &mut Env<'_, C>,
+        sender: PublicIdentity,
+        message: &SignedMessage,
+        out: &mut Outs,
+    ) -> Result<Option<bool>, Stop> {
         let theirs = message.message.room == self.room.id
-            && named.author == sender
+            && message.message.author == sender
             && self.state().role(&sender).is_some()
             && message.verify().is_ok();
         if !theirs {
-            return Ok(());
+            return Ok(None);
         }
         let new = match message.message.mode {
             MessageMode::Ephemeral => match env.ephemeral.insert(message.clone()) {
                 Ok(outcome) => outcome == InsertOutcome::Inserted,
                 Err(EphemeralError::TooFarInFuture) => {
                     out.push(RoomOut::ClockDiffers { who: sender });
-                    return Ok(());
+                    return Ok(None);
                 }
                 // Expired, contradictory, or no room left.
-                Err(_) => return Ok(()),
+                Err(_) => return Ok(None),
             },
             // Sealed in an epoch this member is in: never history, whatever
             // its date. Only the setting is checked.
             MessageMode::Permanent
                 if catch_up::ephemeral_only(self.state(), message.message.sent_at) =>
             {
-                return Ok(());
+                return Ok(None);
             }
             MessageMode::Permanent => {
-                match PermanentLog::new(env.store).append_with(&message, &env.quota) {
+                match PermanentLog::new(env.store).append_with(message, &env.quota) {
                     Ok(outcome) => matches!(outcome, AppendOutcome::Appended(_)),
-                    Err(PermanentError::Equivocation) => return Ok(()),
+                    Err(PermanentError::Equivocation) => return Ok(None),
                     Err(PermanentError::QuotaReached { .. }) => {
                         if !std::mem::replace(&mut self.full, true) {
                             out.push(RoomOut::StorageFull);
                         }
-                        return Ok(());
+                        return Ok(None);
                     }
                     Err(e) => return Err(e.into()),
                 }
             }
         };
-        if new {
-            out.push(RoomOut::Deliver(message));
+        Ok(Some(new))
+    }
+
+    /// Queues `bytes`, the message as it came over the link `from`, for every
+    /// other member linked but its author, if it may see it: nothing written
+    /// before it came in, unless it sees the history.
+    fn relay(&mut self, from: &[u8; 32], message: &SignedMessage, bytes: Vec<u8>) {
+        let named = message.key();
+        let author = named.author.to_bytes();
+        let (mode, at) = (message.message.mode, message.message.sent_at);
+        let to: Vec<[u8; 32]> = self
+            .links
+            .iter()
+            .filter(|(key, link)| {
+                link.access == Access::Member
+                    && **key != *from
+                    && **key != author
+                    && self
+                        .served_from(&link.peer)
+                        .is_some_and(|view| view.since().admits(mode, at))
+            })
+            .map(|(key, _)| *key)
+            .collect();
+        for key in to {
+            if let Some(link) = self.links.get_mut(&key) {
+                queue_relay(link, named, bytes.clone());
+            }
         }
-        if let Some(link) = self.links.get(key) {
-            out.push(send(link.peer, RoomBody::Stored(vec![named])));
-        }
-        Ok(())
     }
 
     fn on_stored<C: Clock + Clone>(
@@ -2263,12 +2373,17 @@ impl RoomHub {
         out: &mut Outs,
     ) -> Result<(), RoomError> {
         let now = env.clock.mono();
-        if !self.active() || !self.room.group.can_seal() {
+        if !self.active() {
             return Ok(());
         }
+        let can_seal = self.room.group.can_seal();
         for link in self.links.values_mut() {
-            while link.access == Access::Member
+            if link.access != Access::Member {
+                continue;
+            }
+            while can_seal
                 && !link.queue.is_empty()
+                && link.lives.count(now) < RELAY_LIMIT
                 && link.sending.hit(now, SEND_LIMIT)
             {
                 let Some(message) = link.queue.pop_front() else {
@@ -2285,10 +2400,19 @@ impl RoomHub {
                             self.sealed.clear();
                         }
                         self.sealed.insert(key, bytes.clone());
+                        // Sent back by a neighbour, it is not opened.
+                        self.seen.insert(key, now);
                         bytes
                     }
                 };
-                out.push(send(link.peer, RoomBody::Live(bytes)));
+                link.lives.hit(now, RELAY_LIMIT);
+                out.push(send(link.peer, RoomBody::Live { key, bytes }));
+            }
+            while !link.relay.is_empty() && link.lives.hit(now, RELAY_LIMIT) {
+                let Some((key, bytes)) = link.relay.pop_front() else {
+                    break;
+                };
+                out.push(send(link.peer, RoomBody::Live { key, bytes }));
             }
         }
         Ok(())
@@ -2857,8 +2981,8 @@ impl RoomHub {
             self.done(&key, step, out)?;
         }
         let messages = std::mem::take(&mut self.early_messages);
-        for (key, bytes) in messages {
-            let step = self.open_live(env, &key, bytes, out);
+        for (key, named, bytes) in messages {
+            let step = self.open_live(env, &key, named, bytes, out);
             self.done(&key, step, out)?;
         }
         Ok(())
@@ -2882,6 +3006,17 @@ fn leave_body(request: &LeaveRequest) -> RoomBody {
     }
 }
 
+/// The oldest goes when the queue is full.
+fn queue_relay(link: &mut Link, key: MessageKey, bytes: Vec<u8>) {
+    if link.relay.iter().any(|(k, _)| *k == key) {
+        return;
+    }
+    if link.relay.len() >= MAX_RELAYED {
+        link.relay.pop_front();
+    }
+    link.relay.push_back((key, bytes));
+}
+
 fn enqueue(link: &mut Link, message: SignedMessage) {
     let key = message.key();
     if link.queue.iter().any(|m| m.key() == key) {
@@ -2891,4 +3026,38 @@ fn enqueue(link: &mut Link, message: SignedMessage) {
         link.queue.pop_front();
     }
     link.queue.push_back(message);
+}
+
+#[cfg(test)]
+mod tests {
+    use akiba_proto::identity::Identity;
+    use akiba_proto::message::MessageId;
+
+    use super::*;
+
+    #[test]
+    fn relay_queues_hold_no_more_than_1000() {
+        let author = Identity::generate().public();
+        let mut link = Link::new(
+            Identity::generate().public(),
+            Access::Member,
+            Duration::ZERO,
+        );
+        let key = |n: u32| {
+            let mut id = [0; 16];
+            id[..4].copy_from_slice(&n.to_le_bytes());
+            MessageKey {
+                author,
+                id: MessageId(id),
+            }
+        };
+        for n in 0..1001 {
+            queue_relay(&mut link, key(n), vec![1]);
+        }
+        // Twice the same: once.
+        queue_relay(&mut link, key(1000), vec![1]);
+        assert_eq!(link.relay.len(), MAX_RELAYED);
+        assert_eq!(link.relay.front().map(|(k, _)| *k), Some(key(1)));
+        assert_eq!(link.relay.back().map(|(k, _)| *k), Some(key(1000)));
+    }
 }

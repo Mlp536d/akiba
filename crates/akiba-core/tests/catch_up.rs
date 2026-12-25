@@ -860,7 +860,14 @@ fn ephemeral_only_refuses_new_permanents_and_keeps_old_ones() {
         .group
         .seal(&node.id, &wire::encode(&late))
         .unwrap();
-    bench.inject(mallory, kenji, RoomBody::Live(live));
+    bench.inject(
+        mallory,
+        kenji,
+        RoomBody::Live {
+            key: late.key(),
+            bytes: live,
+        },
+    );
     let entry = KeyEntry {
         key: late.key(),
         at: late.message.sent_at,
