@@ -9,7 +9,7 @@ use std::fmt;
 use std::fs;
 use std::future::Future;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::pin::{Pin, pin};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -19,9 +19,7 @@ use std::time::Duration;
 
 use arti_client::config::onion_service::{OnionServiceConfig, OnionServiceConfigBuilder};
 use arti_client::config::pt::TransportConfigBuilder;
-use arti_client::config::{
-    BoolOrAuto, CfgPath, Reconfigure, TorClientConfig, TorClientConfigBuilder,
-};
+use arti_client::config::{BoolOrAuto, Reconfigure, TorClientConfig, TorClientConfigBuilder};
 use arti_client::isolation::IsolationHelper;
 use arti_client::status::{BlockageKind, BootstrapStatus};
 use arti_client::{DataStream, ErrorKind, HasKind, KeystoreSelector, StreamPrefs, TorClient};
@@ -46,6 +44,7 @@ use crate::bridges::{BridgeConfig, BridgeError, lyrebird_path};
 use crate::keys::{
     ClientAuthPublic, ClientAuthSecret, IsolationToken, OnionAddress, OnionIdentity,
 };
+use crate::lyrebird::{Failure, Launcher, Lyrebird, Timing};
 use crate::transport::{BootstrapProgress, ConnectError, OnionService, Transport, TransportError};
 
 /// Virtual port of every Akiba service.
@@ -86,7 +85,10 @@ struct Inner {
     client: Arc<Client>,
     /// The configuration without bridges, and the program that reaches them.
     direct: TorClientConfigBuilder,
-    lyrebird: PathBuf,
+    launcher: Launcher,
+    /// Running while bridges are used.
+    lyrebird: Mutex<Option<Lyrebird>>,
+    pt: watch::Sender<Pt>,
     progress: watch::Receiver<BootstrapProgress>,
     /// Services running now.
     running: Mutex<HashSet<OnionAddress>>,
@@ -104,24 +106,34 @@ impl ArtiTransport {
         dir: &Path,
         bridges: Option<&BridgeConfig>,
     ) -> Result<ArtiTransport, TransportError> {
-        let lyrebird = lyrebird_path();
+        let launcher = Launcher {
+            program: lyrebird_path(),
+            // Where arti had it keep its files.
+            state: dir
+                .join("tor")
+                .join("state")
+                .join("pt_state")
+                .join("lyrebird"),
+            timing: Timing::DEFAULT,
+        };
         if bridges.is_some() {
-            check_lyrebird(&lyrebird)?;
+            check_lyrebird(&launcher.program)?;
         }
-        ArtiTransport::start_with(client_config(dir)?, bridges, lyrebird).await
+        ArtiTransport::start_with(client_config(dir)?, bridges, launcher).await
     }
 
     async fn start_with(
         direct: TorClientConfigBuilder,
         bridges: Option<&BridgeConfig>,
-        lyrebird: PathBuf,
+        launcher: Launcher,
     ) -> Result<ArtiTransport, TransportError> {
         // Fails when a provider is already chosen for the process: the first one stays.
         // Deprecated by rustls for having no post-quantum key exchange: here TLS
         // only covers the link to the first relay, messages have MLS's (X-Wing).
         #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
-        let config = with_bridges(&direct, bridges, &lyrebird)?;
+        let (pt, pt_seen) = watch::channel(Pt::default());
+        let (config, lyrebird) = with_bridges(&direct, bridges, &launcher, on_stop(&pt, 0))?;
         let runtime = TokioRustlsRuntime::current()
             .map_err(|_| TransportError::Config("no Tokio runtime".into()))?;
         let client = TorClient::with_runtime(runtime)
@@ -132,11 +144,13 @@ impl ArtiTransport {
             .map_err(|e| TransportError::Config(e.kind().to_string()))?;
         let (report, progress) = watch::channel(BootstrapProgress::default());
         let mut tasks = JoinSet::new();
-        tasks.spawn(bootstrap(client.clone(), report));
+        tasks.spawn(bootstrap(client.clone(), report, pt_seen));
         Ok(ArtiTransport(Arc::new(Inner {
             client,
             direct,
-            lyrebird,
+            launcher,
+            lyrebird: Mutex::new(lyrebird),
+            pt,
             progress,
             running: Mutex::default(),
             next_name: AtomicU64::new(1),
@@ -240,28 +254,54 @@ fn check_lyrebird(path: &Path) -> Result<(), BridgeError> {
     Err(BridgeError::LyrebirdMissing(path.to_owned()))
 }
 
+/// What became of the lyrebird of the bridges chosen last, the `round`-th choice.
+#[derive(Clone, Copy, Debug, Default)]
+struct Pt {
+    round: u64,
+    stopped: Option<Failure>,
+}
+
+/// Notes in `pt` that lyrebird was given up, unless other bridges were chosen since.
+fn on_stop(pt: &watch::Sender<Pt>, round: u64) -> impl FnOnce(Failure) + Send + 'static {
+    let pt = pt.clone();
+    move |failure| {
+        pt.send_if_modified(|pt| {
+            let current = pt.round == round;
+            if current {
+                pt.stopped = Some(failure);
+            }
+            current
+        });
+    }
+}
+
+/// With bridges, lyrebird is launched here, not by arti: see [`crate::lyrebird`].
 fn with_bridges(
     direct: &TorClientConfigBuilder,
     bridges: Option<&BridgeConfig>,
-    lyrebird: &Path,
-) -> Result<TorClientConfig, TransportError> {
+    launcher: &Launcher,
+    on_stop: impl FnOnce(Failure) + Send + 'static,
+) -> Result<(TorClientConfig, Option<Lyrebird>), TransportError> {
     let refused = || TransportError::Config("arti refused its configuration".into());
     let mut config = direct.clone();
+    let mut lyrebird = None;
     if let Some(bridges) = bridges {
-        check_lyrebird(lyrebird)?;
+        check_lyrebird(&launcher.program)?;
         let name = bridges.kind().name().parse().map_err(|_| refused())?;
+        private_dir(&launcher.state)
+            .map_err(|_| TransportError::Config("cannot prepare the Tor directory".into()))?;
+        let launched = Lyrebird::start(launcher.clone(), bridges.kind(), on_stop)
+            .map_err(|_| TransportError::Config("cannot launch lyrebird".into()))?;
         let mut transport = TransportConfigBuilder::default();
-        transport
-            .protocols(vec![name])
-            .path(CfgPath::new_literal(lyrebird))
-            .run_on_startup(true);
+        transport.protocols(vec![name]).proxy_addr(launched.relay());
         let section = config.bridges();
         // Explicit: arti then refuses an empty list instead of connecting directly.
         section.enabled(BoolOrAuto::Explicit(true));
         section.bridges().extend(bridges.parsed());
         section.transports().push(transport);
+        lyrebird = Some(launched);
     }
-    config.build().map_err(|_| refused())
+    Ok((config.build().map_err(|_| refused())?, lyrebird))
 }
 
 /// Readable by its owner only (Unix), created or reset: arti refuses a directory
@@ -313,8 +353,12 @@ fn service_config(
     config.build().map_err(|_| bad())
 }
 
-/// Connects to Tor, as many times as needed, and reports every change.
-async fn bootstrap(client: Arc<Client>, report: watch::Sender<BootstrapProgress>) {
+/// Connects to Tor, as many times as needed, and reports every change, lyrebird's included.
+async fn bootstrap(
+    client: Arc<Client>,
+    report: watch::Sender<BootstrapProgress>,
+    mut pt: watch::Receiver<Pt>,
+) {
     let mut changes = client.bootstrap_events();
     let connect = async {
         while let Err(e) = client.bootstrap().await {
@@ -325,8 +369,19 @@ async fn bootstrap(client: Arc<Client>, report: watch::Sender<BootstrapProgress>
         }
     };
     let follow = async {
-        while let Some(status) = changes.next().await {
-            report.send_replace(progress(&status));
+        let mut arti = BootstrapProgress::default();
+        loop {
+            tokio::select! {
+                status = changes.next() => match status {
+                    Some(status) => arti = progress(&status),
+                    None => return,
+                },
+                changed = pt.changed() => if changed.is_err() {
+                    return;
+                },
+            }
+            let stopped = pt.borrow().stopped;
+            report.send_replace(with_lyrebird(arti.clone(), stopped));
         }
     };
     tokio::join!(connect, follow);
@@ -348,6 +403,15 @@ fn progress(status: &BootstrapStatus) -> BootstrapProgress {
         percent: ((status.as_frac() * 100.0) as u8).min(99),
         blocked: blocked.map(|b| b.message().to_string()),
     }
+}
+
+/// A lyrebird given up blocks everything: arti may not see it at once.
+fn with_lyrebird(mut progress: BootstrapProgress, stopped: Option<Failure>) -> BootstrapProgress {
+    if let Some(failure) = stopped {
+        progress.percent = progress.percent.min(99);
+        progress.blocked = Some(format!("lyrebird {}", failure.as_str()));
+    }
+    progress
 }
 
 /// Only the kind of the error: arti's texts may hold more than we want to show.
@@ -444,12 +508,38 @@ impl Transport for ArtiTransport {
     }
 
     fn set_bridges(&self, bridges: Option<&BridgeConfig>) -> Result<(), TransportError> {
-        let config = with_bridges(&self.0.direct, bridges, &self.0.lyrebird)?;
-        self.0
-            .client
-            .reconfigure(&config, Reconfigure::AllOrNothing)
-            .map_err(|e| TransportError::Config(e.kind().to_string()))?;
-        Ok(())
+        let inner = &self.0;
+        let mut running = lock(&inner.lyrebird);
+        // From now on, the lyrebird of the bridges chosen before is no longer seen.
+        let round = inner.pt.borrow().round + 1;
+        let before = inner.pt.send_replace(Pt {
+            round,
+            stopped: None,
+        });
+        let configured = with_bridges(
+            &inner.direct,
+            bridges,
+            &inner.launcher,
+            on_stop(&inner.pt, round),
+        )
+        .and_then(|(config, lyrebird)| {
+            inner
+                .client
+                .reconfigure(&config, Reconfigure::AllOrNothing)
+                .map_err(|e| TransportError::Config(e.kind().to_string()))?;
+            Ok(lyrebird)
+        });
+        match configured {
+            Ok(lyrebird) => {
+                // The one before stops here.
+                *running = lyrebird;
+                Ok(())
+            }
+            Err(e) => {
+                inner.pt.send_replace(before);
+                Err(e)
+            }
+        }
     }
 }
 
@@ -700,14 +790,17 @@ impl AsyncWrite for ArtiStream {
 mod tests {
     use super::*;
     use crate::bridges::BridgeKind;
+    use crate::lyrebird::fake::{self, Then};
     use std::net::SocketAddr;
+    use std::path::PathBuf;
     use tempfile::TempDir;
     use tokio::io::AsyncReadExt;
     use tokio::net::TcpListener;
 
     /// A transport that knows no Tor relay: it never touches the network.
     async fn offline(dir: &Path) -> ArtiTransport {
-        let transport = ArtiTransport::start_with(offline_config(dir), None, lyrebird_path());
+        let transport =
+            ArtiTransport::start_with(offline_config(dir), None, launcher(lyrebird_path()));
         transport.await.unwrap()
     }
 
@@ -717,39 +810,19 @@ mod tests {
         config
     }
 
-    /// A program that speaks to arti as lyrebird does, and sends the traffic for
-    /// the bridges to `proxy`.
+    /// lyrebird as it is launched in the app, with its files next to it.
+    fn launcher(program: PathBuf) -> Launcher {
+        Launcher {
+            state: program.with_file_name("state"),
+            program,
+            timing: Timing::DEFAULT,
+        }
+    }
+
+    /// A program that speaks as lyrebird does, and sends the traffic for the
+    /// bridges to `proxy`.
     fn fake_lyrebird(dir: &Path, kind: BridgeKind, proxy: SocketAddr) -> PathBuf {
-        let answers = [
-            "VERSION 1".to_owned(),
-            format!("CMETHOD {} socks5 {proxy}", kind.name()),
-            "CMETHODS DONE".to_owned(),
-        ];
-        let says = answers.map(|line| format!("echo {line}"));
-        // Then it waits for arti to close its standard input.
-        #[cfg(windows)]
-        {
-            let path = dir.join("lyrebird.cmd");
-            let wait = ":wait\r\nset /p line=\r\nif not errorlevel 1 goto wait\r\n";
-            fs::write(
-                &path,
-                format!("@echo off\r\n{}\r\n{wait}", says.join("\r\n")),
-            )
-            .unwrap();
-            path
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let path = dir.join("lyrebird");
-            fs::write(
-                &path,
-                format!("#!/bin/sh\n{}\ncat >/dev/null\n", says.join("\n")),
-            )
-            .unwrap();
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
-            path
-        }
+        fake::lyrebird(dir, &fake::nominal(kind.name(), proxy), Then::Wait)
     }
 
     fn bridges(kind: BridgeKind) -> BridgeConfig {
@@ -854,7 +927,8 @@ mod tests {
         let id = OnionIdentity::generate();
         for start in 0..5 {
             let config = offline_config(dir.path());
-            let transport = ArtiTransport::start_with(config, None, lyrebird_path()).await;
+            let transport =
+                ArtiTransport::start_with(config, None, launcher(lyrebird_path())).await;
             let transport = transport.unwrap_or_else(|e| panic!("start {start}: {e}"));
             let service = transport.launch(&id, Some(&keys(1)));
             assert!(service.is_ok(), "start {start}: {:?}", service.err());
@@ -1002,7 +1076,7 @@ mod tests {
             let lyrebird = fake_lyrebird(bin.path(), kind, proxy.local_addr().unwrap());
             let config = offline_config(dir.path());
             let bridges = bridges(kind);
-            let transport = ArtiTransport::start_with(config, Some(&bridges), lyrebird);
+            let transport = ArtiTransport::start_with(config, Some(&bridges), launcher(lyrebird));
             let _transport = transport.await.unwrap();
             assert!(asked(&proxy, Duration::from_secs(30)).await, "{kind:?}");
         }
@@ -1015,7 +1089,7 @@ mod tests {
         let address = proxy.local_addr().unwrap();
         let lyrebird = fake_lyrebird(bin.path(), BridgeKind::Obfs4, address);
         let config = offline_config(dir.path());
-        let transport = ArtiTransport::start_with(config, None, lyrebird.clone());
+        let transport = ArtiTransport::start_with(config, None, launcher(lyrebird.clone()));
         let transport = transport.await.unwrap();
         // Its services go on.
         let id = OnionIdentity::generate();
@@ -1059,7 +1133,7 @@ mod tests {
                 .push(relay.local_addr().unwrap());
             let mut config = client_config(dir.path()).unwrap();
             config.tor_network().set_fallback_caches(vec![known]);
-            let transport = ArtiTransport::start_with(config, bridges, lyrebird.clone());
+            let transport = ArtiTransport::start_with(config, bridges, launcher(lyrebird.clone()));
             let _transport = transport.await.unwrap();
             let direct = tokio::time::timeout(Duration::from_secs(5), relay.accept());
             assert_eq!(direct.await.is_ok(), bridges.is_none(), "{bridges:?}");
@@ -1070,11 +1144,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_arguments_of_a_bridge_reach_lyrebird_in_socks5() {
+        // As arti tells a transport it does not manage: Snowflake needs them.
+        let (dir, bin) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let kind = BridgeKind::Snowflake;
+        let lyrebird = fake_lyrebird(bin.path(), kind, proxy.local_addr().unwrap());
+        let line = "snowflake 192.0.2.3:80 2B280B23E1107BB62ABFC40DDCC8824814F80A72 \
+            url=https://broker.example/ ice=stun:stun.example:3478";
+        let bridges = BridgeConfig::pasted(kind, line).unwrap();
+        let config = offline_config(dir.path());
+        let transport = ArtiTransport::start_with(config, Some(&bridges), launcher(lyrebird));
+        let _transport = transport.await.unwrap();
+        let accepted = tokio::time::timeout(Duration::from_secs(30), proxy.accept());
+        let (mut stream, _) = accepted.await.unwrap().unwrap();
+        // Greeting: version 5, then the methods offered, among them 2, a user
+        // name and a password.
+        let mut greeting = [0; 2];
+        stream.read_exact(&mut greeting).await.unwrap();
+        assert_eq!(greeting[0], 5);
+        let mut methods = vec![0; usize::from(greeting[1])];
+        stream.read_exact(&mut methods).await.unwrap();
+        assert!(methods.contains(&2), "{methods:?}");
+        tokio::io::AsyncWriteExt::write_all(&mut stream, &[5, 2])
+            .await
+            .unwrap();
+        let mut asked = vec![0; 512];
+        let n = stream.read(&mut asked).await.unwrap();
+        let asked = &asked[..n];
+        assert_eq!(asked[0], 1, "username and password, version 1");
+        assert!(contains(asked, b"url=https://broker.example/"));
+        assert!(contains(asked, b"ice=stun:stun.example:3478"));
+    }
+
+    #[tokio::test]
+    async fn a_lyrebird_given_up_is_shown_until_bridges_are_chosen_again() {
+        let (dir, bin) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let lines = fake::nominal("obfs4", proxy.local_addr().unwrap());
+        let ending = fake::lyrebird(bin.path(), &lines, Then::Exit);
+        let quick = Launcher {
+            timing: Timing {
+                pause: Duration::from_millis(10),
+                ..Timing::DEFAULT
+            },
+            ..launcher(ending)
+        };
+        let config = offline_config(dir.path());
+        let obfs4 = bridges(BridgeKind::Obfs4);
+        let transport = ArtiTransport::start_with(config, Some(&obfs4), quick);
+        let transport = transport.await.unwrap();
+        let mut progress = transport.progress();
+        let shown = |p: &BootstrapProgress| p.blocked.as_deref() == Some("lyrebird ended");
+        let given_up = tokio::time::timeout(Duration::from_secs(60), progress.wait_for(shown));
+        assert!(given_up.await.unwrap().unwrap().percent < 100);
+
+        transport.set_bridges(None).unwrap();
+        let gone = progress.wait_for(|p| !shown(p));
+        tokio::time::timeout(Duration::from_secs(10), gone)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn without_lyrebird_nothing_changes() {
         let dir = TempDir::new().unwrap();
         let missing = dir.path().join("lyrebird");
         let config = offline_config(dir.path());
-        let transport = ArtiTransport::start_with(config, None, missing.clone()).await;
+        let transport = ArtiTransport::start_with(config, None, launcher(missing.clone())).await;
         let refused = transport
             .unwrap()
             .set_bridges(Some(&bridges(BridgeKind::Obfs4)));

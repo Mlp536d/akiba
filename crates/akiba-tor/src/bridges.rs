@@ -1,6 +1,6 @@
 //! Bridges: relays that Tor's public list does not show, for networks that block
-//! Tor. lyrebird, a separate program launched by arti, disguises the traffic to
-//! them.
+//! Tor. lyrebird, a separate program launched by Akiba (see `lyrebird.rs`),
+//! disguises the traffic to them.
 
 use std::fmt;
 use std::path::PathBuf;
