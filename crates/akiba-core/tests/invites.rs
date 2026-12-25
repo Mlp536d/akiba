@@ -1299,3 +1299,70 @@ fn a_lost_room_is_taken_back_only_from_whoever_added_one() {
     bench.settle();
     assert_eq!(taken(&bench), before + 1);
 }
+
+/// lina, a moderator of kenji's room, invites noor, who accepts: lina's Add
+/// is staged while she is cut from the room, not merged yet.
+fn lina_adds_noor() -> Bench {
+    let mut bench = Bench::new(&["lina", "noor"]);
+    let (kenji, lina, noor) = (0, 1, 2);
+    bench.befriend(kenji, lina);
+    bench.invite(kenji, lina, false).unwrap();
+    bench.accept_all(lina);
+    bench.relink();
+    assert!(bench.entered(lina));
+    let op = RoomOp::Op(bench.who(lina));
+    bench.call(kenji, |hub, env| hub.request(env, op, None));
+    bench.settle();
+    bench.befriend(lina, noor);
+    bench.invite(lina, noor, false).unwrap();
+    bench.deliver();
+    let (id, ..) = bench.nodes[noor].asked[0].clone();
+    let adds = bench.adds;
+    bench.isolate(lina);
+    bench.answer(noor, id, true);
+    bench.deliver();
+    assert_eq!(bench.adds, adds + 1, "lina's Add is staged");
+    assert!(bench.room(lina).pending().is_some());
+    bench
+}
+
+#[test]
+fn the_pending_add_is_sealed_with_the_room() {
+    let bench = lina_adds_noor();
+    let (lina, noor) = (1, 2);
+    let store = bench.nodes[lina].store.as_ref().unwrap();
+    let room = RoomBook::load(store).unwrap().into_rooms().pop().unwrap();
+    let add = room
+        .pending()
+        .unwrap()
+        .add
+        .as_ref()
+        .expect("kept with the commit");
+    assert!(matches!(add.op, RoomOp::Add { who, .. } if who == bench.who(noor)));
+    assert!(!add.key_package.is_empty());
+}
+
+#[test]
+fn an_add_lost_while_closed_is_made_again() {
+    let mut bench = lina_adds_noor();
+    let (kenji, lina, noor) = (0, 1, 2);
+    // lina closes the app before her window ends, and kenji changes the topic
+    // in the same epoch meanwhile.
+    bench.go_offline(lina, kenji);
+    bench.go_offline(lina, noor);
+    bench.nodes[lina].hub = None;
+    let tides = RoomOp::Topic(Topic::parse("tides").unwrap());
+    bench.call(kenji, |hub, env| hub.request(env, tides, None));
+    bench.settle();
+    // She opens it again: kenji's change comes first, her Add loses.
+    bench.restart(lina);
+    bench.go_online(lina, kenji);
+    bench.go_online(lina, noor);
+    bench.deliver();
+    for _ in 0..12 {
+        bench.pass(secs(10));
+    }
+    assert!(bench.entered(noor), "in within 2 minutes, not 7 days");
+    bench.relink();
+    bench.assert_agree(&[kenji, lina, noor]);
+}

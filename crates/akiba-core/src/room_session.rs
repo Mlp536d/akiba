@@ -56,7 +56,7 @@ use zeroize::Zeroizing;
 
 use crate::catch_up::{self, CatchUp, DIGEST_PERIOD, Judge};
 use crate::room_link::Access;
-use crate::rooms::{Room, RoomBook, RoomError, RoomStatus};
+use crate::rooms::{PendingAdd, Room, RoomBook, RoomError, RoomStatus};
 use crate::session::{CloseReason, Env, FRAME_LIMIT, RATE_LIMIT, Rate, SEND_LIMIT};
 
 /// At most one change of branch per room in this time.
@@ -657,8 +657,12 @@ impl RoomHub {
         let me = self.me();
         let unchanged = state_digest(self.state());
         if let Some(pending) = self.room.pending() {
-            // What it changes is not known any more: it is not made again.
-            let kind = if pending.cert.state == unchanged {
+            // An Add is made again if it loses; what any other change was is
+            // not known any more, and it is not.
+            let kind = if let Some(add) = &pending.add {
+                self.own = Some((add.op.clone(), Some(add.key_package.clone())));
+                OwnKind::Change(Box::new(add.op.clone()))
+            } else if pending.cert.state == unchanged {
                 OwnKind::Renewal
             } else {
                 OwnKind::Change(Box::new(RoomOp::Abandon))
@@ -1617,9 +1621,16 @@ impl RoomHub {
             .room
             .group
             .commit_op(env.me, op.clone(), key_package.as_deref())?;
-        self.own = Some((op.clone(), key_package));
-        let kind = OwnKind::Change(Box::new(op));
+        let kind = OwnKind::Change(Box::new(op.clone()));
         self.stage_own(env, built, kind, None, out);
+        // Kept with the commit: made again if it loses, even after a restart.
+        if let (RoomOp::Add { .. }, Some(key_package)) = (&op, &key_package) {
+            self.room.keep_add(PendingAdd {
+                op: op.clone(),
+                key_package: key_package.clone(),
+            });
+        }
+        self.own = Some((op, key_package));
         Ok(())
     }
 
@@ -1708,6 +1719,12 @@ impl RoomHub {
                 let change = held.commit.change.clone();
                 self.room
                     .merge_incoming(held.commit, held.cert, held.bytes, wall)?;
+                // The own commit of the epoch lost, from the window or not:
+                // made again.
+                if let Some(own) = self.own.take() {
+                    self.redo.push_front(own);
+                    self.redo_at = env.clock.mono();
+                }
                 (committer, change, None)
             }
         };
@@ -2205,19 +2222,22 @@ impl RoomHub {
         key: &[u8; 32],
     ) -> Result<(), RoomError> {
         let me = self.me();
-        let Some(link) = self.links.get_mut(key) else {
+        let Some(view) = self
+            .links
+            .get(key)
+            .and_then(|link| self.served_from(&link.peer))
+        else {
             return Ok(());
         };
-        let state = self.room.group.state();
-        let Some(member) = state.members.iter().find(|m| m.who == link.peer) else {
+        let Some(link) = self.links.get_mut(key) else {
             return Ok(());
         };
         let waiting =
             env.outbox
                 .next_in_room(env.store, env.clock, &me, &self.room.id, MAX_QUEUED)?;
         for message in waiting {
-            let seen = message.message.sent_at >= member.joined_at
-                || (member.history && message.message.mode == MessageMode::Permanent);
+            let seen = message.message.sent_at >= view.joined_at
+                || (view.history && message.message.mode == MessageMode::Permanent);
             if seen {
                 enqueue(link, message);
             }
@@ -2273,9 +2293,11 @@ impl RoomHub {
             .collect()
     }
 
-    /// What this member takes: from its arrival (the later of the date it was
-    /// given and its own), all permanent ones with the history, nothing from
-    /// before an erase.
+    /// What this member takes: from its arrival, all permanent ones with the
+    /// history, nothing from before an erase. Its arrival is the earlier of
+    /// the date it was given and its own, as the clock of either may run
+    /// ahead, but never more than the skew allowed before its own: the date
+    /// given may also run behind.
     fn own_since<C: Clock + Clone>(&self, env: &Env<'_, C>) -> Result<Since, RoomError> {
         let me = self.me();
         let erased = PermanentLog::new(env.store).erased_since(&self.room.id)?;
@@ -2286,17 +2308,35 @@ impl RoomHub {
                 permanent: never,
             });
         };
+        let arrived = self.room.arrived();
+        let skew = u64::try_from(MAX_FUTURE_SKEW.as_millis()).unwrap_or(u64::MAX);
+        let earliest = Timestamp(arrived.0.saturating_sub(skew));
         let view = MemberView {
-            joined_at: view.joined_at.max(self.room.arrived()),
+            joined_at: view.joined_at.min(arrived).max(earliest),
             history: view.history,
         };
         Ok(view.since().narrow(erased))
     }
 
+    /// What `who` is served: from the date the one who added it gave, or from
+    /// when this member saw it come in if that is earlier, as the clock of the
+    /// one who added it may run ahead.
+    fn served_from(&self, who: &PublicIdentity) -> Option<MemberView> {
+        let view = catch_up::view_of(self.state(), who)?;
+        let joined_at = self
+            .room
+            .seen_join(who)
+            .map_or(view.joined_at, |seen| seen.min(view.joined_at));
+        Some(MemberView {
+            joined_at,
+            history: view.history,
+        })
+    }
+
     /// What the peer of `key` may receive, narrowed by what it said it takes.
     fn peer_since(&self, key: &[u8; 32]) -> Option<Since> {
         let link = self.links.get(key)?;
-        let since = catch_up::view_of(self.state(), &link.peer)?.since();
+        let since = self.served_from(&link.peer)?.since();
         Some(link.catch.said().map_or(since, |said| since.narrow(said)))
     }
 

@@ -26,7 +26,7 @@ use akiba_mls::room::{IncomingRoomCommit, OwnRoomCommit, RoomGroup};
 use akiba_proto::chain::CommitCert;
 use akiba_proto::identity::{Identity, Nick, PublicIdentity};
 use akiba_proto::message::{MessageError, RoomId, Timestamp};
-use akiba_proto::room::{Authority, MAX_MEMBERS, RoomName, RoomState, Topic};
+use akiba_proto::room::{Authority, MAX_MEMBERS, RoomName, RoomOp, RoomState, Topic};
 use akiba_store::record::{RecordError, Table};
 use akiba_store::store::{EncryptedStore, StoreError, StoreTxn};
 use akiba_tor::{
@@ -50,7 +50,9 @@ const COMMIT_BYTES_BUDGET: usize = 64 * 1024 * 1024;
 /// Departed members kept: as many as a service could ever let in.
 const MAX_DEPARTED: usize = MAX_AUTHORIZED_CLIENTS - 1;
 
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
+/// Records saved before the joins seen and the Add kept.
+const VERSION_1: u8 = 1;
 /// Not 32 bytes, so never a room.
 const INDEX_KEY: &[u8] = b"index";
 const FORMERS_KEY: &[u8] = b"formers";
@@ -274,6 +276,37 @@ pub struct PendingCommit {
     /// The leaver's proposal, for a departure: those behind need it to read
     /// the commit.
     pub departure: Option<Vec<u8>>,
+    /// For an Add: to make it again if the commit loses, even after a restart.
+    pub add: Option<PendingAdd>,
+}
+
+/// An Add waiting in the own pending commit.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PendingAdd {
+    pub op: RoomOp,
+    pub key_package: Vec<u8>,
+}
+
+/// The pending commit of the records of version 1, which kept no Add.
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+struct PendingCommitV1 {
+    cert: CommitCert,
+    bytes: Vec<u8>,
+    welcome: Option<Vec<u8>>,
+    departure: Option<Vec<u8>>,
+}
+
+impl From<PendingCommitV1> for PendingCommit {
+    fn from(old: PendingCommitV1) -> PendingCommit {
+        PendingCommit {
+            cert: old.cert,
+            bytes: old.bytes,
+            welcome: old.welcome,
+            departure: old.departure,
+            add: None,
+        }
+    }
 }
 
 /// A commit merged and not saved yet.
@@ -290,6 +323,7 @@ struct Before {
     cards: Vec<(PublicIdentity, MemberCard)>,
     /// Those whose card counted.
     counted: Vec<PublicIdentity>,
+    members: Vec<PublicIdentity>,
 }
 
 /// One private room: its keys, its group, its chain and where it stands.
@@ -306,6 +340,9 @@ pub struct Room {
     /// When this member came in, by its own clock: nothing older is taken
     /// without the history, whatever date the one who added it gave.
     arrived: Timestamp,
+    /// When this member applied the commit that brought each of the others in,
+    /// by its own clock: the date the one who added them gave may run ahead.
+    seen_joins: Vec<(PublicIdentity, Timestamp)>,
     /// The members, in the order their address and access key appeared here.
     seniority: Vec<PublicIdentity>,
     pending: Option<PendingCommit>,
@@ -374,6 +411,7 @@ impl Room {
             departed: Vec::new(),
             last_renewal: now,
             arrived: now,
+            seen_joins: Vec::new(),
             seniority,
             pending: None,
             unsaved: Vec::new(),
@@ -480,8 +518,25 @@ impl Room {
             bytes: own.bytes,
             welcome: own.welcome,
             departure: None,
+            add: None,
         });
         cert
+    }
+
+    /// Keeps, with the own pending commit, the Add it makes.
+    pub fn keep_add(&mut self, add: PendingAdd) {
+        if let Some(pending) = self.pending.as_mut() {
+            pending.add = Some(add);
+        }
+    }
+
+    /// When this member saw `who` come in, by its own clock: the commit
+    /// that added it applied here. `None` if `who` was in before this member.
+    pub fn seen_join(&self, who: &PublicIdentity) -> Option<Timestamp> {
+        self.seen_joins
+            .iter()
+            .find(|(w, _)| w == who)
+            .map(|(_, at)| *at)
     }
 
     /// Keeps, with the own pending commit, the proposal of the departure it
@@ -520,6 +575,7 @@ impl Room {
             authority: self.group.state().authority(),
             cards: self.group.cards(),
             counted: self.counted().into_iter().map(|(who, _)| who).collect(),
+            members: self.group.state().members.iter().map(|m| m.who).collect(),
         }
     }
 
@@ -683,6 +739,13 @@ impl Room {
         }
         let excess = self.departed.len().saturating_sub(MAX_DEPARTED);
         self.departed.drain(..excess);
+        self.seen_joins
+            .retain(|(who, _)| state.members.iter().any(|m| m.who == *who));
+        for member in &state.members {
+            if !before.members.contains(&member.who) {
+                self.seen_joins.push((member.who, now));
+            }
+        }
         self.seniority.retain(|who| {
             let now_shown = shown(&cards, who);
             now_shown.is_some() && now_shown == shown(&before.cards, who)
@@ -720,9 +783,38 @@ struct Record {
     departed: Vec<Departed>,
     last_renewal: Timestamp,
     arrived: Timestamp,
+    seen_joins: Vec<(PublicIdentity, Timestamp)>,
     seniority: Vec<PublicIdentity>,
     pending: Option<PendingCommit>,
     stored: Stored,
+}
+
+/// The record of version 1, before the joins seen and the Add kept.
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+struct RecordV1 {
+    status: RoomStatus,
+    departed: Vec<Departed>,
+    last_renewal: Timestamp,
+    arrived: Timestamp,
+    seniority: Vec<PublicIdentity>,
+    pending: Option<PendingCommitV1>,
+    stored: Stored,
+}
+
+impl From<RecordV1> for Record {
+    fn from(old: RecordV1) -> Record {
+        Record {
+            status: old.status,
+            departed: old.departed,
+            last_renewal: old.last_renewal,
+            arrived: old.arrived,
+            seen_joins: Vec::new(),
+            seniority: old.seniority,
+            pending: old.pending.map(PendingCommit::from),
+            stored: old.stored,
+        }
+    }
 }
 
 fn encode_record(keys: &RoomKeys, record: &Record) -> Result<Zeroizing<Vec<u8>>, RoomError> {
@@ -742,16 +834,22 @@ fn parse_record(bytes: &[u8]) -> Result<(RoomKeys, Record), RoomError> {
     let (header, body) = bytes
         .split_at_checked(HEADER_LEN)
         .ok_or(RoomError::Damaged)?;
-    let (&VERSION, secrets) = header.split_first().ok_or(RoomError::Damaged)? else {
+    let (&version, secrets) = header.split_first().ok_or(RoomError::Damaged)?;
+    if version != VERSION && version != VERSION_1 {
         return Err(RoomError::Damaged);
-    };
+    }
     let ([service, client, probe], []) = secrets.as_chunks::<32>() else {
         return Err(RoomError::Damaged);
     };
-    let (record, rest) =
-        postcard::take_from_bytes::<Record>(body).map_err(|_| RoomError::Damaged)?;
+    let (record, rest) = if version == VERSION {
+        postcard::take_from_bytes::<Record>(body)
+    } else {
+        postcard::take_from_bytes::<RecordV1>(body).map(|(old, rest)| (old.into(), rest))
+    }
+    .map_err(|_| RoomError::Damaged)?;
     let bounded = rest.is_empty()
         && record.departed.len() <= MAX_DEPARTED
+        && record.seen_joins.len() <= MAX_MEMBERS
         && record.seniority.len() <= MAX_MEMBERS;
     if !bounded {
         return Err(RoomError::Damaged);
@@ -969,6 +1067,7 @@ fn load_room(store: &EncryptedStore, id: RoomId) -> Result<Room, RoomError> {
         departed: record.departed,
         last_renewal: record.last_renewal,
         arrived: record.arrived,
+        seen_joins: record.seen_joins,
         seniority: record.seniority,
         pending: record.pending,
         unsaved: Vec::new(),
@@ -1150,6 +1249,7 @@ impl RoomBook {
             departed: room.departed.clone(),
             last_renewal: room.last_renewal,
             arrived: room.arrived,
+            seen_joins: room.seen_joins.clone(),
             seniority: room.seniority.clone(),
             pending: room.pending.clone(),
             stored,
@@ -1307,6 +1407,35 @@ fn delete_room(txn: &mut StoreTxn<'_>, id: &RoomId) -> Result<(), RoomError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_record_of_version_1_still_reads() {
+        let old = || RecordV1 {
+            status: RoomStatus::Active,
+            departed: Vec::new(),
+            last_renewal: Timestamp(5),
+            arrived: Timestamp(7),
+            seniority: Vec::new(),
+            pending: None,
+            stored: Stored::default(),
+        };
+        let keys = RoomKeys::generate();
+        let current = encode_record(&keys, &Record::from(old())).unwrap();
+        let mut bytes = current[..HEADER_LEN].to_vec();
+        bytes[0] = VERSION_1;
+        bytes.extend(postcard::to_allocvec(&old()).unwrap());
+        let (_, record) = parse_record(&bytes).unwrap();
+        assert_eq!(
+            (record.last_renewal, record.arrived),
+            (Timestamp(5), Timestamp(7))
+        );
+        assert!(record.seen_joins.is_empty() && record.pending.is_none());
+        // Read as a record of the version now, it does not.
+        bytes[0] = VERSION;
+        assert!(matches!(parse_record(&bytes), Err(RoomError::Damaged)));
+        bytes[0] = VERSION + 1;
+        assert!(matches!(parse_record(&bytes), Err(RoomError::Damaged)));
+    }
 
     #[test]
     fn only_damage_sets_a_room_aside() {
