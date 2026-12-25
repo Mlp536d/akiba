@@ -143,6 +143,13 @@ L'interface native (Slint, ADR 0007) supprime la surface « webview » de la ver
   - deux bannis aux pseudos qui se ressemblent s'affichent pareil dans la liste des bannis (« Unban sam » deux fois) : débannir le mauvais le rend seulement de nouveau invitable ;
   - les éphémères d'un salon quitté restent en mémoire jusqu'à leur expiration (12 h), en lecture seule. Ils ne sont jamais écrits sur disque.
 
+### Relais dans un salon privé (plan 4)
+
+- **Relais** : chaque membre se lie à 6 autres (12 au plus) et relaie les octets MLS reçus, sans les changer, une fois le message ouvert, signé par son auteur, auteur membre et non banni. Rien n'est relayé à un ancien membre, ni à un nouveau venu ce qui date d'avant son arrivée. Un non-membre ne reçoit jamais rien ([ADR 0015](decisions/0015-mesh-des-salons-prives.md)).
+- **Limites** : 30 messages par auteur et par 10 s relayés au plus ; par liaison, 300 messages et 600 trames par 10 s, sinon elle est coupée ; file de 1 000 relais, en mémoire seulement.
+- **Ce qu'un voisin apprend** : de quelle liaison vient chaque message, donc qui relaie quoi parmi ses voisins, et les heures de présence de ses voisins. Rien de plus que ce qu'un membre voit déjà.
+- **Limites assumées** : un voisin peut retenir un message sans être vu, jusqu'au prochain résumé (5 min) ou à la prochaine rotation (15 min) ; un membre qui inonde atteint ses voisins directs, et plus loin seulement par rattrapage.
+
 ### Salons publics et lobby
 
 - Pas de chiffrement de bout en bout : n'importe qui peut entrer. Messages et opérations (sujet, rôles, bannissements) signés en Ed25519.

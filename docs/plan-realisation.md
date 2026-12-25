@@ -67,10 +67,18 @@ Le reste est noté dans la [feuille de route](superpowers/plans/2026-12-18-akiba
 
 ## Phase 4 - Mesh
 
-- [ ] Gossip à 6 voisins par salon, déduplication, sujet opaque pour les salons privés
-- [ ] Vérifications avant relais : signature, preuve de travail, limite de débit, bannis
-- [ ] Rattrapage par échange de résumés à l'échelle du mesh (entre deux membres : phase 3)
-- [ ] Banc de test simulé à 20, 200 et 2 000 nœuds, test « salon privé invisible »
+Exécutée le 25/12/2026 sur la branche `plan-4-mesh` ([ADR 0015](decisions/0015-mesh-des-salons-prives.md)).
+
+- [x] Gossip à 6 voisins par salon, 12 au plus, rotation au quart d'heure : `a_message_reaches_all_twelve_through_relays`, `seven_members_are_all_linked_and_the_eighth_loses_nothing`, `a_full_member_answers_busy_and_the_caller_finds_another`
+- [x] Déduplication avant l'ouverture : `a_seen_key_is_not_opened_again`, `a_false_live_sent_first_does_not_block_the_real_one`, `a_key_that_does_not_match_the_message_cuts_the_link`
+- [x] Vérifications avant relais : signature, limite de débit, bannis : `a_message_of_a_banned_or_former_member_is_never_relayed`, `an_author_past_its_limit_is_stored_but_not_relayed`, `a_flooder_is_held_to_its_limit_two_hops_away`. Preuve de travail et sujet opaque : sans objet dans un salon privé (décisions 8 et 9), au plan 5
+- [x] Rattrapage à l'échelle du mesh : `an_absent_member_catches_up_from_neighbours_never_linked_to_the_author`, `back_after_a_day_with_old_neighbours_away_finds_new_ones`
+- [x] Banc simulé à 20, 200 et 2 000 nœuds, salon privé invisible : `twenty_members_p95_under_5s` (P95 2,17 s), `two_hundred_nodes_in_overlapping_rooms`, `two_thousand_nodes` (P95 4,05 s), `an_outsider_never_sees_the_room`
+- [x] Délai d'un saut sur le vrai réseau Tor : 0,12 à 0,37 s, Windows seulement ([spike Tor](spikes/tor.md))
+- [ ] CI et `tor.yml` sur les 3 OS (accord du porteur pour pousser) : seuls les résultats Windows existent
+- [ ] **Essai réel du porteur** à 8 personnes ou plus, sur plusieurs PC
+
+Le reste est noté dans la [feuille de route](superpowers/plans/2026-12-18-akiba-feuille-de-route.md) (« Contraintes reportées du plan 4 »).
 
 ## Phase 5 - Lobby et salons publics
 

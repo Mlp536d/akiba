@@ -105,9 +105,9 @@ Toutes ces lignes sont faites par le [plan 3](2026-12-23-akiba-plan-3-salons.md)
 - **Noms trompeurs** : `Nick::parse` accepte des lettres invisibles ou qui se ressemblent d'un alphabet à l'autre (U+3164, cyrillique). L'empreinte est toujours affichée dans l'en-tête et à l'étape du code, mais la colonne de gauche peut tromper. À régler avant les salons.
 - **Limites acceptées à revoir avec les salons** : un contact qui envoie sans cesse des commits en avance retarde nos propres renouvellements ; une personne qui a la phrase peut occuper les 4 places d'appel sans la consommer ; les éphémères d'un contact supprimé restent en mémoire jusqu'à leur expiration (12 h).
 
-### Plan 4 (mesh)
+### Plan 4 (mesh) : fait
 
-- **Conversations à deux : un contact qui envoie sans cesse des commits en avance** retarde nos propres renouvellements (reporté du plan 3) : à borner avec les limites de débit.
+- **Fait (plan 4, tâche 4, `a_contact_sending_early_commits_cannot_put_off_our_renewal`). Conversations à deux : un contact qui envoie sans cesse des commits en avance** retarde nos propres renouvellements (reporté du plan 3) : à borner avec les limites de débit.
 
 ### Plan 5 (lobby et salons publics)
 
@@ -128,7 +128,9 @@ Le plan 3 a fait toutes les lignes « Plan 3 » des contraintes reportées des p
 - **Essai réel par le porteur** : trois profils dans la vraie application, par le vrai réseau Tor (phrase de salon, invitation, messages, réglages, menu d'un membre, `/kick`), puis à plusieurs PC. Le test `three_runtimes_in_a_room_over_real_tor` couvre le cœur, pas les écrans.
 - **CI** sur la branche, et `tor.yml` (accord du porteur pour pousser).
 
-### Plan 4 (mesh)
+### Plan 4 (mesh) : fait
+
+Toutes les lignes suivantes sont faites : le tableau en fin de [plan 4](2026-12-25-akiba-plan-4-mesh.md) donne la tâche et le test de chacune.
 
 - **Relais des messages en direct** : un message ne va aujourd'hui qu'aux membres liés à son auteur ; les autres l'ont par rattrapage (résumés toutes les 5 min). Gossip à 6 voisins, rattrapage à plus de deux, banc simulé à 20, 200 et 2 000 nœuds pour le critère « salon privé invisible » (conception, section 7).
 - **Salon scindé longtemps** : au-delà de 1 024 certificats ou de 256 états depuis la séparation, il ne se recolle pas. La limite d'un changement de branche par salon et par 10 min est en mémoire : un redémarrage la remet à zéro.
@@ -149,6 +151,20 @@ Le plan 3 a fait toutes les lignes « Plan 3 » des contraintes reportées des p
 - **Menu d'un membre** : le membre choisi n'est pas mis en valeur dans la colonne de droite (son nom est en tête du menu).
 - **Listes** : un clic désigne une place dans la liste au moment du clic ; une liste qui change à cet instant précis peut viser la ligne voisine (le menu et les questions nomment la personne avant toute sanction).
 - **Profil du plan 2 dont le pseudo est désormais refusé** (lettres invisibles ou alphabets mêlés) : il s'ouvre, mais un correspondant à jour refuse ce pseudo à l'échange d'une phrase. L'interface ne dit pas qu'il faut `/nick`.
+
+## Contraintes reportées du plan 4
+
+Les limites acceptées sont dans l'[ADR 0015](../../decisions/0015-mesh-des-salons-prives.md) et dans [Sécurité](../../securite.md) (« Vie d'un salon privé »).
+
+### À finir pour clore la phase 4
+
+- **CI** sur la branche et `tor.yml` sur les 3 OS (accord du porteur pour pousser) : seuls les résultats Windows existent, délai d'un saut compris. Surveiller la durée de `mesh_bench` (17 à 22 s ici).
+- **Essai réel du porteur** à 8 personnes ou plus, sur plusieurs PC.
+
+### Plan 5 (lobby et salons publics)
+
+- Preuve de travail et sujet opaque, avec le lobby et les salons publics (décisions 8 et 9 du plan 4).
+- Les points laissés par la revue finale du plan 4 sont ajoutés ici à la fin de la phase.
 
 ### À chaque mise à jour de dépendance
 
