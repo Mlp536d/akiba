@@ -256,3 +256,26 @@ fn noncanonical_reencoding_is_never_a_new_message() {
     }
     assert_eq!(s.len(), 1);
 }
+
+#[test]
+fn remove_room_forgets_only_that_room() {
+    let (_clock, mut s) = setup();
+    let here = msg(MessageMode::Ephemeral, T);
+    s.insert(here.clone()).unwrap();
+    let other = SignedMessage::sign(
+        &Identity::from_secret_bytes(&[2u8; 32]),
+        RoomId([7u8; 32]),
+        T,
+        MessageMode::Ephemeral,
+        Body::Text("there".into()),
+    )
+    .unwrap();
+    s.insert(other).unwrap();
+    assert_eq!(s.remove_room(&ROOM), vec![here.key()]);
+    assert!(s.messages(&ROOM).is_empty());
+    assert_eq!(s.len(), 1);
+    assert!(s.remove_room(&ROOM).is_empty());
+    // Still known: a replay is not shown again.
+    assert_eq!(s.insert(here).unwrap(), InsertOutcome::Duplicate);
+    assert!(s.messages(&ROOM).is_empty());
+}

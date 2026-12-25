@@ -4,6 +4,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use akiba_core::Connection;
 use akiba_core::events::{Command, Event, UserError};
 use akiba_core::runtime::Runtime;
 use akiba_proto::identity::Nick;
@@ -112,6 +113,17 @@ impl App {
         }
     }
 
+    fn starts(&self) -> Vec<Option<BridgeKind>> {
+        self.tor.starts.lock().unwrap().clone()
+    }
+
+    /// The first start of a profile: how to reach Tor.
+    async fn choose(&mut self, connection: Connection) {
+        self.expect_ask(Screen::Connection).await;
+        self.ask(Request::Connect(connection));
+        self.expect_ask(Screen::Tor).await;
+    }
+
     async fn connected(&mut self) {
         let done =
             |u: &Update| matches!(u, Update::Event(Event::TorProgress(p)) if p.percent == 100);
@@ -145,7 +157,7 @@ async fn a_new_profile_is_created_then_connected() {
         nick: nick(),
         password: Zeroizing::new(PASSWORD.to_owned()),
     });
-    app.expect_ask(Screen::Tor).await;
+    app.choose(Connection::Direct).await;
     app.connected().await;
     app.close().await;
 
@@ -178,8 +190,9 @@ async fn saved_bridges_that_fail_never_become_a_direct_connection() {
     let mut app = App::new(home.path());
     app.expect_ask(Screen::Unlock).await;
     app.unlock(PASSWORD);
+    app.choose(Connection::Direct).await;
     app.connected().await;
-    app.ask(Request::UseBridges(Some(obfs4())));
+    app.ask(Request::Connect(Connection::Bridges(obfs4())));
     let used = |u: &Update| matches!(u, Update::Event(Event::Bridges(Some(BridgeKind::Obfs4))));
     app.wait("bridges", used).await;
     assert_eq!(app.tor.transport.bridges(), Some(obfs4()));
@@ -202,19 +215,19 @@ async fn saved_bridges_that_fail_never_become_a_direct_connection() {
             ),
             "{failed:?}"
         );
-        app.ask(Request::UseBridges(Some(obfs4())));
+        app.ask(Request::Connect(Connection::Bridges(obfs4())));
     }
     let failed = app.next().await;
     assert!(matches!(failed, Update::TorFailed(_)));
     let starts = app.tor.starts.lock().unwrap().clone();
     assert_eq!(starts, [Some(BridgeKind::Obfs4); 3]);
     // Only the person decides to connect directly.
-    app.ask(Request::UseBridges(None));
+    app.ask(Request::Connect(Connection::Direct));
     app.connected().await;
     assert_eq!(app.tor.starts.lock().unwrap().last(), Some(&None));
     app.close().await;
-    let kept = Runtime::open(home.path(), PASSWORD).unwrap().bridges();
-    assert_eq!(kept, Ok(None));
+    let kept = Runtime::open(home.path(), PASSWORD).unwrap().connection();
+    assert_eq!(kept, Ok(Some(Connection::Direct)));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -224,9 +237,105 @@ async fn commands_reach_the_core() {
     let mut app = App::new(home.path());
     app.expect_ask(Screen::Unlock).await;
     app.unlock(PASSWORD);
+    app.choose(Connection::Direct).await;
     app.connected().await;
     app.ask(Request::Core(Command::SetNick(Nick::parse("sam").unwrap())));
     let told = |u: &Update| matches!(u, Update::Event(Event::Nick(n)) if n.as_str() == "sam");
     app.wait("nickname", told).await;
+    app.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_starts_before_the_first_choice() {
+    let home = tempfile::tempdir().unwrap();
+    let mut app = App::new(home.path());
+    app.expect_ask(Screen::Create).await;
+    app.ask(Request::Create {
+        nick: nick(),
+        password: Zeroizing::new(PASSWORD.to_owned()),
+    });
+    app.expect_ask(Screen::Connection).await;
+    // Whatever else comes, nothing starts.
+    app.ask(Request::Unlock(Zeroizing::new(PASSWORD.to_owned())));
+    app.ask(Request::Core(Command::SetNick(Nick::parse("sam").unwrap())));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(app.starts().is_empty());
+    assert!(app.updates.try_recv().is_err(), "nothing else is shown");
+    app.ask(Request::Connect(Connection::Direct));
+    app.expect_ask(Screen::Tor).await;
+    app.connected().await;
+    assert_eq!(app.starts(), [None]);
+    app.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn closing_before_the_choice_starts_nothing_and_asks_again() {
+    let home = tempfile::tempdir().unwrap();
+    Runtime::create_profile(home.path(), nick(), PASSWORD).unwrap();
+    let mut app = App::new(home.path());
+    app.expect_ask(Screen::Unlock).await;
+    app.unlock(PASSWORD);
+    app.expect_ask(Screen::Connection).await;
+    let tor = app.tor.clone();
+    app.close().await;
+    assert!(tor.starts.lock().unwrap().is_empty());
+    let mut app = App::with(home.path(), tor);
+    app.expect_ask(Screen::Unlock).await;
+    app.unlock(PASSWORD);
+    app.expect_ask(Screen::Connection).await;
+    app.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_choice_is_asked_once() {
+    let home = tempfile::tempdir().unwrap();
+    // A profile of plan 2, created without the question.
+    Runtime::create_profile(home.path(), nick(), PASSWORD).unwrap();
+    let mut app = App::new(home.path());
+    app.expect_ask(Screen::Unlock).await;
+    app.unlock(PASSWORD);
+    app.choose(Connection::Bridges(obfs4())).await;
+    app.connected().await;
+    let tor = app.tor.clone();
+    app.close().await;
+
+    let mut app = App::with(home.path(), tor);
+    app.expect_ask(Screen::Unlock).await;
+    app.unlock(PASSWORD);
+    // Straight to Tor, with the saved choice.
+    app.expect_ask(Screen::Tor).await;
+    app.connected().await;
+    assert_eq!(app.starts(), [Some(BridgeKind::Obfs4); 2]);
+    app.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn choosing_a_bridge_first_never_connects_directly() {
+    let home = tempfile::tempdir().unwrap();
+    Runtime::create_profile(home.path(), nick(), PASSWORD).unwrap();
+    let mut app = App::new(home.path());
+    *app.tor.refused.lock().unwrap() = true;
+    app.expect_ask(Screen::Unlock).await;
+    app.unlock(PASSWORD);
+    app.choose(Connection::Bridges(obfs4())).await;
+    for _ in 0..3 {
+        let failed = app.next().await;
+        assert!(matches!(failed, Update::TorFailed(_)), "{failed:?}");
+        app.ask(Request::Connect(Connection::Bridges(obfs4())));
+    }
+    let failed = app.next().await;
+    assert!(matches!(failed, Update::TorFailed(_)), "{failed:?}");
+    assert_eq!(app.starts(), [Some(BridgeKind::Obfs4); 4]);
+    let tor = app.tor.clone();
+    app.close().await;
+
+    // Nor at the next start.
+    let mut app = App::with(home.path(), tor);
+    app.expect_ask(Screen::Unlock).await;
+    app.unlock(PASSWORD);
+    app.expect_ask(Screen::Tor).await;
+    let failed = app.next().await;
+    assert!(matches!(failed, Update::TorFailed(_)), "{failed:?}");
+    assert!(app.starts().iter().all(Option::is_some));
     app.close().await;
 }

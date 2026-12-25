@@ -554,3 +554,38 @@ fn profile_dir_is_private() {
         0o700
     );
 }
+
+#[test]
+fn a_compaction_request_is_carried_out_at_the_next_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = EncryptedStore::create(dir.path(), PW, FAST).unwrap();
+    assert!(!s.compaction_pending().unwrap());
+    s.put(Table::Contacts, b"kenji", b"contact data").unwrap();
+    s.request_compaction().unwrap();
+    s.request_compaction().unwrap();
+    assert!(s.compaction_pending().unwrap());
+    drop(s);
+    // A wrong password neither compacts nor clears the request.
+    assert!(matches!(
+        EncryptedStore::open(dir.path(), b"wrong"),
+        Err(StoreError::WrongPassword)
+    ));
+    let s = EncryptedStore::open(dir.path(), PW).unwrap();
+    assert!(!s.compaction_pending().unwrap());
+    assert_eq!(
+        &*s.get(Table::Contacts, b"kenji").unwrap().unwrap(),
+        b"contact data"
+    );
+}
+
+#[test]
+fn sealed_len_is_the_size_written() {
+    use akiba_store::record::{pad, sealed_len};
+    for n in [0usize, 1, 252, 253, 5000, 70_000] {
+        assert_eq!(
+            sealed_len(n),
+            Some(24 + pad(&vec![1u8; n]).unwrap().len() + 16)
+        );
+    }
+    assert_eq!(sealed_len(usize::MAX), None);
+}

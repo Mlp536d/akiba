@@ -71,6 +71,18 @@ impl<C: Clock> SeenCache<C> {
         }
     }
 
+    /// Whether `key` is remembered, whatever its content.
+    pub fn contains(&mut self, key: &MessageKey) -> bool {
+        match self.entries.get(key) {
+            Some(e) if self.expired(e) => {
+                self.entries.remove(key);
+                false
+            }
+            Some(_) => true,
+            None => false,
+        }
+    }
+
     pub fn check_and_insert(
         &mut self,
         key: MessageKey,

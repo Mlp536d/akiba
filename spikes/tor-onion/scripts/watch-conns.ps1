@@ -1,10 +1,13 @@
 # Sample the TCP connections and UDP endpoints of every spike-tor (and lyrebird)
 # process, without admin rights. Writes one CSV row per distinct observation.
 # Usage: pwsh -File watch-conns.ps1 -Out run/conns.csv -Seconds 3600 -IntervalMs 500
+# -Names picks other processes (wildcards allowed), e.g. the app's test binaries:
+# -Names 'bridges-*', lyrebird
 param(
     [Parameter(Mandatory = $true)][string]$Out,
     [int]$Seconds = 3600,
-    [int]$IntervalMs = 500
+    [int]$IntervalMs = 500,
+    [string[]]$Names = @('spike-tor', 'lyrebird', 'ti-check')
 )
 $PID | Out-File -FilePath "$Out.pid" -Encoding ascii
 $seen = @{}
@@ -12,7 +15,7 @@ $seen = @{}
 $end = (Get-Date).AddSeconds($Seconds)
 $samples = 0
 while ((Get-Date) -lt $end) {
-    $procs = Get-Process -Name spike-tor, lyrebird, ti-check -ErrorAction SilentlyContinue
+    $procs = Get-Process -Name $Names -ErrorAction SilentlyContinue
     foreach ($p in $procs) {
         $rows = @()
         try {

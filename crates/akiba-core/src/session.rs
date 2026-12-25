@@ -7,15 +7,17 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
+use std::hash::Hash;
 use std::time::Duration;
 
 use akiba_messages::clock::Clock;
 use akiba_messages::ephemeral::{EphemeralError, EphemeralStore, InsertOutcome};
-use akiba_messages::permanent::{AppendOutcome, PermanentError, PermanentLog};
+use akiba_messages::permanent::{AppendOutcome, PermanentError, PermanentLog, Quota};
 use akiba_mls::MlsError;
 use akiba_mls::checks::DmPair;
 use akiba_mls::dm::{DmGroup, IncomingCommit, Opened, PendingJoin};
 use akiba_mls::epoch::{EpochAction, EpochCoordinator, SyncState, renewal_due};
+use akiba_proto::deletion::SignedDeletion;
 use akiba_proto::identity::{Identity, PublicIdentity};
 use akiba_proto::message::{MessageKey, MessageMode, RoomId, SignedMessage, Timestamp};
 use akiba_proto::session::{DmPayload, SessionBody, SessionFrame, decode_payload, encode_payload};
@@ -30,11 +32,17 @@ use crate::random;
 pub const RATE_LIMIT: usize = 30;
 pub const RATE_PERIOD: Duration = Duration::from_secs(10);
 /// Frames of any kind accepted per [`RATE_PERIOD`].
-const FRAME_LIMIT: usize = 120;
+pub(crate) const FRAME_LIMIT: usize = 120;
 /// Own messages sent per [`RATE_PERIOD`], and sent but not acknowledged: half
 /// the limit, so that a stalled connection releasing two periods at once stays
 /// within it.
-const SEND_LIMIT: usize = RATE_LIMIT / 2;
+pub(crate) const SEND_LIMIT: usize = RATE_LIMIT / 2;
+/// Payloads of room invitations accepted from a contact per [`RATE_PERIOD`]:
+/// a join info comes in up to 23 pieces.
+pub const ROOM_PAYLOAD_LIMIT: usize = 60;
+/// Own ones sent per [`RATE_PERIOD`], and kept until the session is ready.
+const ROOM_SEND_LIMIT: usize = ROOM_PAYLOAD_LIMIT / 2;
+const MAX_ROOM_QUEUE: usize = 256;
 /// Without an answer for this long, a message no longer holds back the others.
 const ACK_TIMEOUT: Duration = Duration::from_secs(60);
 /// Longest wait for the other side to settle the group's state.
@@ -241,22 +249,30 @@ pub enum Admission {
     RejectNew,
 }
 
-/// One session per contact. When both sides connect at once, both keep the
-/// connection opened by the smaller identity key.
-#[derive(Default)]
-pub struct SessionRegistry {
+/// One session per contact, or one link per room and member (`K`). When both
+/// sides connect at once, both keep the connection opened by the smaller
+/// identity key.
+pub struct SessionRegistry<K = PublicIdentity> {
     /// Contact, and who opened its session.
-    open: HashMap<PublicIdentity, PublicIdentity>,
+    open: HashMap<K, PublicIdentity>,
 }
 
-impl SessionRegistry {
-    pub fn new() -> SessionRegistry {
+impl<K> Default for SessionRegistry<K> {
+    fn default() -> SessionRegistry<K> {
+        SessionRegistry {
+            open: HashMap::new(),
+        }
+    }
+}
+
+impl<K: Hash + Eq + Clone> SessionRegistry<K> {
+    pub fn new() -> SessionRegistry<K> {
         SessionRegistry::default()
     }
 
     /// Only for an authenticated connection: a claimed identity must not close
     /// someone else's session. `client` is the side that connected.
-    pub fn admit(&mut self, contact: &PublicIdentity, client: PublicIdentity) -> Admission {
+    pub fn admit(&mut self, contact: &K, client: PublicIdentity) -> Admission {
         match self.open.get(contact) {
             Some(current) if current.to_bytes() < client.to_bytes() => Admission::RejectNew,
             current => {
@@ -264,14 +280,14 @@ impl SessionRegistry {
                     Some(_) => Admission::ReplaceExisting,
                     None => Admission::Keep,
                 };
-                self.open.insert(*contact, client);
+                self.open.insert(contact.clone(), client);
                 admission
             }
         }
     }
 
     /// The current session with `contact` ended (not one that was replaced).
-    pub fn release(&mut self, contact: &PublicIdentity) {
+    pub fn release(&mut self, contact: &K) {
         self.open.remove(contact);
     }
 }
@@ -285,6 +301,8 @@ pub struct Env<'a, C: Clock + Clone> {
     pub ephemeral: &'a mut EphemeralStore<C>,
     pub outbox: &'a mut Outbox,
     pub clock: &'a C,
+    /// Space for the contact's permanent messages: [`Quota::CONTACT`].
+    pub quota: Quota,
 }
 
 // Kept unboxed: handled one at a time.
@@ -304,8 +322,19 @@ pub enum SessionOut {
     },
     /// An ephemeral message was refused: it is dated too far ahead of this clock.
     ClockDiffers,
+    /// The contact deleted one of its permanent messages here.
+    Deleted {
+        key: MessageKey,
+    },
+    /// Once per session and side: no space is left for the contact's permanent
+    /// messages here, or (`theirs`) for this side's ones there.
+    StorageFull {
+        theirs: bool,
+    },
     /// The two sides had diverged: the conversation goes on in a new group.
     GroupRecreated,
+    /// A payload of a room invitation, for [`crate::invites::Invites`].
+    Room(DmPayload),
     /// The last output: send what precedes, then close the connection.
     Close(CloseReason),
 }
@@ -316,6 +345,9 @@ pub enum SessionError {
     /// The contact was removed, or exchanged new keys, since the session opened.
     #[error("the contact changed since the session opened")]
     ContactGone,
+    /// [`DmSession::send_room`] takes the payloads of room invitations only.
+    #[error("not a payload of a room invitation")]
+    NotRoomPayload,
     #[error(transparent)]
     Mls(#[from] MlsError),
     #[error(transparent)]
@@ -330,21 +362,29 @@ impl From<StoreError> for SessionError {
     }
 }
 
-/// Counts events over the last [`RATE_PERIOD`].
+/// Counts events over the last [`RATE_PERIOD`], or over a period of its own.
 #[derive(Default)]
-struct Rate(VecDeque<Duration>);
+pub(crate) struct Rate(VecDeque<Duration>);
 
 impl Rate {
-    fn count(&mut self, now: Duration) -> usize {
-        while self.0.front().is_some_and(|t| *t + RATE_PERIOD <= now) {
+    pub(crate) fn count(&mut self, now: Duration) -> usize {
+        self.count_over(now, RATE_PERIOD)
+    }
+
+    pub(crate) fn count_over(&mut self, now: Duration, period: Duration) -> usize {
+        while self.0.front().is_some_and(|t| *t + period <= now) {
             self.0.pop_front();
         }
         self.0.len()
     }
 
     /// Whether one more stays within `limit`.
-    fn hit(&mut self, now: Duration, limit: usize) -> bool {
-        let within = self.count(now) < limit;
+    pub(crate) fn hit(&mut self, now: Duration, limit: usize) -> bool {
+        self.hit_over(now, limit, RATE_PERIOD)
+    }
+
+    pub(crate) fn hit_over(&mut self, now: Duration, limit: usize, period: Duration) -> bool {
+        let within = self.count_over(now, period) < limit;
         if within {
             self.0.push_back(now);
         }
@@ -388,10 +428,20 @@ pub struct DmSession {
     early_since: Duration,
     /// Sent in this session, and those not acknowledged yet.
     sent: HashSet<MessageKey>,
+    /// Targets of the deletions sent in this session.
+    sent_deletions: HashSet<MessageKey>,
+    /// The contact's permanent messages were refused for space here; the own ones
+    /// there, which then wait for the next session.
+    full_here: bool,
+    full_there: bool,
     in_flight: HashMap<MessageKey, Duration>,
     sending: Rate,
     messages: Rate,
     frames: Rate,
+    /// Own payloads of room invitations not sent yet, oldest first.
+    room_queue: VecDeque<DmPayload>,
+    room_sending: Rate,
+    room_payloads: Rate,
 }
 
 impl fmt::Debug for DmSession {
@@ -436,10 +486,16 @@ impl DmSession {
             early: VecDeque::new(),
             early_since: Duration::ZERO,
             sent: HashSet::new(),
+            sent_deletions: HashSet::new(),
+            full_here: false,
+            full_there: false,
             in_flight: HashMap::new(),
             sending: Rate::default(),
             messages: Rate::default(),
             frames: Rate::default(),
+            room_queue: VecDeque::new(),
+            room_sending: Rate::default(),
+            room_payloads: Rate::default(),
         };
         let sync = SessionBody::Sync {
             group: mine.group,
@@ -448,6 +504,12 @@ impl DmSession {
             pending: mine.pending,
         };
         Ok((session, vec![SessionOut::Send(SessionFrame::new(sync))]))
+    }
+
+    /// Whether a permanent message of the contact was refused for space in this
+    /// session: after an erase, the next session takes them again.
+    pub fn full_here(&self) -> bool {
+        self.full_here
     }
 
     /// The group, for the session that replaces this one. After an error, load it
@@ -478,6 +540,24 @@ impl DmSession {
         &mut self,
         env: &mut Env<'_, C>,
     ) -> Result<Vec<SessionOut>, SessionError> {
+        self.call(env, DmSession::send_waiting)
+    }
+
+    /// Sends a payload of a room invitation, within the pace, once the two
+    /// sides agree on the group. Kept in memory only: the invitations send
+    /// again what a closed session lost.
+    pub fn send_room<C: Clock + Clone>(
+        &mut self,
+        env: &mut Env<'_, C>,
+        payload: DmPayload,
+    ) -> Result<Vec<SessionOut>, SessionError> {
+        if !payload.is_room() {
+            return Err(SessionError::NotRoomPayload);
+        }
+        if self.room_queue.len() >= MAX_ROOM_QUEUE {
+            self.room_queue.pop_front();
+        }
+        self.room_queue.push_back(payload);
         self.call(env, DmSession::send_waiting)
     }
 
@@ -546,6 +626,16 @@ impl DmSession {
         let phase = std::mem::replace(&mut self.phase, Phase::Closed);
         match (phase, frame.body) {
             (_, SessionBody::Close) => Err(Stop::Close(CloseReason::Peer)),
+            // At any time: the runtime keeps track of silence.
+            (phase, SessionBody::Ping) => {
+                self.phase = phase;
+                out.push(send(SessionBody::Pong));
+                Ok(())
+            }
+            (phase, SessionBody::Pong) => {
+                self.phase = phase;
+                Ok(())
+            }
             (
                 Phase::Sync(mine),
                 SessionBody::Sync {
@@ -772,6 +862,41 @@ impl DmSession {
                         }
                         Ok(())
                     }
+                    // Only stops the own permanent messages until the next session.
+                    DmPayload::Full(key) => {
+                        if key.author == self.pair.me {
+                            self.in_flight.remove(&key);
+                            if !std::mem::replace(&mut self.full_there, true) {
+                                out.push(SessionOut::StorageFull { theirs: true });
+                            }
+                        }
+                        Ok(())
+                    }
+                    DmPayload::Delete(deletion) => {
+                        if !self.messages.hit(now, RATE_LIMIT) {
+                            return Err(Stop::Close(CloseReason::RateLimited));
+                        }
+                        self.receive_deletion(env, deletion, out)
+                    }
+                    DmPayload::Deleted(key) => {
+                        self.in_flight.remove(&key);
+                        if key.author == self.pair.me {
+                            env.outbox
+                                .deletion_acked(env.store, &self.pair.peer, &key)?;
+                        }
+                        Ok(())
+                    }
+                    payload @ (DmPayload::RoomInvite { .. }
+                    | DmPayload::RoomAnswer { .. }
+                    | DmPayload::RoomWelcome { .. }
+                    | DmPayload::RoomEntered { .. }
+                    | DmPayload::RoomInviteOver { .. }) => {
+                        if !self.room_payloads.hit(now, ROOM_PAYLOAD_LIMIT) {
+                            return Err(Stop::Close(CloseReason::RateLimited));
+                        }
+                        out.push(SessionOut::Room(payload));
+                        Ok(())
+                    }
                 }
             }
         }
@@ -806,16 +931,58 @@ impl DmSession {
                     return self.seal(env, &DmPayload::Refused { key, clock }, out);
                 }
             },
-            MessageMode::Permanent => match PermanentLog::new(env.store).append(&message) {
-                Ok(outcome) => matches!(outcome, AppendOutcome::Appended(_)),
-                Err(PermanentError::Equivocation) => return Ok(()),
-                Err(e) => return Err(e.into()),
-            },
+            MessageMode::Permanent => {
+                match PermanentLog::new(env.store).append_with(&message, &env.quota) {
+                    Ok(outcome) => matches!(outcome, AppendOutcome::Appended(_)),
+                    Err(PermanentError::Equivocation) => return Ok(()),
+                    Err(PermanentError::QuotaReached { .. }) => return self.full(env, key, out),
+                    Err(e) => return Err(e.into()),
+                }
+            }
         };
         if new {
             out.push(SessionOut::Deliver(message));
         }
         self.seal(env, &DmPayload::Delivered(key), out)
+    }
+
+    /// Applies a deletion of one of the contact's own messages, then acknowledges it.
+    /// Any other is dropped without an answer, like a message that is not its own.
+    fn receive_deletion<C: Clock + Clone>(
+        &mut self,
+        env: &mut Env<'_, C>,
+        deletion: SignedDeletion,
+        out: &mut Vec<SessionOut>,
+    ) -> Step {
+        let key = deletion.target;
+        if deletion.by != self.pair.peer
+            || key.author != self.pair.peer
+            || deletion.room != self.room
+        {
+            return Ok(());
+        }
+        match PermanentLog::new(env.store).delete_with(&deletion, &env.quota) {
+            Ok(true) => out.push(SessionOut::Deleted { key }),
+            Ok(false) => {}
+            Err(PermanentError::InvalidDeletion) => return Ok(()),
+            // Kept ahead of its message, it takes space: it waits like a message.
+            Err(PermanentError::QuotaReached { .. }) => return self.full(env, key, out),
+            Err(e) => return Err(e.into()),
+        }
+        self.seal(env, &DmPayload::Deleted(key), out)
+    }
+
+    /// No space here for `key`: told to the contact each time, to the person once.
+    fn full<C: Clock + Clone>(
+        &mut self,
+        env: &Env<'_, C>,
+        key: MessageKey,
+        out: &mut Vec<SessionOut>,
+    ) -> Step {
+        if !std::mem::replace(&mut self.full_here, true) {
+            out.push(SessionOut::StorageFull { theirs: false });
+        }
+        self.seal(env, &DmPayload::Full(key), out)
     }
 
     fn seal<C: Clock + Clone>(
@@ -839,16 +1006,43 @@ impl DmSession {
             return Ok(());
         }
         let now = env.clock.mono();
+        let room_free = ROOM_SEND_LIMIT.saturating_sub(self.room_sending.count(now));
+        for _ in 0..room_free {
+            let Some(payload) = self.room_queue.pop_front() else {
+                break;
+            };
+            self.seal(env, &payload, out)?;
+            self.room_sending.hit(now, ROOM_SEND_LIMIT);
+        }
         self.in_flight.retain(|_, sent| now < *sent + ACK_TIMEOUT);
         let busy = self.sending.count(now).max(self.in_flight.len());
         let free = SEND_LIMIT.saturating_sub(busy);
         if free == 0 {
             return Ok(());
         }
+        let deletions = env.outbox.deletions(env.store, &self.pair.peer)?;
+        let deletions = deletions
+            .into_iter()
+            .filter(|d| !self.sent_deletions.contains(&d.target))
+            .take(free)
+            .collect::<Vec<_>>();
+        let mut free = free;
+        for deletion in deletions {
+            let key = deletion.target;
+            self.seal(env, &DmPayload::Delete(deletion), out)?;
+            self.sending.hit(now, SEND_LIMIT);
+            self.sent_deletions.insert(key);
+            self.in_flight.insert(key, now);
+            free -= 1;
+        }
+        if free == 0 {
+            return Ok(());
+        }
         let route = (&self.pair.me, &self.pair.peer, &self.room);
+        let permanent = !self.full_there;
         let waiting = env
             .outbox
-            .next(env.store, env.clock, route, &self.sent, free)?;
+            .next(env.store, env.clock, route, &self.sent, free, permanent)?;
         for message in waiting {
             let key = message.key();
             self.seal(env, &DmPayload::Message(message), out)?;

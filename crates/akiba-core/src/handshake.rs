@@ -24,6 +24,7 @@ use akiba_mls::dm::{DmGroup, Opened, PendingJoin, key_package_owner};
 use akiba_proto::identity::{Identity, Nick, PublicIdentity};
 use akiba_proto::message::Timestamp;
 use akiba_proto::phrase::{AbortReason, ContactCard, PhraseMsg};
+use akiba_proto::room::RoomName;
 use akiba_tor::{ClientAuthPublic, ClientAuthSecret, OnionAddress};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
@@ -130,6 +131,8 @@ pub struct NewContact {
     /// The key we use to reach its private service.
     pub reach_key: ClientAuthSecret,
     pub group: DmGroup,
+    /// The room the phrase also brings into, as both people saw it.
+    pub room: Option<RoomName>,
 }
 
 impl fmt::Debug for NewContact {
@@ -149,6 +152,8 @@ pub enum Event {
         code: VerificationCode,
         peer: PublicIdentity,
         nick: Nick,
+        /// A room phrase: the room it also brings into. Show it too.
+        room: Option<RoomName>,
     },
     Done(Box<NewContact>),
     /// Over, with no contact.
@@ -221,6 +226,7 @@ struct Transcript<'a> {
     joiner_nonce: &'a [u8; 32],
     key_package: &'a [u8],
     joiner_nick: &'a Nick,
+    room: &'a Option<RoomName>,
 }
 
 impl Transcript<'_> {
@@ -234,6 +240,7 @@ impl Transcript<'_> {
             self.joiner_nonce,
             self.key_package,
             self.joiner_nick,
+            self.room,
         ));
         VerificationCode::derive(handshake_key, &hash)
     }
@@ -291,6 +298,7 @@ pub struct IssuerHandshake {
     me: PublicIdentity,
     nick: Nick,
     card: Option<MyCard>,
+    room: Option<RoomName>,
     state: IssuerState,
 }
 
@@ -307,8 +315,16 @@ impl IssuerHandshake {
             me,
             nick,
             card: Some(card),
+            room: None,
             state: IssuerState::WaitHello,
         }
+    }
+
+    /// A room phrase: the exchange also brings into `room`. Its rights are
+    /// checked by the caller, before and at the addition.
+    pub fn for_room(mut self, room: RoomName) -> IssuerHandshake {
+        self.room = Some(room);
+        self
     }
 
     pub fn on_msg(&mut self, msg: PhraseMsg) -> Result<Outcome, HandshakeError> {
@@ -326,6 +342,7 @@ impl IssuerHandshake {
                     issuer: self.me,
                     nick: self.nick.clone(),
                     nonce,
+                    room: self.room.clone(),
                 }])
             }
             (
@@ -354,15 +371,22 @@ impl IssuerHandshake {
                     joiner_nonce: &nonce,
                     key_package: &key_package,
                     joiner_nick: &nick,
+                    room: &self.room,
                 }
                 .code(&self.handshake_key);
                 self.state = IssuerState::Compare {
                     key_package,
                     nick: nick.clone(),
                 };
+                let room = self.room.clone();
                 Outcome {
                     send: Vec::new(),
-                    event: Some(Event::ShowCode { code, peer, nick }),
+                    event: Some(Event::ShowCode {
+                        code,
+                        peer,
+                        nick,
+                        room,
+                    }),
                 }
             }
             (
@@ -402,6 +426,7 @@ impl IssuerHandshake {
                         their_key,
                         reach_key: mine.reach_key,
                         group: *group,
+                        room: self.room.clone(),
                     }))),
                 }
             }
@@ -471,6 +496,8 @@ enum JoinerState {
 pub struct JoinerHandshake {
     handshake_key: Zeroizing<[u8; 32]>,
     nick: Nick,
+    /// The room the issuer's offer named.
+    room: Option<RoomName>,
     /// Our half, used once.
     mine: Option<(PendingJoin, MyCard)>,
     state: JoinerState,
@@ -497,6 +524,7 @@ impl JoinerHandshake {
             JoinerHandshake {
                 handshake_key: Zeroizing::new(*keys.handshake_key()),
                 nick,
+                room: None,
                 mine: Some((pending, card)),
                 state: JoinerState::WaitOffer {
                     commitment,
@@ -526,6 +554,7 @@ impl JoinerHandshake {
                     issuer,
                     nick: issuer_nick,
                     nonce: issuer_nonce,
+                    room,
                 },
             ) => {
                 if issuer == me.public() {
@@ -539,8 +568,10 @@ impl JoinerHandshake {
                     joiner_nonce: &nonce,
                     key_package: &key_package,
                     joiner_nick: &self.nick,
+                    room: &room,
                 }
                 .code(&self.handshake_key);
+                self.room = room.clone();
                 self.state = JoinerState::Compare {
                     issuer,
                     issuer_nick: issuer_nick.clone(),
@@ -557,6 +588,7 @@ impl JoinerHandshake {
                         code,
                         peer: issuer,
                         nick: issuer_nick,
+                        room,
                     }),
                 }
             }
@@ -666,6 +698,7 @@ impl JoinerHandshake {
                 their_key,
                 reach_key: mine.reach_key,
                 group,
+                room: self.room.clone(),
             }))),
         })
     }

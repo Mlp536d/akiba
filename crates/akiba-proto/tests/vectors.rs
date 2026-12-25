@@ -4,6 +4,7 @@ use akiba_proto::identity::Identity;
 use akiba_proto::message::{
     AuthoredMessage, Body, MessageError, MessageId, MessageMode, RoomId, SignedMessage, Timestamp,
 };
+use akiba_proto::wire;
 use sha2::{Digest, Sha256};
 
 const SECRET: [u8; 32] = [1u8; 32];
@@ -12,9 +13,16 @@ const SENT_AT: u64 = 1_800_000_000_000;
 /// Ed25519 signature (RFC 8032, deterministic) of the vector below, frozen at first run.
 const EXPECTED_SIGNATURE: &str = "ec48c05ecc5c2aedc787fe80b0c5c19db4e407f2ec37369a7c3f1373e20daa0f9cd4cda7dec90e819dd1346c4f1683a7f0ea0c6222103a6f238cb6d7f3ee3701";
 
+/// The same message in version 2, frozen at first run too.
+const EXPECTED_SIGNATURE_V2: &str = "ad36032068c8303320a1986348844764d44a39832b7dc69526b596a804269cb021cf02435d7764b7153630c65fcafdfdf9a4f5b341d750b760c67b70891d8d0b";
+
 fn vector_message() -> AuthoredMessage {
+    vector_message_of(1)
+}
+
+fn vector_message_of(version: u16) -> AuthoredMessage {
     AuthoredMessage {
-        version: 1,
+        version,
         room: RoomId([9u8; 32]),
         id: MessageId([3u8; 16]),
         author: Identity::from_secret_bytes(&SECRET).public(),
@@ -102,4 +110,40 @@ fn tampering_is_detected() {
     let mut f = signed.clone();
     f.message.author = Identity::from_secret_bytes(&[2u8; 32]).public();
     assert_eq!(f.verify(), Err(MessageError::BadSignature));
+}
+
+#[test]
+fn version_1_messages_are_still_read_and_verified() {
+    let signature: Vec<u8> = (0..64)
+        .map(|i| u8::from_str_radix(&EXPECTED_SIGNATURE[2 * i..2 * i + 2], 16).unwrap())
+        .collect();
+    let signed = SignedMessage {
+        message: vector_message(),
+        signature: signature.try_into().unwrap(),
+    };
+    let read = wire::decode(&wire::encode(&signed)).unwrap();
+    assert_eq!(read.message.version, 1);
+    assert_eq!(read.verify(), Ok(()));
+    assert_eq!(read, signed);
+}
+
+#[test]
+fn version_2_vector_is_stable() {
+    let m = vector_message_of(2);
+    let mut expected = vec![0x02];
+    expected.extend([0x09; 32]);
+    expected.extend([0x03; 16]);
+    expected.extend(m.author.to_bytes());
+    expected.extend(varint(SENT_AT));
+    expected.push(0x00);
+    let body: Vec<u8> = [&[0x00, 0x05][..], b"hello"].concat();
+    expected.extend(Sha256::digest(&body));
+    assert_eq!(hex(&m.signing_bytes()), hex(&expected));
+    let signature = Identity::from_secret_bytes(&SECRET).sign(b"akiba/msg/v1", &expected);
+    assert_eq!(hex(&signature), EXPECTED_SIGNATURE_V2);
+    let signed = SignedMessage {
+        message: m,
+        signature,
+    };
+    assert_eq!(signed.verify(), Ok(()));
 }

@@ -51,3 +51,31 @@ path = "fuzz_targets/dm_payload.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "deletion"
+path = "fuzz_targets/deletion.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "commit_chain"
+path = "fuzz_targets/commit_chain.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "room_state"
+path = "fuzz_targets/room_state.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "room_frame"
+path = "fuzz_targets/room_frame.rs"
+test = false
+doc = false
+bench = false

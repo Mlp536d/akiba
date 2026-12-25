@@ -33,3 +33,6 @@ jobs:
       - name: Two runtimes
         if: ${{ !cancelled() }}
         run: cargo test --locked -p akiba-core --test runtime -- --ignored --test-threads 1 --nocapture
+      - name: Three runtimes in a room
+        if: ${{ !cancelled() }}
+        run: cargo test --locked -p akiba-core --test room_runtime -- --ignored --test-threads 1 --nocapture

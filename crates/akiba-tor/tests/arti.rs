@@ -423,6 +423,79 @@ async fn oversized_descriptor_is_reported() {
     println!("reported in {:?}", start.elapsed());
 }
 
+/// Memory this process holds, in MiB.
+fn memory_mib() -> u64 {
+    let pid = std::process::id();
+    let (program, args, unit) = if cfg!(windows) {
+        let script = format!("(Get-Process -Id {pid}).WorkingSet64");
+        (
+            "powershell",
+            vec!["-NoProfile".into(), "-Command".into(), script],
+            1,
+        )
+    } else {
+        let args = vec!["-o".into(), "rss=".into(), "-p".into(), pid.to_string()];
+        ("ps", args, 1024)
+    };
+    let out = std::process::Command::new(program)
+        .args(&args)
+        .output()
+        .unwrap();
+    let held: u64 = String::from_utf8(out.stdout)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    held * unit / (1024 * 1024)
+}
+
+/// A contacts service and five rooms, each with all the keys a service takes
+/// (plan 3: one private service per room).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the Tor network"]
+async fn six_private_services_run_together() {
+    let problems = watch_problems();
+    let (host_dir, client_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (host, client) = tokio::join!(connected(host_dir.path()), connected(client_dir.path()));
+    let before = memory_mib();
+    println!("connected, {before} MiB");
+    let start = Instant::now();
+    let mut services = Vec::new();
+    let mut reaching = tokio::task::JoinSet::new();
+    for n in 0..6 {
+        let id = OnionIdentity::generate();
+        let (key, keys) = keys(MAX_AUTHORIZED_CLIENTS);
+        let to = id.address();
+        client.set_client_key(&to, Some(&key)).unwrap();
+        services.push(echo(host.launch(&id, Some(&keys)).unwrap()));
+        let client = client.clone();
+        reaching.spawn(async move {
+            loop {
+                match connect_with_retry(&client, &to, &RetryPolicy::PEER).await {
+                    Ok(mut stream) => {
+                        talk(&mut stream).await;
+                        println!("service {n} reached in {:?}", start.elapsed());
+                        return start.elapsed();
+                    }
+                    Err(e) => println!("service {n}: {e}"),
+                }
+                assert!(start.elapsed() < s(300), "service {n} never reached");
+                tokio::time::sleep(s(5)).await;
+            }
+        });
+    }
+    let times = reaching.join_all().await;
+    println!("{} MiB once all are reached", memory_mib());
+    // Long enough for the descriptors with all the introduction points.
+    tokio::time::sleep(s(90)).await;
+    let added = memory_mib().saturating_sub(before);
+    println!("{added} MiB more for six services, after 90 s");
+    println!("refused by directories: {}", problems.hsdir_rejects());
+    assert!(!problems.descriptor_too_large());
+    assert!(times.iter().all(|t| *t <= s(300)), "{times:?}");
+    assert!(added <= 200, "{added} MiB");
+}
+
 /// The probe says the truth, whatever arti's own status says.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs the Tor network"]

@@ -4,6 +4,8 @@ use std::fmt;
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use sha2::{Digest, Sha256};
+use unicode_normalization::UnicodeNormalization;
+use unicode_security::{GeneralSecurityProfile, MixedScript, confusable_detection::skeleton};
 use zeroize::Zeroizing;
 
 const FINGERPRINT_DOMAIN: &[u8] = b"akiba/fingerprint/v1";
@@ -37,6 +39,9 @@ pub enum NickError {
     TooLong,
     #[error("forbidden character {0:?} in nick")]
     ForbiddenChar(char),
+    /// An invisible or discouraged character, or letters of several alphabets.
+    #[error("misleading nick")]
+    Misleading,
 }
 
 /// Bytes covered by a signature: `[len(domain)] || domain || message`.
@@ -174,24 +179,63 @@ impl fmt::Display for Fingerprint {
     }
 }
 
+/// Letters, digits, `_` and `-`, 1 to `max` characters.
+fn saved_rules(s: &str, max: usize) -> Result<(), NickError> {
+    if s.is_empty() {
+        return Err(NickError::Empty);
+    }
+    if s.chars().count() > max {
+        return Err(NickError::TooLong);
+    }
+    if let Some(c) = s
+        .chars()
+        .find(|c| !(c.is_alphanumeric() || *c == '_' || *c == '-'))
+    {
+        return Err(NickError::ForbiddenChar(c));
+    }
+    Ok(())
+}
+
+/// Rules of a new name (nick or room name): composed (NFC), then the rules of
+/// plan 2, then refused if it could pass for another (UTS 39).
+pub(crate) fn name_rules(s: &str, max: usize) -> Result<String, NickError> {
+    let name: String = s.nfc().collect();
+    saved_rules(&name, max)?;
+    let allowed = name.chars().all(GeneralSecurityProfile::identifier_allowed);
+    if !allowed || !name.as_str().is_single_script() {
+        return Err(NickError::Misleading);
+    }
+    Ok(name)
+}
+
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Nick(String);
 
 impl Nick {
+    /// A new nick, typed or received: composed (NFC), then refused if it could
+    /// pass for another (UTS 39: an identifier character not allowed, such as
+    /// an invisible letter, or letters of more than one alphabet).
     pub fn parse(s: &str) -> Result<Nick, NickError> {
-        if s.is_empty() {
-            return Err(NickError::Empty);
-        }
-        if s.chars().count() > MAX_NICK_CHARS {
-            return Err(NickError::TooLong);
-        }
-        if let Some(c) = s
-            .chars()
-            .find(|c| !(c.is_alphanumeric() || *c == '_' || *c == '-'))
-        {
-            return Err(NickError::ForbiddenChar(c));
-        }
+        name_rules(s, MAX_NICK_CHARS).map(Nick)
+    }
+
+    /// The rules of plan 2, only to read back what the profile saved: a contact
+    /// or a profile named then never becomes unreadable.
+    pub fn from_saved(s: &str) -> Result<Nick, NickError> {
+        saved_rules(s, MAX_NICK_CHARS)?;
         Ok(Nick(s.to_owned()))
+    }
+
+    /// Whether a person could take one nick for the other: same UTS 39
+    /// skeleton, case ignored (`сор` in Cyrillic looks like `cop`, `Il` like `ll`).
+    pub fn looks_like(&self, other: &Nick) -> bool {
+        self.0.to_lowercase() == other.0.to_lowercase() || self.look() == other.look()
+    }
+
+    /// Skeleton, lower case, skeleton again: `M`, `m` and `rn` all meet.
+    fn look(&self) -> String {
+        let once: String = skeleton(&self.0).collect();
+        skeleton(&once.to_lowercase()).collect()
     }
 
     pub fn as_str(&self) -> &str {

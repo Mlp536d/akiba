@@ -1,0 +1,573 @@
+//! Private room state and its rules: who may change what. No I/O.
+//!
+//! [`RoomState::apply`] is the only place that says what is permitted. Every member
+//! of an epoch holds the same state (task 8 keeps it in the MLS group context), so
+//! the same change gives the same answer everywhere.
+
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+use crate::PROTOCOL_VERSION;
+use crate::identity::{Nick, NickError, PublicIdentity, name_rules};
+use crate::message::Timestamp;
+use crate::wire::{WireError, peek_version};
+
+/// Members of a room, owner included.
+pub const MAX_MEMBERS: usize = 100;
+pub const MAX_MODERATORS: usize = 32;
+pub const MAX_BANS: usize = 128;
+/// Former members kept: the most recent.
+pub const MAX_FORMER: usize = 256;
+/// Largest encoded state. A full room takes about half.
+pub const MAX_STATE_BYTES: usize = 65_536;
+
+const MAX_ROOM_NAME_CHARS: usize = 32;
+const MAX_TOPIC_CHARS: usize = 200;
+
+/// Versions of room states this build reads: they appeared with version 2.
+const STATE_VERSIONS: std::ops::RangeInclusive<u16> = 2..=PROTOCOL_VERSION;
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq, Clone, Copy)]
+pub enum RoomNameError {
+    #[error("room name is empty")]
+    Empty,
+    #[error("room name is longer than 32 characters")]
+    TooLong,
+    #[error("forbidden character {0:?} in room name")]
+    ForbiddenChar(char),
+    #[error("misleading room name")]
+    Misleading,
+}
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq, Clone, Copy)]
+pub enum TopicError {
+    #[error("topic is longer than 200 characters")]
+    TooLong,
+    #[error("control character in topic")]
+    ControlChar,
+}
+
+/// Name of a room, without its `#`: the rules of [`Nick`], 32 characters at most.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct RoomName(String);
+
+impl RoomName {
+    /// A typed or received name; one leading `#` is dropped.
+    pub fn parse(s: &str) -> Result<RoomName, RoomNameError> {
+        let bare = s.strip_prefix('#').unwrap_or(s);
+        name_rules(bare, MAX_ROOM_NAME_CHARS)
+            .map(RoomName)
+            .map_err(|e| match e {
+                NickError::Empty => RoomNameError::Empty,
+                NickError::TooLong => RoomNameError::TooLong,
+                NickError::ForbiddenChar(c) => RoomNameError::ForbiddenChar(c),
+                NickError::Misleading => RoomNameError::Misleading,
+            })
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for RoomName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "#{}", self.0)
+    }
+}
+
+/// Topic of a room: 200 characters at most, on one line, empty allowed.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct Topic(String);
+
+impl Topic {
+    /// Refuses control characters, and also the characters that turn text
+    /// around or break the line: they would let a topic disguise what follows.
+    pub fn parse(s: &str) -> Result<Topic, TopicError> {
+        if s.chars().count() > MAX_TOPIC_CHARS {
+            return Err(TopicError::TooLong);
+        }
+        if s.chars().any(|c| c.is_control() || is_layout_control(c)) {
+            return Err(TopicError::ControlChar);
+        }
+        Ok(Topic(s.to_owned()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Bidirectional controls and line or paragraph separators.
+fn is_layout_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061c}'
+            | '\u{200e}'
+            | '\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{2028}'
+            | '\u{2029}'
+    )
+}
+
+impl fmt::Display for Topic {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemberEntry {
+    pub who: PublicIdentity,
+    pub joined_at: Timestamp,
+    /// Copied from the setting on arrival: a later change does not touch it.
+    pub history: bool,
+    /// Who added this member; `None` for the creator.
+    pub invited_by: Option<PublicIdentity>,
+    pub by_phrase: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ban {
+    pub who: PublicIdentity,
+    /// Nick at the time of the ban, to show the list.
+    pub nick: Nick,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoomSettings {
+    /// "Ephemeral only", since that time. Permanent messages written before stay.
+    pub ephemeral_since: Option<Timestamp>,
+    /// "History for new members".
+    pub history: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RoomOp {
+    Add {
+        who: PublicIdentity,
+        at: Timestamp,
+        by_phrase: bool,
+    },
+    Kick(PublicIdentity),
+    Ban {
+        who: PublicIdentity,
+        nick: Nick,
+    },
+    Unban(PublicIdentity),
+    Op(PublicIdentity),
+    Deop(PublicIdentity),
+    Transfer(PublicIdentity),
+    /// The owner leaves nobody in charge: only when there is no moderator.
+    Abandon,
+    Topic(Topic),
+    EphemeralOnly(Option<Timestamp>),
+    History(bool),
+    Leave(PublicIdentity),
+}
+
+/// The last change applied, and who made it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpRecord {
+    pub author: PublicIdentity,
+    pub op: RoomOp,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Role {
+    Owner,
+    Moderator,
+    Member,
+}
+
+/// Order in which simultaneous changes are kept (design 6.4): smaller first.
+/// The owner, then moderators by order of appointment, then members.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum Rank {
+    Owner,
+    Moderator(usize),
+    Member,
+}
+
+/// Who is in charge at an epoch.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Authority {
+    pub owner: Option<PublicIdentity>,
+    pub moderators: Vec<PublicIdentity>,
+}
+
+impl Authority {
+    pub fn rank(&self, who: &PublicIdentity) -> Rank {
+        if self.owner.as_ref() == Some(who) {
+            return Rank::Owner;
+        }
+        match self.moderators.iter().position(|m| m == who) {
+            Some(i) => Rank::Moderator(i),
+            None => Rank::Member,
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq, Clone, Copy)]
+pub enum OpRefusal {
+    #[error("not allowed")]
+    NotAllowed,
+    #[error("the owner cannot be kicked or banned")]
+    OwnerIsProtected,
+    #[error("not a member")]
+    NotAMember,
+    #[error("already a member")]
+    AlreadyMember,
+    #[error("banned")]
+    Banned,
+    #[error("the room is full")]
+    RoomFull,
+    #[error("too many")]
+    TooMany,
+    #[error("nothing to do")]
+    NothingToDo,
+    #[error("the owner must hand the room over first")]
+    OwnerMustHandOver,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoomState {
+    pub name: RoomName,
+    pub topic: Topic,
+    pub owner: Option<PublicIdentity>,
+    /// Order of appointment.
+    pub moderators: Vec<PublicIdentity>,
+    /// Sorted by identity bytes.
+    pub members: Vec<MemberEntry>,
+    /// Oldest first.
+    pub former: Vec<PublicIdentity>,
+    /// Sorted by identity bytes.
+    pub bans: Vec<Ban>,
+    pub settings: RoomSettings,
+    pub rev: u64,
+    pub last: Option<OpRecord>,
+}
+
+impl RoomState {
+    pub fn create(name: RoomName, owner: PublicIdentity, at: Timestamp) -> RoomState {
+        let settings = RoomSettings::default();
+        RoomState {
+            name,
+            topic: Topic::default(),
+            owner: Some(owner),
+            moderators: Vec::new(),
+            members: vec![MemberEntry {
+                who: owner,
+                joined_at: at,
+                history: settings.history,
+                invited_by: None,
+                by_phrase: false,
+            }],
+            former: Vec::new(),
+            bans: Vec::new(),
+            settings,
+            rev: 0,
+            last: None,
+        }
+    }
+
+    pub fn role(&self, who: &PublicIdentity) -> Option<Role> {
+        if !self.is_member(who) {
+            return None;
+        }
+        Some(match self.authority().rank(who) {
+            Rank::Owner => Role::Owner,
+            Rank::Moderator(_) => Role::Moderator,
+            Rank::Member => Role::Member,
+        })
+    }
+
+    pub fn authority(&self) -> Authority {
+        Authority {
+            owner: self.owner,
+            moderators: self.moderators.clone(),
+        }
+    }
+
+    /// Who becomes owner if the owner leaves: the moderator appointed first.
+    pub fn successor(&self) -> Option<PublicIdentity> {
+        self.moderators.first().copied()
+    }
+
+    fn member_index(&self, who: &PublicIdentity) -> Result<usize, usize> {
+        let key = who.to_bytes();
+        self.members
+            .binary_search_by(|m| m.who.to_bytes().cmp(&key))
+    }
+
+    fn is_member(&self, who: &PublicIdentity) -> bool {
+        self.member_index(who).is_ok()
+    }
+
+    fn ban_index(&self, who: &PublicIdentity) -> Result<usize, usize> {
+        let key = who.to_bytes();
+        self.bans.binary_search_by(|b| b.who.to_bytes().cmp(&key))
+    }
+
+    /// The state after `op` by `author`, or why it is refused. `self` is unchanged.
+    pub fn apply(&self, author: PublicIdentity, op: &RoomOp) -> Result<RoomState, OpRefusal> {
+        let role = self.role(&author).ok_or(OpRefusal::NotAllowed)?;
+        let staff = matches!(role, Role::Owner | Role::Moderator);
+        let owner = role == Role::Owner;
+        let needed = match op {
+            RoomOp::Add { .. }
+            | RoomOp::Kick(_)
+            | RoomOp::Ban { .. }
+            | RoomOp::Unban(_)
+            | RoomOp::Topic(_) => staff,
+            RoomOp::Op(_)
+            | RoomOp::Deop(_)
+            | RoomOp::Transfer(_)
+            | RoomOp::Abandon
+            | RoomOp::EphemeralOnly(_)
+            | RoomOp::History(_) => owner,
+            RoomOp::Leave(who) => *who == author,
+        };
+        if !needed {
+            return Err(OpRefusal::NotAllowed);
+        }
+
+        let mut next = self.clone();
+        match op {
+            RoomOp::Add { who, at, by_phrase } => {
+                if self.ban_index(who).is_ok() {
+                    return Err(OpRefusal::Banned);
+                }
+                let Err(slot) = self.member_index(who) else {
+                    return Err(OpRefusal::AlreadyMember);
+                };
+                if self.members.len() >= MAX_MEMBERS {
+                    return Err(OpRefusal::RoomFull);
+                }
+                next.members.insert(
+                    slot,
+                    MemberEntry {
+                        who: *who,
+                        joined_at: *at,
+                        history: self.settings.history,
+                        invited_by: Some(author),
+                        by_phrase: *by_phrase,
+                    },
+                );
+                next.former.retain(|f| f != who);
+            }
+            RoomOp::Kick(who) => {
+                if self.owner.as_ref() == Some(who) {
+                    return Err(OpRefusal::OwnerIsProtected);
+                }
+                next.remove_member(who)?;
+            }
+            RoomOp::Ban { who, nick } => {
+                if self.owner.as_ref() == Some(who) {
+                    return Err(OpRefusal::OwnerIsProtected);
+                }
+                let Err(slot) = self.ban_index(who) else {
+                    return Err(OpRefusal::NothingToDo);
+                };
+                if self.bans.len() >= MAX_BANS {
+                    return Err(OpRefusal::TooMany);
+                }
+                if self.is_member(who) {
+                    next.remove_member(who)?;
+                }
+                next.bans.insert(
+                    slot,
+                    Ban {
+                        who: *who,
+                        nick: nick.clone(),
+                    },
+                );
+            }
+            RoomOp::Unban(who) => {
+                let Ok(i) = self.ban_index(who) else {
+                    return Err(OpRefusal::NothingToDo);
+                };
+                next.bans.remove(i);
+            }
+            RoomOp::Op(who) => {
+                if !self.is_member(who) {
+                    return Err(OpRefusal::NotAMember);
+                }
+                if self.owner.as_ref() == Some(who) || self.moderators.contains(who) {
+                    return Err(OpRefusal::NothingToDo);
+                }
+                if self.moderators.len() >= MAX_MODERATORS {
+                    return Err(OpRefusal::TooMany);
+                }
+                next.moderators.push(*who);
+            }
+            RoomOp::Deop(who) => {
+                if !self.moderators.contains(who) {
+                    return Err(OpRefusal::NothingToDo);
+                }
+                next.moderators.retain(|m| m != who);
+            }
+            RoomOp::Transfer(who) => {
+                if !self.is_member(who) {
+                    return Err(OpRefusal::NotAMember);
+                }
+                if *who == author {
+                    return Err(OpRefusal::NothingToDo);
+                }
+                next.moderators.retain(|m| m != who);
+                if next.moderators.len() >= MAX_MODERATORS {
+                    return Err(OpRefusal::TooMany);
+                }
+                next.moderators.push(author);
+                next.owner = Some(*who);
+            }
+            RoomOp::Abandon => {
+                if self.successor().is_some() {
+                    return Err(OpRefusal::OwnerMustHandOver);
+                }
+                next.owner = None;
+            }
+            RoomOp::Topic(topic) => {
+                if *topic == self.topic {
+                    return Err(OpRefusal::NothingToDo);
+                }
+                next.topic = topic.clone();
+            }
+            RoomOp::EphemeralOnly(since) => {
+                if since.is_some() == self.settings.ephemeral_since.is_some() {
+                    return Err(OpRefusal::NothingToDo);
+                }
+                next.settings.ephemeral_since = *since;
+            }
+            RoomOp::History(on) => {
+                if *on == self.settings.history {
+                    return Err(OpRefusal::NothingToDo);
+                }
+                next.settings.history = *on;
+            }
+            RoomOp::Leave(who) => {
+                if role == Role::Owner {
+                    return Err(OpRefusal::OwnerMustHandOver);
+                }
+                next.remove_member(who)?;
+            }
+        }
+        next.rev = self.rev.checked_add(1).ok_or(OpRefusal::TooMany)?;
+        next.last = Some(OpRecord {
+            author,
+            op: op.clone(),
+        });
+        Ok(next)
+    }
+
+    /// Takes `who` out of the members and of the moderators, into the former
+    /// members (the oldest are forgotten past [`MAX_FORMER`]).
+    fn remove_member(&mut self, who: &PublicIdentity) -> Result<(), OpRefusal> {
+        let i = self.member_index(who).map_err(|_| OpRefusal::NotAMember)?;
+        self.members.remove(i);
+        self.moderators.retain(|m| m != who);
+        self.former.retain(|f| f != who);
+        self.former.push(*who);
+        if self.former.len() > MAX_FORMER {
+            let extra = self.former.len() - MAX_FORMER;
+            self.former.drain(..extra);
+        }
+        Ok(())
+    }
+
+    /// Version, then the state. Does not check the state: see [`RoomState::decode`].
+    pub fn encode(&self) -> Vec<u8> {
+        postcard::to_allocvec(&(PROTOCOL_VERSION, self)).expect("room state encoding cannot fail")
+    }
+
+    /// Strict parse: bounded size, known version read first, no trailing bytes,
+    /// then the rules every state of [`RoomState::apply`] keeps (sorted and unique
+    /// lists, bounds, owner and moderators among the members, nobody banned inside).
+    pub fn decode(bytes: &[u8]) -> Result<RoomState, WireError> {
+        if bytes.len() > MAX_STATE_BYTES {
+            return Err(WireError::TooLarge);
+        }
+        let version = peek_version(bytes)?;
+        if !STATE_VERSIONS.contains(&version) {
+            return Err(WireError::UnsupportedVersion(version));
+        }
+        let ((_, state), rest) = postcard::take_from_bytes::<(u16, RoomState)>(bytes)
+            .map_err(|_| WireError::Malformed)?;
+        if !rest.is_empty() {
+            return Err(WireError::TrailingBytes);
+        }
+        if !state.is_valid() {
+            return Err(WireError::Malformed);
+        }
+        Ok(state)
+    }
+
+    pub(crate) fn is_valid(&self) -> bool {
+        let sorted_members = self
+            .members
+            .windows(2)
+            .all(|w| w[0].who.to_bytes() < w[1].who.to_bytes());
+        let sorted_bans = self
+            .bans
+            .windows(2)
+            .all(|w| w[0].who.to_bytes() < w[1].who.to_bytes());
+        let bounds = self.members.len() <= MAX_MEMBERS
+            && self.moderators.len() <= MAX_MODERATORS
+            && self.bans.len() <= MAX_BANS
+            && self.former.len() <= MAX_FORMER;
+        let owner_ok = match &self.owner {
+            Some(owner) => self.is_member(owner) && !self.moderators.contains(owner),
+            // Only `Abandon` clears the owner, and only without moderators.
+            None => self.moderators.is_empty(),
+        };
+        let moderators_ok = self
+            .moderators
+            .iter()
+            .enumerate()
+            .all(|(i, m)| self.is_member(m) && !self.moderators[..i].contains(m));
+        let former_ok = self
+            .former
+            .iter()
+            .enumerate()
+            .all(|(i, f)| !self.is_member(f) && !self.former[..i].contains(f));
+        let bans_ok = self.bans.iter().all(|b| !self.is_member(&b.who));
+        sorted_members && sorted_bans && bounds && owner_ok && moderators_ok && former_ok && bans_ok
+    }
+}
+
+impl Serialize for RoomName {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+/// Same rules as [`RoomName::parse`], without the `#`: a received name is no
+/// freer than a typed one, and has one encoding only.
+impl<'de> Deserialize<'de> for RoomName {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = <String as Deserialize>::deserialize(deserializer)?;
+        if text.starts_with('#') {
+            return Err(serde::de::Error::custom("room name with its #"));
+        }
+        match RoomName::parse(&text) {
+            Ok(name) if name.0 == text => Ok(name),
+            _ => Err(serde::de::Error::custom("bad room name")),
+        }
+    }
+}
+
+impl Serialize for Topic {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for Topic {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = <String as Deserialize>::deserialize(deserializer)?;
+        Topic::parse(&text).map_err(serde::de::Error::custom)
+    }
+}

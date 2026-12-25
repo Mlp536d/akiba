@@ -145,9 +145,11 @@ Les 5 allers-retours avec la clé ont un P50 de 259 à 748 ms selon les essais :
 
 ## Étape 4 - Ponts
 
-**Non vérifié, en attente de l'accord du porteur pour récupérer lyrebird.** Aucun binaire n'a été téléchargé.
+**Amorçage vérifié le 24/12/2026 dans l'app, avec le vrai lyrebird ; capture réseau encore à faire** (voir plus bas). Le spike lui-même n'a pas été relancé avec lyrebird : l'essai a porté sur `akiba-tor`, qui reprend son code.
 
-Ce qui est écrit et vérifié sans lyrebird :
+lyrebird 0.10.0 vient du Tor Expert Bundle 16.0.4 (Windows x86_64), récupéré par le porteur, signature vérifiée par lui. Les lignes de ponts intégrées viennent du `pt_config.json` de ce même bundle : 7 obfs4 et 2 Snowflake, recopiées à l'identique (comparées par script). Le bundle n'a aucune ligne WebTunnel : ces ponts-là doivent être collés.
+
+Avant lyrebird (19/12/2026), ce qui était écrit et vérifié sans lui :
 
 - le chemin de configuration : `--bridges obfs4` ajoute 5 ponts obfs4 intégrés à Tor Browser, `--bridges snowflake` les 2 ponts Snowflake intégrés, avec un transport géré (`TransportConfigBuilder`, protocole `obfs4` ou `snowflake`, `run_on_startup`) dont le binaire est `lyrebird.exe` (Windows) ou `lyrebird` à côté de l'exécutable, ou dans `--pt-dir`. Les lignes de ponts sont analysées par arti sans erreur. Elles ont été recopiées le 19/12/2026 depuis la liste de Tor Browser (reprise dans `brave-core`, `components/tor/tor_utils.cc`) et seront à reprendre de la source officielle ;
 - sans lyrebird, `spike-tor --bridges obfs4 bootstrap` s'arrête tout de suite avec un message clair : « bridges need lyrebird, not found at C:\Dev\akiba\spikes\tor-onion\target\release\lyrebird.exe (it must ship next to the executable) ». Même chose pour Snowflake ;
@@ -155,15 +157,19 @@ Ce qui est écrit et vérifié sans lyrebird :
 
 | Mesure | Valeur |
 |---|---|
-| Amorçage par un pont obfs4 intégré | non vérifié, lyrebird absent |
-| Chemin de lyrebird | prévu à côté de l'exécutable : `<dossier de l'exe>\lyrebird.exe` sous Windows, `lyrebird` ailleurs |
-| Taille de lyrebird | non vérifié, binaire non récupéré |
-| Amorçage par Snowflake | non vérifié, lyrebird absent |
-| Destinations hors Tor de Snowflake | non vérifié ; d'après les lignes de ponts : le courtier `https://1098762253.rsc.cdn77.org/` avec les façades `www.cdn77.com` et `www.phpmyadmin.net`, et 9 serveurs STUN (`stun.l.google.com:19302`, `stun.antisip.com:3478`, etc.) |
+| Amorçage par un pont obfs4 intégré | **vérifié** : `bootstrap_through_obfs4` passe, 13 s compilation comprise, dossier de données neuf (7 ponts) |
+| Chemin de lyrebird | à côté de l'exécutable : `<dossier de l'exe>\lyrebird.exe` sous Windows, `lyrebird` ailleurs. Avec cargo 1.100, un binaire de test tourne depuis `target/debug/build/<crate>/<empreinte>/out/`, pas depuis `target/debug/deps/` : lyrebird doit y être copié, et l'empreinte change quand le test est recompilé autrement |
+| Taille de lyrebird | 19 087 360 octets (18,2 Mo), SHA-256 `a4db7e0d98079297231b804dee9f530face815bc1127b19636a158eef77a417c` |
+| Amorçage par Snowflake | **vérifié** : `bootstrap_through_snowflake` passe, 33 s compilation comprise, dossier de données neuf (2 ponts) |
+| Destinations hors Tor de Snowflake | non mesuré (capture à faire) ; d'après les lignes du 24/12/2026 : le courtier `https://1098762253.rsc.cdn77.org/` avec les façades `app.datapacket.com` et `www.datapacket.com`, 8 serveurs STUN (`stun.epygi.com`, `stun.uls.co.za`, `stun.voipgate.com`, `stun.mixvoip.com`, `stun.telnyx.com`, `stun.hot-chilli.net`, `stun.fitauto.ru`, `stun.m-online.net`, tous sur le port 3478), puis les pairs WebRTC donnés par le courtier. Les adresses des lignes (`192.0.2.3`, `192.0.2.4`) ne sont pas jointes : ce sont des adresses de documentation |
+| obfs4 ne joint que les adresses des ponts | non mesuré (capture à faire) |
+| Console ouverte par lyrebird sous Windows | non vérifié : à regarder pendant la capture, l'essai a tourné sans écran observé |
 
 **Dans l'app (23/12/2026)** : `crates/akiba-tor/src/bridges.rs`, testé avec un faux lyrebird qui parle à arti comme le vrai (`src/arti.rs`). Restent à faire avec le vrai : les deux tests ignorés de `crates/akiba-tor/tests/bridges.rs`, les destinations, et sous Windows vérifier que lyrebird n'ouvre pas de console (arti le lance sans l'interdire).
 
-Pour finir l'étape : déposer `lyrebird.exe` (Tor Browser ou Tor Expert Bundle, version notée) dans `target/release/`, puis `$E --data-dir run/bridge-obfs4 --bridges obfs4 bootstrap` et `$E --data-dir run/bridge-snowflake --bridges snowflake bootstrap`, avec `watch-conns.ps1` en route (il surveille aussi le processus `lyrebird`).
+**Dans l'app (24/12/2026)** : les 9 lignes sont dans `bridges::builtin()`, et les deux tests ignorés passent avec le vrai lyrebird. Un choix de ponts intégrés n'est gardé dans le profil que par sa sorte : une mise à jour d'Akiba apporte les nouvelles lignes.
+
+Pour finir l'étape : la capture des connexions pendant les deux tests, dans un PowerShell administrateur. `watch-conns.ps1` prend maintenant `-Names` pour surveiller le binaire de test (`bridges-*`) et `lyrebird`. Attendu : pour obfs4, aucune adresse distante en dehors des 7 adresses des ponts ; pour Snowflake, seulement le CDN du courtier, les serveurs STUN et des pairs WebRTC.
 
 ## Étape 5 - Aucune fuite
 
@@ -280,3 +286,14 @@ Pour le plan 2 : passer ces avis dans `deny.toml` avec leur justification au mom
 2. Exécuter les étapes 2 et 3 sous Linux et macOS (WSL2, Mac d'un proche ou GitHub Actions).
 3. Capture pktmon : faite le 23/12/2026 (étape 5), à refaire sur l'application.
 4. Plan 2 : nouveau groupe d'isolation à chaque nouvel essai vers un pair, délai par essai à régler, compte des clés autorisées côté application, ne pas se fier à `State::Running` pour savoir si le service est joignable. Les erreurs de dépôt de descripteur trop grand ne sont visibles que dans les journaux d'arti : plafonner les clés en amont, et au besoin capter ces erreurs par une couche `tracing` du transport.
+
+## Six services privés ensemble (24/12/2026, plan 3, tâche 12)
+
+Un service privé par salon (ADR 0011) : le coût d'un service arti de plus est mesuré avant d'en dépendre.
+
+- **Test** : `six_private_services_run_together` (`crates/akiba-tor/tests/arti.rs`), sur le vrai réseau Tor, sous Windows 11, profil de compilation « test » (sans optimisation).
+- **Montage** : un même processus avec un transport hôte et un transport client ; six services lancés d'un coup, chacun avec 150 clés autorisées (le plafond) ; le client a une clé par adresse.
+- **Joignabilité** : les six services joints entre 5,6 s et 8,4 s après leur lancement. Aucun échec d'essai.
+- **Mémoire** (ensemble de travail du processus) : 70 Mio les deux transports connectés, 89 Mio une fois les six services joints, 18 Mio de plus qu'au départ 90 s plus tard. Ce chiffre comprend les circuits du client.
+- **Dépôts de descripteurs** : 5 refus par des annuaires, sans effet sur la joignabilité ; aucun descripteur jugé trop grand.
+- **Conclusion** : très en dessous des seuils d'arrêt (5 min, 200 Mo). On garde un service par salon. Vingt salons (le plafond) resteraient dans le même ordre, par extrapolation : non mesuré. Linux et macOS non mesurés (le test tourne dans le flux « Tor » de la CI, lancé à la main).

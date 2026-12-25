@@ -1,11 +1,13 @@
-//! The contacts and what was said with each one, as the core told it. Nothing here is
-//! written to the disk.
+//! The contacts, the private rooms and what was said in each, as the core told it.
+//! Nothing here is written to the disk. The rooms' own half is in `rooms.rs`.
 
 use std::collections::HashMap;
 
-use akiba_core::events::{ContactView, MessageState, MessageView};
+use akiba_core::events::{ContactView, MessageState, MessageView, RoomView};
+use akiba_core::rooms::RoomStatus;
 use akiba_proto::identity::{Nick, PublicIdentity};
 use akiba_proto::message::{Body, MessageKey, MessageMode, RoomId, Timestamp};
+use akiba_proto::room::{OpRecord, Role};
 use slint::SharedString;
 use time::{OffsetDateTime, UtcOffset};
 
@@ -14,8 +16,21 @@ use crate::{ContactRow, MessageRow};
 /// Life of an ephemeral message, in minutes.
 const EPHEMERAL_MINUTES: u64 = 12 * 60;
 
-struct Shown {
-    message: MessageView,
+/// A conversation on screen: a contact's or a room's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Talk {
+    Contact(PublicIdentity),
+    Room(RoomId),
+}
+
+pub(crate) enum Line {
+    Message(MessageView),
+    /// A change of the room, in italics.
+    Notice(OpRecord),
+}
+
+pub(crate) struct Shown {
+    pub(crate) line: Line,
     time: SharedString,
     day: SharedString,
 }
@@ -23,16 +38,40 @@ struct Shown {
 impl Shown {
     fn new(message: MessageView) -> Shown {
         let (day, time) = day_and_time(message.sent_at);
-        Shown { message, time, day }
+        let line = Line::Message(message);
+        Shown { line, time, day }
+    }
+
+    fn message(&self) -> Option<&MessageView> {
+        match &self.line {
+            Line::Message(message) => Some(message),
+            Line::Notice(_) => None,
+        }
+    }
+
+    fn message_mut(&mut self) -> Option<&mut MessageView> {
+        match &mut self.line {
+            Line::Message(message) => Some(message),
+            Line::Notice(_) => None,
+        }
+    }
+
+    fn is(&self, key: &MessageKey) -> bool {
+        self.message().is_some_and(|m| m.key == *key)
     }
 }
 
+/// What was said with a contact or in a room.
 #[derive(Default)]
-pub struct Room {
-    messages: Vec<Shown>,
+pub struct Chat {
+    pub(crate) messages: Vec<Shown>,
     unread: usize,
     /// It has older messages than the ones the core sent.
     pub older: bool,
+    /// No space left for the contact's permanent messages here; for the own ones on the
+    /// contact's side.
+    pub full_here: bool,
+    pub full_there: bool,
     /// Of the next message written here.
     pub mode: MessageMode,
     /// Typed, not sent.
@@ -41,13 +80,21 @@ pub struct Room {
 
 #[derive(Default)]
 pub struct Conversations {
-    me: Option<Nick>,
-    contacts: Vec<ContactView>,
-    /// The rooms of removed contacts stay: the core does not send their messages again if
-    /// they come back.
-    rooms: HashMap<RoomId, Room>,
+    pub(crate) me: Option<Nick>,
+    pub(crate) contacts: Vec<ContactView>,
+    /// The chats of removed contacts stay: the core does not send their messages again
+    /// if they come back.
+    chats: HashMap<RoomId, Chat>,
     places: HashMap<MessageKey, RoomId>,
-    current: Option<PublicIdentity>,
+    pub(crate) current: Option<Talk>,
+    /// The private rooms, sorted by name.
+    pub(crate) rooms: Vec<RoomView>,
+    /// Rooms of the profile that do not read back.
+    pub(crate) unreadable: Vec<RoomId>,
+    /// The last nickname seen of each member of a room, gone or not.
+    pub(crate) nicks: HashMap<PublicIdentity, Nick>,
+    /// The last owner seen of each room.
+    pub(crate) owners: HashMap<RoomId, PublicIdentity>,
 }
 
 impl Conversations {
@@ -57,16 +104,19 @@ impl Conversations {
     }
 
     pub fn set_contacts(&mut self, mut contacts: Vec<ContactView>) {
-        contacts.sort_by_cached_key(|c| (alike(&c.local_name), c.identity.to_bytes()));
+        contacts
+            .sort_by_cached_key(|c| (c.local_name.as_str().to_lowercase(), c.identity.to_bytes()));
         for gone in &self.contacts {
             let kept = contacts.iter().any(|c| c.identity == gone.identity);
-            if let Some(room) = self.rooms.get_mut(&gone.room).filter(|_| !kept) {
-                room.unread = 0;
-                room.draft = SharedString::default();
+            if let Some(chat) = self.chats.get_mut(&gone.room).filter(|_| !kept) {
+                chat.unread = 0;
+                chat.draft = SharedString::default();
             }
         }
         self.contacts = contacts;
-        self.current = self.current.filter(|id| self.contact(id).is_some());
+        if let Some(Talk::Contact(id)) = self.current {
+            self.current = self.contact(&id).is_some().then_some(Talk::Contact(id));
+        }
     }
 
     pub fn set_online(&mut self, id: &PublicIdentity, online: bool) {
@@ -87,12 +137,28 @@ impl Conversations {
         self.contacts.iter().find(|c| c.identity == *id)
     }
 
+    /// The contact on screen, if it is a contact's conversation.
     pub fn current(&self) -> Option<&ContactView> {
-        self.contact(self.current.as_ref()?)
+        match self.current? {
+            Talk::Contact(id) => self.contact(&id),
+            Talk::Room(_) => None,
+        }
+    }
+
+    pub fn talk(&self) -> Option<Talk> {
+        self.current
     }
 
     pub fn open(&mut self, id: PublicIdentity) {
-        self.current = Some(id);
+        self.current = Some(Talk::Contact(id));
+    }
+
+    /// Where the messages of this conversation are kept.
+    pub fn chat_of(&self, talk: Talk) -> Option<RoomId> {
+        match talk {
+            Talk::Contact(id) => self.contact(&id).map(|c| c.room),
+            Talk::Room(id) => Some(id),
+        }
     }
 
     /// The contact at this place in [`Conversations::contact_rows`].
@@ -101,28 +167,83 @@ impl Conversations {
         Some(self.contacts.get(index)?.identity)
     }
 
-    pub fn room(&mut self, id: RoomId) -> &mut Room {
-        self.rooms.entry(id).or_default()
+    pub fn chat(&mut self, id: RoomId) -> &mut Chat {
+        self.chats.entry(id).or_default()
     }
 
+    /// A message already shown keeps its text, its room and its date: only its state
+    /// follows. What was read on the screen does not change afterwards.
     pub fn add(&mut self, message: MessageView) {
         let key = message.key;
         let new = self.me.is_some() && message.state == MessageState::Received;
-        let known = self.places.insert(key, message.room);
-        let room = self.rooms.entry(known.unwrap_or(message.room)).or_default();
-        let shown = Shown::new(message);
-        let place = known.and_then(|_| room.messages.iter().rposition(|m| m.message.key == key));
-        match place {
-            Some(place) => room.messages[place] = shown,
+        let room = *self.places.entry(key).or_insert(message.room);
+        let chat = self.chats.entry(room).or_default();
+        let place = chat.messages.iter().rposition(|m| m.is(&key));
+        match place.and_then(|place| chat.messages[place].message_mut()) {
+            Some(shown) => shown.state = message.state,
             None => {
-                room.messages.push(shown);
-                room.unread += usize::from(new);
+                chat.messages.push(Shown::new(message));
+                chat.unread += usize::from(new);
             }
         }
     }
 
+    /// A change of a room: shown in it, not counted as new.
+    pub fn add_notice(&mut self, room: RoomId, at: Timestamp, notice: OpRecord) {
+        let (day, time) = day_and_time(at);
+        let line = Line::Notice(notice);
+        self.chat(room).messages.push(Shown { line, time, day });
+    }
+
+    /// Older messages than the ones shown, oldest first: before them, and not new.
+    pub fn add_older(&mut self, id: RoomId, messages: Vec<MessageView>, more: bool) {
+        let mut older = Vec::new();
+        for message in messages {
+            if self.places.contains_key(&message.key) {
+                continue;
+            }
+            self.places.insert(message.key, id);
+            older.push(Shown::new(message));
+        }
+        let chat = self.chat(id);
+        chat.messages.splice(0..0, older);
+        chat.older = more;
+    }
+
+    /// Nothing is left of this conversation on this computer.
+    pub fn erase(&mut self, id: RoomId) {
+        let chat = self.chats.entry(id).or_default();
+        for shown in chat.messages.drain(..) {
+            if let Some(message) = shown.message() {
+                self.places.remove(&message.key);
+            }
+        }
+        chat.unread = 0;
+        chat.older = false;
+        chat.full_here = false;
+    }
+
+    /// The key of the message at this place in [`Conversations::message_rows`], if it
+    /// can be deleted for everyone.
+    pub fn deletable_at(&self, id: &RoomId, index: i32) -> Option<MessageKey> {
+        let chat = self.chats.get(id)?;
+        let message = chat.messages.get(usize::try_from(index).ok()?)?.message()?;
+        self.deletable(id, message).then_some(message.key)
+    }
+
     pub fn delivered(&mut self, key: &MessageKey) {
         self.set_state(key, MessageState::Delivered);
+        let chat = self.places.get(key).and_then(|id| self.chats.get_mut(id));
+        // A permanent one got through: there is space again.
+        if let Some(chat) = chat {
+            let permanent = |m: &Shown| {
+                m.message()
+                    .is_some_and(|m| m.key == *key && m.mode == MessageMode::Permanent)
+            };
+            if chat.messages.iter().any(permanent) {
+                chat.full_there = false;
+            }
+        }
     }
 
     pub fn refused(&mut self, key: &MessageKey) {
@@ -130,36 +251,48 @@ impl Conversations {
     }
 
     fn set_state(&mut self, key: &MessageKey, state: MessageState) {
-        let room = self.places.get(key).and_then(|id| self.rooms.get_mut(id));
-        let messages = room.into_iter().flat_map(|r| r.messages.iter_mut().rev());
-        for shown in messages.filter(|m| m.message.key == *key).take(1) {
-            shown.message.state = state;
+        let chat = self.places.get(key).and_then(|id| self.chats.get_mut(id));
+        let messages = chat.into_iter().flat_map(|r| r.messages.iter_mut().rev());
+        let mut messages = messages.filter_map(Shown::message_mut);
+        if let Some(message) = messages.find(|m| m.key == *key) {
+            message.state = state;
         }
+    }
+
+    /// Deleted for everyone, here or on the other side.
+    pub fn deleted(&mut self, key: &MessageKey) {
+        self.expired(key);
     }
 
     pub fn expired(&mut self, key: &MessageKey) {
         let room = self.places.remove(key);
-        let Some(room) = room.and_then(|id| self.rooms.get_mut(&id)) else {
+        let Some(chat) = room.and_then(|id| self.chats.get_mut(&id)) else {
             return;
         };
         // The oldest go first.
-        if let Some(place) = room.messages.iter().position(|m| m.message.key == *key) {
-            room.messages.remove(place);
+        if let Some(place) = chat.messages.iter().position(|m| m.is(key)) {
+            chat.messages.remove(place);
         }
     }
 
     /// The person sees this conversation.
     pub fn read(&mut self, id: RoomId) {
-        self.room(id).unread = 0;
+        self.chat(id).unread = 0;
+    }
+
+    /// New messages of this chat, for the left column.
+    pub(crate) fn unread(&self, id: &RoomId) -> i32 {
+        let unread = self.chats.get(id).map_or(0, |chat| chat.unread);
+        i32::try_from(unread).unwrap_or(i32::MAX)
     }
 
     /// Whether another name, this person's own included, could be taken for this one.
     fn ambiguous(&self, contact: &ContactView) -> bool {
-        let name = alike(&contact.local_name);
+        let name = &contact.local_name;
         let others = self.contacts.iter();
         let mut others = others.filter(|c| c.identity != contact.identity);
-        others.any(|c| alike(&c.local_name) == name)
-            || self.me.as_ref().is_some_and(|me| alike(me) == name)
+        others.any(|c| c.local_name.looks_like(name))
+            || self.me.as_ref().is_some_and(|me| me.looks_like(name))
     }
 
     /// `lina`, or `lina#a3f9c2e1` when the name alone could mislead.
@@ -177,11 +310,14 @@ impl Conversations {
             Some((name, prefix)) => (name, Some(prefix)),
             None => (typed, None),
         };
-        let name = name.to_lowercase();
+        // A name saved under the rules of plan 2 can still be typed.
+        let Ok(name) = Nick::parse(name).or_else(|_| Nick::from_saved(name)) else {
+            return Err(format!("{typed} is not one of your contacts."));
+        };
         let named = self.contacts.iter();
         let named = named.filter(|c| {
             let matches = |p| c.fingerprint.matches_prefix(p).unwrap_or(false);
-            alike(&c.local_name) == name && prefix.is_none_or(matches)
+            c.local_name.looks_like(&name) && prefix.is_none_or(matches)
         });
         let named: Vec<_> = named.collect();
         match named.as_slice() {
@@ -194,7 +330,7 @@ impl Conversations {
         }
     }
 
-    pub fn contact_rows(&self, selected: Option<PublicIdentity>) -> Vec<ContactRow> {
+    pub fn contact_rows(&self, selected: Option<Talk>) -> Vec<ContactRow> {
         let row = |contact: &ContactView| ContactRow {
             name: contact.local_name.as_str().into(),
             key: match self.ambiguous(contact) {
@@ -202,59 +338,106 @@ impl Conversations {
                 false => SharedString::default(),
             },
             online: contact.online,
-            unread: self
-                .rooms
-                .get(&contact.room)
-                .map_or(0, |room| i32::try_from(room.unread).unwrap_or(i32::MAX)),
-            selected: selected == Some(contact.identity),
+            unread: self.unread(&contact.room),
+            selected: selected == Some(Talk::Contact(contact.identity)),
         };
         self.contacts.iter().map(row).collect()
     }
 
-    pub fn message_rows(&self, contact: &ContactView, now: Timestamp) -> Vec<MessageRow> {
-        let Some(room) = self.rooms.get(&contact.room) else {
+    /// The messages of the conversation on screen, and the changes of a room.
+    pub fn message_rows(
+        &self,
+        talk: Talk,
+        now: Timestamp,
+        chosen: Option<MessageKey>,
+    ) -> Vec<MessageRow> {
+        let Some((id, chat)) = self
+            .chat_of(talk)
+            .and_then(|id| Some((id, self.chats.get(&id)?)))
+        else {
             return Vec::new();
         };
-        let theirs = SharedString::from(self.label(contact));
-        let mine = self.me.as_ref().map(Nick::as_str).unwrap_or("me");
-        let mine = SharedString::from(mine);
+        let mut names: HashMap<PublicIdentity, SharedString> = HashMap::new();
+        let mut name = |message: &MessageView| -> SharedString {
+            let author = message.author;
+            let made = || match talk {
+                Talk::Contact(id) => match message.state {
+                    MessageState::Received => self.contact(&id).map(|c| self.label(c)),
+                    _ => self.me.as_ref().map(Nick::to_string),
+                },
+                Talk::Room(room) => self.room_view(&room).map(|r| self.who(r, &author)),
+            };
+            let made = || SharedString::from(made().unwrap_or_else(|| "me".into()));
+            names.entry(author).or_insert_with(made).clone()
+        };
         let (mut day, _) = day_and_time(now);
-        let row = |shown: &Shown| {
-            let message = &shown.message;
-            let nick = match message.state {
-                MessageState::Received => &theirs,
-                MessageState::Pending | MessageState::Delivered | MessageState::Refused => &mine,
-            };
-            let (text, action) = match &message.body {
-                Body::Text(text) => (text.into(), false),
-                Body::Action(text) => (slint::format!("{nick} {text}"), true),
-            };
+        let mut rows = Vec::with_capacity(chat.messages.len());
+        for shown in &chat.messages {
             let new_day = day != shown.day;
             if new_day {
                 day = shown.day.clone();
             }
-            MessageRow {
-                day: if new_day { day.clone() } else { "".into() },
-                left: match message.mode {
-                    MessageMode::Ephemeral => time_left(message.sent_at, now),
-                    MessageMode::Permanent => SharedString::default(),
-                },
-                permanent: message.mode == MessageMode::Permanent,
-                time: shown.time.clone(),
-                nick: nick.clone(),
-                text,
-                action,
-                pending: message.state == MessageState::Pending,
-                refused: message.state == MessageState::Refused,
-            }
-        };
-        room.messages.iter().map(row).collect()
+            let day = if new_day { day.clone() } else { "".into() };
+            let row = match &shown.line {
+                Line::Message(message) => {
+                    let nick = name(message);
+                    let (text, action) = match &message.body {
+                        Body::Text(text) => (text.into(), false),
+                        Body::Action(text) => (slint::format!("{nick} {text}"), true),
+                    };
+                    MessageRow {
+                        day,
+                        left: match message.mode {
+                            MessageMode::Ephemeral => time_left(message.sent_at, now),
+                            MessageMode::Permanent => SharedString::default(),
+                        },
+                        permanent: message.mode == MessageMode::Permanent,
+                        time: shown.time.clone(),
+                        nick,
+                        text,
+                        action,
+                        notice: false,
+                        pending: message.state == MessageState::Pending,
+                        refused: message.state == MessageState::Refused,
+                        deletable: self.deletable(&id, message),
+                        chosen: chosen == Some(message.key),
+                    }
+                }
+                Line::Notice(notice) => {
+                    let Talk::Room(room) = talk else { continue };
+                    MessageRow {
+                        day,
+                        time: shown.time.clone(),
+                        nick: "*".into(),
+                        text: self.notice_text(&room, notice).into(),
+                        action: true,
+                        notice: true,
+                        ..MessageRow::default()
+                    }
+                }
+            };
+            rows.push(row);
+        }
+        rows
     }
 }
 
-/// Names a person could take for one another.
-fn alike(name: &Nick) -> String {
-    name.as_str().to_lowercase()
+impl Conversations {
+    /// A permanent message the core can delete for everyone: one of the own, or in a
+    /// room this person is still in, anyone's as its owner or one of its moderators.
+    fn deletable(&self, chat: &RoomId, message: &MessageView) -> bool {
+        if message.mode != MessageMode::Permanent {
+            return false;
+        }
+        match self.room_view(chat) {
+            Some(room) => {
+                room.status == RoomStatus::Active
+                    && (message.author == room.me
+                        || matches!(room.my_role, Some(Role::Owner | Role::Moderator)))
+            }
+            None => !self.is_unreadable(chat) && message.state != MessageState::Received,
+        }
+    }
 }
 
 fn with_key(contact: &ContactView) -> String {

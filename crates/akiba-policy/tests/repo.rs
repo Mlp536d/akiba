@@ -398,6 +398,77 @@ fn docs_use_plain_hyphens() {
     );
 }
 
+/// The crate that may open connections (ADR 0002, 0011).
+const NETWORK_CRATE: &str = "akiba-tor";
+
+/// Types and libraries that reach the network without going through Tor.
+const NETWORK_NAMES: [&str; 9] = [
+    "TcpStream",
+    "TcpListener",
+    "TcpSocket",
+    "UdpSocket",
+    "ToSocketAddrs",
+    "lookup_host",
+    "reqwest",
+    "hyper",
+    "arti_client",
+];
+
+#[test]
+fn only_akiba_tor_opens_connections() {
+    let root = repo_root();
+    let mut violations = Vec::new();
+    // This crate names them to forbid them.
+    let outside: Vec<PathBuf> = crate_dirs()
+        .into_iter()
+        .filter(|d| {
+            !d.file_name()
+                .is_some_and(|n| n == NETWORK_CRATE || n == "akiba-policy")
+        })
+        .collect();
+
+    let mut sources = files(&root.join("fuzz/fuzz_targets"), &has_ext("rs"));
+    for dir in &outside {
+        sources.extend(files(dir, &has_ext("rs")));
+    }
+    for path in sources {
+        for (n, line) in read(&path).lines().enumerate() {
+            let code = rust_code(line);
+            for name in NETWORK_NAMES {
+                if has_word(code, name) {
+                    violations.push(format!(
+                        "{}:{}: `{name}` belongs in {NETWORK_CRATE}",
+                        rel(&path),
+                        n + 1
+                    ));
+                }
+            }
+        }
+    }
+
+    let mut manifests = vec![root.join("fuzz/Cargo.toml")];
+    manifests.extend(outside.iter().map(|d| d.join("Cargo.toml")));
+    for path in manifests {
+        for (n, line) in read(&path).lines().enumerate() {
+            let code = toml_code(line);
+            for name in ["reqwest", "hyper", "arti-client"] {
+                if code.contains(name) {
+                    violations.push(format!(
+                        "{}:{}: `{name}` belongs in {NETWORK_CRATE}",
+                        rel(&path),
+                        n + 1
+                    ));
+                }
+            }
+        }
+    }
+
+    fail(
+        violations,
+        "only akiba-tor opens connections (CLAUDE.md rule 1)",
+    );
+}
+
 #[test]
 fn helpers_recognise_what_they_must() {
     assert!(has_word("unsafe { x }", "unsafe"));

@@ -6,10 +6,11 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+use akiba_core::Connection;
 use akiba_core::contacts::{Contact, ContactBook, MAX_CONTACTS, OnionKeys};
 use akiba_core::events::{
     Command, ContactView, Event, ExchangeId, ExchangeOutcome, MessageState, MessageView,
-    PhraseText, UserError,
+    PhraseText, Target, UserError,
 };
 use akiba_core::framing::{read_frame, write_frame};
 use akiba_core::handshake::{InviteId, NewContact};
@@ -17,7 +18,7 @@ use akiba_core::phrase::{Phrase, VerificationCode};
 use akiba_core::runtime::{Runtime, RuntimeHandle};
 use akiba_core::session::{AuthStep, ClientAuth, ServerAuth};
 use akiba_messages::clock::{Clock, ManualClock};
-use akiba_messages::permanent::PermanentLog;
+use akiba_messages::permanent::{PermanentLog, Quota};
 use akiba_mls::dm::DmGroup;
 use akiba_proto::identity::{Identity, Nick, PublicIdentity};
 use akiba_proto::message::{Body, MessageKey, MessageMode, RoomId, SignedMessage, Timestamp};
@@ -163,7 +164,7 @@ impl<T: Transport + Clone> Node<T> {
     }
 
     async fn create_phrase(&mut self) -> (InviteId, PhraseText) {
-        self.send(Command::CreatePhrase).await;
+        self.send(Command::CreatePhrase { room: None }).await;
         self.wait("phrase", |e| match e {
             Event::PhraseCreated { id, phrase, .. } => Some((*id, copy(phrase))),
             _ => None,
@@ -182,6 +183,7 @@ impl<T: Transport + Clone> Node<T> {
                 code,
                 peer,
                 nick,
+                room: None,
             } => Some((*id, *code, *peer, nick.clone())),
             _ => None,
         })
@@ -216,7 +218,7 @@ impl<T: Transport + Clone> Node<T> {
 
     async fn say(&mut self, to: PublicIdentity, mode: MessageMode, text: &str) -> MessageKey {
         self.send(Command::Send {
-            to,
+            to: Target::Contact(to),
             mode,
             body: Body::Text(text.into()),
         })
@@ -489,7 +491,12 @@ async fn no_message_text_or_phrase_in_logs() {
     let text = "marker-in-a-message-5208";
     let key = kenji.say(lina.me(), MessageMode::Permanent, text).await;
     kenji.delivered(key).await;
-    kenji.send(Command::RemoveContact(lina.me())).await;
+    kenji
+        .send(Command::RemoveContact {
+            id: lina.me(),
+            erase: false,
+        })
+        .await;
     kenji.contacts(0).await;
     lina.join(&typed("wrongword-5208 b c d e f")).await;
     lina.error().await;
@@ -530,6 +537,21 @@ async fn two_runtimes_over_real_tor() {
 // The phrase exchange.
 
 #[tokio::test(start_paused = true)]
+async fn a_room_phrase_needs_a_room_one_may_invite_into() {
+    let (_net, mut kenji, _lina) = strangers();
+    let room = akiba_proto::message::RoomId([7; 32]);
+    kenji.send(Command::CreatePhrase { room: Some(room) }).await;
+    assert_eq!(kenji.error().await, UserError::NotInRoom);
+    assert!(
+        kenji
+            .within(s(5), |e| matches!(e, Event::PhraseCreated { .. })
+                .then_some(()))
+            .await
+            .is_none()
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn codes_that_differ_add_nobody() {
     let (_net, mut kenji, mut lina) = strangers();
     let (_, kenji_id, lina_id) = exchange(&mut kenji, &mut lina).await;
@@ -559,10 +581,23 @@ async fn a_phrase_serves_once_even_during_the_exchange() {
     let (id, ..) = lina.code().await;
     lina.send(Command::ConfirmCode(id)).await;
     assert!(matches!(kenji.ended().await, ExchangeOutcome::Added(_)));
-    // Then the temporary service is gone.
+    // Then nobody else gets in.
     tokio::time::sleep(s(120)).await;
     noor.join(&phrase).await;
-    assert_eq!(noor.error().await, UserError::PhraseUnreachable);
+    assert!(shut_out(&mut noor).await);
+}
+
+/// The end of an exchange with a phrase that leads nowhere any more.
+async fn shut_out<T: Transport + Clone>(node: &mut Node<T>) -> bool {
+    let end = node.wait("refused", |e| match e {
+        Event::ExchangeEnded { outcome, .. } => Some(Ok(outcome.clone())),
+        Event::Error(error) => Some(Err(error.clone())),
+        _ => None,
+    });
+    matches!(
+        end.await,
+        Ok(ExchangeOutcome::Interrupted { known: false }) | Err(UserError::PhraseUnreachable)
+    )
 }
 
 #[tokio::test(start_paused = true)]
@@ -610,7 +645,8 @@ async fn an_exchange_cut_in_the_middle_is_interrupted() {
     let outcome = lina.ended().await;
     assert!(matches!(
         outcome,
-        ExchangeOutcome::Interrupted | ExchangeOutcome::Refused(AbortReason::Cancelled)
+        ExchangeOutcome::Interrupted { known: false }
+            | ExchangeOutcome::Refused(AbortReason::Cancelled)
     ));
     drop(home);
 }
@@ -665,7 +701,12 @@ async fn a_removed_contact_is_cut_off() {
         net.authorized_sizes(&kenji.home.onion).last(),
         Some(&Some(2))
     );
-    kenji.send(Command::RemoveContact(lina.me())).await;
+    kenji
+        .send(Command::RemoveContact {
+            id: lina.me(),
+            erase: false,
+        })
+        .await;
     kenji.contacts(0).await;
     lina.online(kenji.me(), false).await;
     assert_eq!(
@@ -684,7 +725,7 @@ async fn a_removed_contact_is_cut_off() {
     assert!(lina.within(s(1800), back).await.is_none());
     kenji
         .send(Command::Send {
-            to: lina.me(),
+            to: Target::Contact(lina.me()),
             mode: MessageMode::Ephemeral,
             body: Body::Text("nobody".into()),
         })
@@ -705,7 +746,12 @@ async fn what_waits_for_a_removed_contact_leaves_once_they_are_back() {
     ] {
         waiting.push((kenji.say(lina_id, mode, text).await, text));
     }
-    kenji.send(Command::RemoveContact(lina_id)).await;
+    kenji
+        .send(Command::RemoveContact {
+            id: lina_id,
+            erase: false,
+        })
+        .await;
     kenji.contacts(0).await;
     let mut lina = lina.start(TokioClock(Instant::now()));
     befriend(&mut kenji, &mut lina).await;
@@ -880,7 +926,7 @@ async fn a_message_too_long_is_refused_here() {
     let (_net, mut kenji, lina) = friends().await;
     kenji
         .send(Command::Send {
-            to: lina.me(),
+            to: Target::Contact(lina.me()),
             mode: MessageMode::Permanent,
             body: Body::Text("a".repeat(4097)),
         })
@@ -888,19 +934,18 @@ async fn a_message_too_long_is_refused_here() {
     assert_eq!(kenji.error().await, UserError::MessageTooLong);
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_full_contact_book_neither_issues_nor_types_a_phrase() {
-    let net = MemNetwork::new();
-    let home = Home::new(net.transport(), "kenji");
+/// Fills the contact list of `home` up to [`MAX_CONTACTS`], with strangers.
+fn fill<T: Transport + Clone>(home: &Home<T>) {
     let (store, me) = home.unlock();
     let mut book = ContactBook::load(&store).unwrap();
+    let missing = MAX_CONTACTS - book.iter().count();
     // Several threads: every group takes a while in a debug build.
     let (sender, contacts) = std::sync::mpsc::channel();
     std::thread::scope(|scope| {
         for thread in 0..6 {
-            let (sender, me, home) = (sender.clone(), &me, &home);
+            let (sender, me, home) = (sender.clone(), &me, home);
             scope.spawn(move || {
-                for _ in (thread..MAX_CONTACTS).step_by(6) {
+                for _ in (thread..missing).step_by(6) {
                     sender
                         .send(introduce(me, home, &Stranger::new()).0)
                         .unwrap();
@@ -912,14 +957,34 @@ async fn a_full_contact_book_neither_issues_nor_types_a_phrase() {
     for contact in contacts {
         book.upsert(&store, contact, Timestamp(START)).unwrap();
     }
-    drop((store, book));
-    let mut kenji = home.start(TokioClock(Instant::now()));
+}
+
+/// The list is full: the exchange decides at the end, once it knows who it is.
+#[tokio::test(start_paused = true)]
+async fn a_known_contact_can_exchange_again_when_the_list_is_full() {
+    let (net, mut kenji, mut lina) = strangers();
+    befriend(&mut kenji, &mut lina).await;
+    let clock = TokioClock(Instant::now());
+    let home = kenji.quit().await;
+    fill(&home);
+    let mut kenji = home.start(clock.clone());
+    kenji.contacts(MAX_CONTACTS).await;
+
+    let (_, kenji_id, lina_id) = exchange(&mut kenji, &mut lina).await;
+    kenji.send(Command::ConfirmCode(kenji_id)).await;
+    lina.send(Command::ConfirmCode(lina_id)).await;
+    for node in [&mut kenji, &mut lina] {
+        assert!(matches!(node.ended().await, ExchangeOutcome::Added(_)));
+    }
+
+    let mut noor = Home::new(net.transport(), "noor").start(clock);
+    let (_, kenji_id, noor_id) = exchange(&mut kenji, &mut noor).await;
+    kenji.send(Command::ConfirmCode(kenji_id)).await;
+    noor.send(Command::ConfirmCode(noor_id)).await;
     let full = UserError::ContactsFull { max: MAX_CONTACTS };
-    kenji.send(Command::CreatePhrase).await;
     assert_eq!(kenji.error().await, full);
-    let phrase = typed("yo-yo yo-yo yo-yo yo-yo yo-yo yo-yo");
-    kenji.join(&phrase).await;
-    assert_eq!(kenji.error().await, full);
+    let interrupted = ExchangeOutcome::Interrupted { known: false };
+    assert_eq!(kenji.ended().await, interrupted);
 }
 
 // Connections.
@@ -1021,6 +1086,7 @@ fn introduce<T>(me: &Identity, home: &Home<T>, stranger: &Stranger) -> (NewConta
         their_key: theirs.public(),
         reach_key: ours,
         group,
+        room: None,
     };
     let contact = Contact {
         identity: me.public(),
@@ -1115,6 +1181,7 @@ async fn a_contact_that_lost_the_session_can_open_another() {
         their_key: seen.reach,
         reach_key: ClientAuthSecret::from_bytes(&seen.contact.reach_key.to_bytes()),
         group: seen.group,
+        room: None,
     };
     book.upsert(&store, card, Timestamp(START)).unwrap();
     let mut auth = ServerAuth::new(noor.onion.address());
@@ -1132,6 +1199,8 @@ async fn a_contact_that_lost_the_session_can_open_another() {
     let mut again = call(&transport, &noor, &seen.contact).await;
     let answer = next_frame(&mut again).await.body;
     assert!(matches!(answer, SessionBody::Sync { .. }));
+    // Silent for 61 s, the first one was asked for a pong.
+    assert_eq!(next_frame(&mut first).await.body, SessionBody::Ping);
     assert_eq!(next_frame(&mut first).await.body, SessionBody::Close);
     assert!(read_frame(&mut first).await.is_err());
 }
@@ -1191,7 +1260,12 @@ async fn a_removed_contact_does_not_return_through_a_running_exchange() {
     let (net, mut kenji, mut lina) = friends().await;
     let (_, kenji_id, lina_id) = exchange(&mut kenji, &mut lina).await;
     kenji.send(Command::ConfirmCode(kenji_id)).await;
-    kenji.send(Command::RemoveContact(lina.me())).await;
+    kenji
+        .send(Command::RemoveContact {
+            id: lina.me(),
+            erase: false,
+        })
+        .await;
     kenji.contacts(0).await;
     lina.send(Command::ConfirmCode(lina_id)).await;
     assert_eq!(refused(&kenji.ended().await), Some(AbortReason::Cancelled));
@@ -1235,9 +1309,10 @@ async fn a_conflict_is_told_here_and_not_to_the_other_side() {
     kenji.send(Command::ConfirmCode(kenji_id)).await;
     let name = nick("noor");
     assert_eq!(kenji.error().await, UserError::ContactConflict { name });
-    assert_eq!(kenji.ended().await, ExchangeOutcome::Interrupted);
+    let interrupted = ExchangeOutcome::Interrupted { known: false };
+    assert_eq!(kenji.ended().await, interrupted);
     // As if the connection had been lost.
-    assert_eq!(sam.ended().await, ExchangeOutcome::Interrupted);
+    assert_eq!(sam.ended().await, interrupted);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1363,8 +1438,9 @@ async fn chosen_bridges_are_used_at_once_and_at_the_next_start() {
         assert_eq!(transport.bridges(), config);
     }
     let home = node.quit().await;
-    let kept = Runtime::open(&dir, PASSWORD).unwrap().bridges();
-    assert_eq!(kept, Ok(Some(bridges(BridgeKind::Obfs4))));
+    let kept = Runtime::open(&dir, PASSWORD).unwrap().connection();
+    let obfs4 = Connection::Bridges(bridges(BridgeKind::Obfs4));
+    assert_eq!(kept, Ok(Some(obfs4)));
     let mut node = home.start(clock);
     let shown = node.wait("bridges", bridges_shown).await;
     assert_eq!(shown, Some(BridgeKind::Obfs4));
@@ -1387,16 +1463,18 @@ async fn refused_bridges_change_nothing() {
         UserError::Bridge(BridgeError::LyrebirdMissing(_))
     ));
     let _home = node.quit().await;
-    assert_eq!(Runtime::open(&dir, PASSWORD).unwrap().bridges(), Ok(None));
+    // Never asked, and still not answered.
+    let kept = Runtime::open(&dir, PASSWORD).unwrap().connection();
+    assert_eq!(kept, Ok(None));
 }
 
 #[test]
 fn bridges_that_cannot_be_read_are_never_taken_for_none() {
     // A direct connection could put the person at risk.
     let home = Home::new(MemNetwork::new().transport(), "kenji");
-    // No built-in obfs4 bridges yet, a line refused, an unknown kind, nothing.
+    // No built-in WebTunnel bridges, a line refused, an unknown kind, nothing.
     for (stored, error) in [
-        ("obfs4\n", UserError::Bridge(BridgeError::Empty)),
+        ("webtunnel\n", UserError::Bridge(BridgeError::Empty)),
         (
             "obfs4\nnonsense",
             UserError::Bridge(BridgeError::BadLine { line: 1 }),
@@ -1409,18 +1487,539 @@ fn bridges_that_cannot_be_read_are_never_taken_for_none() {
             .put(Table::Settings, b"bridges", stored.as_bytes())
             .unwrap();
         drop(store);
-        let read = Runtime::open(home.dir.path(), PASSWORD).unwrap().bridges();
+        let read = Runtime::open(home.dir.path(), PASSWORD)
+            .unwrap()
+            .connection();
         assert_eq!(read, Err(error), "{stored:?}");
+    }
+}
+
+#[test]
+fn builtin_bridges_are_kept_by_kind_and_follow_the_application() {
+    // Only the kind is written: an update of Akiba brings the new lines.
+    let home = Home::new(MemNetwork::new().transport(), "kenji");
+    for kind in [BridgeKind::Obfs4, BridgeKind::Snowflake] {
+        let builtin = BridgeConfig::builtin(kind).unwrap();
+        let chosen = Connection::Bridges(builtin);
+        Runtime::open(home.dir.path(), PASSWORD)
+            .unwrap()
+            .set_connection(&chosen)
+            .unwrap();
+        let (store, _) = home.unlock();
+        let stored = store.get(Table::Settings, b"bridges").unwrap().unwrap();
+        assert_eq!(stored.as_slice(), format!("{}\n", kind.name()).as_bytes());
+        drop(store);
+        let read = Runtime::open(home.dir.path(), PASSWORD)
+            .unwrap()
+            .connection();
+        assert_eq!(read, Ok(Some(chosen)));
     }
 }
 
 #[test]
 fn bridges_can_be_chosen_before_tor_starts() {
     let home = Home::new(MemNetwork::new().transport(), "kenji");
-    let config = Some(bridges(BridgeKind::Snowflake));
     let open = || Runtime::open(home.dir.path(), PASSWORD).unwrap();
-    open().set_bridges(config.as_ref()).unwrap();
-    assert_eq!(open().bridges(), Ok(config));
-    open().set_bridges(None).unwrap();
-    assert_eq!(open().bridges(), Ok(None));
+    assert_eq!(open().connection(), Ok(None));
+    for chosen in [
+        Connection::Bridges(bridges(BridgeKind::Snowflake)),
+        Connection::Direct,
+    ] {
+        open().set_connection(&chosen).unwrap();
+        assert_eq!(open().connection(), Ok(Some(chosen)));
+    }
+}
+
+/// An older Akiba calls with a version 1 frame: said once per contact and launch.
+#[tokio::test(start_paused = true)]
+async fn an_older_contact_is_named_once() {
+    let net = MemNetwork::new();
+    let (mut kenji, noor, seen, transport) = with_stranger(&net);
+    let old_hello = SessionFrame {
+        version: 1,
+        body: SessionBody::Hello {
+            nonce: [7; 32],
+            identity: noor.id.public(),
+        },
+    };
+    for _ in 0..3 {
+        let mut stream = transport
+            .connect_once(&seen.contact.onion, IsolationToken::fresh(), s(20))
+            .await
+            .unwrap();
+        send_frame(&mut stream, &old_hello).await;
+        // Nothing to say in version 1: closed.
+        assert!(read_frame(&mut stream).await.is_err());
+    }
+    let told = |e: &Event| match e {
+        Event::Error(UserError::OldVersion { name }) => Some(name.clone()),
+        _ => None,
+    };
+    assert_eq!(kenji.wait("older version", told).await, Some(nick("noor")));
+    assert!(kenji.within(s(60), told).await.is_none());
+    // Someone who is not a contact is not named, nor announced.
+    let stranger = Identity::generate().public();
+    let mut stream = transport
+        .connect_once(&seen.contact.onion, IsolationToken::fresh(), s(20))
+        .await
+        .unwrap();
+    let hello = SessionBody::Hello {
+        nonce: [8; 32],
+        identity: stranger,
+    };
+    let frame = SessionFrame {
+        version: 1,
+        body: hello,
+    };
+    send_frame(&mut stream, &frame).await;
+    assert!(read_frame(&mut stream).await.is_err());
+    assert!(kenji.within(s(5), told).await.is_none());
+}
+
+/// noor reads, but never answers again: no message waits, the ping finds it out.
+#[tokio::test(start_paused = true)]
+async fn an_idle_dead_session_goes_offline_within_90s() {
+    let net = MemNetwork::new();
+    let (mut kenji, noor, seen, transport) = with_stranger(&net);
+    // kenji's calls back never complete.
+    net.set_hanging(&noor.onion.address(), true);
+    let mut stream = call(&transport, &noor, &seen.contact).await;
+    kenji.online(noor.id.public(), true).await;
+    let sync = next_frame(&mut stream).await;
+    send_frame(&mut stream, &sync).await;
+    let start = Instant::now();
+    loop {
+        if next_frame(&mut stream).await.body == SessionBody::Ping {
+            break;
+        }
+    }
+    assert!(
+        (s(59)..s(62)).contains(&start.elapsed()),
+        "{:?}",
+        start.elapsed()
+    );
+    kenji.online(noor.id.public(), false).await;
+    assert!(start.elapsed() <= s(91), "{:?}", start.elapsed());
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_idle_live_session_stays_open_for_a_day() {
+    let (_net, mut kenji, mut lina) = friends().await;
+    let offline = |e: &Event| matches!(e, Event::ContactOnline { online: false, .. }).then_some(());
+    assert!(kenji.within(s(24 * 3600), offline).await.is_none());
+    assert!(lina.within(s(0), offline).await.is_none());
+    one_message_each_way(&mut kenji, &mut lina).await;
+}
+
+/// Both private services down: only the connection of the phrase is left.
+fn phrase_only(net: &MemNetwork, kenji: &Node<MemTransport>, lina: &Node<MemTransport>) {
+    net.set_down(&kenji.home.onion, true);
+    net.set_down(&lina.home.onion, true);
+}
+
+#[tokio::test(start_paused = true)]
+async fn first_messages_arrive_within_seconds_of_the_exchange() {
+    let (net, mut kenji, mut lina) = strangers();
+    phrase_only(&net, &kenji, &lina);
+    befriend(&mut kenji, &mut lina).await;
+    let start = Instant::now();
+    one_message_each_way(&mut kenji, &mut lina).await;
+    assert!(start.elapsed() < s(5), "{:?}", start.elapsed());
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_session_survives_the_end_of_the_phrase_hour() {
+    let (net, mut kenji, mut lina) = strangers();
+    phrase_only(&net, &kenji, &lina);
+    befriend(&mut kenji, &mut lina).await;
+    let offline = |e: &Event| matches!(e, Event::ContactOnline { online: false, .. }).then_some(());
+    assert!(kenji.within(s(3700), offline).await.is_none());
+    assert!(lina.within(s(0), offline).await.is_none());
+    one_message_each_way(&mut kenji, &mut lina).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn nobody_else_enters_the_temporary_service_after_the_exchange() {
+    let (net, mut kenji, mut lina) = strangers();
+    phrase_only(&net, &kenji, &lina);
+    let mut noor = Home::new(net.transport(), "noor").start(TokioClock(Instant::now()));
+    let (_, phrase) = kenji.create_phrase().await;
+    lina.join(&phrase).await;
+    let (kenji_id, ..) = kenji.code().await;
+    let (lina_id, ..) = lina.code().await;
+    kenji.send(Command::ConfirmCode(kenji_id)).await;
+    lina.send(Command::ConfirmCode(lina_id)).await;
+    for node in [&mut kenji, &mut lina] {
+        assert!(matches!(node.ended().await, ExchangeOutcome::Added(_)));
+    }
+    kenji.online(lina.me(), true).await;
+    noor.join(&phrase).await;
+    assert!(shut_out(&mut noor).await);
+    let code = |e: &Event| matches!(e, Event::ExchangeCode { .. }).then_some(());
+    assert!(kenji.within(s(30), code).await.is_none());
+    assert!(noor.within(s(0), code).await.is_none());
+    // The service still carries the session.
+    one_message_each_way(&mut kenji, &mut lina).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lost_phrase_connection_falls_back_to_calls() {
+    let (net, mut kenji, mut lina) = strangers();
+    let (_, phrase) = kenji.create_phrase().await;
+    lina.join(&phrase).await;
+    let (kenji_id, ..) = kenji.code().await;
+    let (lina_id, ..) = lina.code().await;
+    kenji.send(Command::ConfirmCode(kenji_id)).await;
+    lina.send(Command::ConfirmCode(lina_id)).await;
+    for node in [&mut kenji, &mut lina] {
+        assert!(matches!(node.ended().await, ExchangeOutcome::Added(_)));
+    }
+    let (lina_id, clock) = (lina.me(), TokioClock(Instant::now()));
+    kenji.online(lina_id, true).await;
+    // The connection of the phrase ends with lina's runtime.
+    let home = lina.quit().await;
+    kenji.online(lina_id, false).await;
+    // With it, the temporary service.
+    let mut noor = Home::new(net.transport(), "noor").start(clock.clone());
+    noor.join(&phrase).await;
+    assert_eq!(noor.error().await, UserError::PhraseUnreachable);
+    // The usual calls take over.
+    let mut lina = home.start(clock);
+    kenji.online(lina_id, true).await;
+    one_message_each_way(&mut kenji, &mut lina).await;
+}
+
+// Storage limit, erase, delete for everyone, older messages (plan 3, task 5).
+
+impl<T: Transport + Clone> Home<T> {
+    /// With another limit for the permanent messages of each contact.
+    fn start_limited(self, clock: impl Clock + Clone + Send + 'static, quota: Quota) -> Node<T> {
+        let mut profile = Runtime::open(self.dir.path(), PASSWORD).unwrap();
+        profile.set_contact_quota(quota);
+        let handle = profile
+            .start_with(self.transport.clone(), clock, FAST)
+            .unwrap();
+        Node {
+            home: self,
+            handle,
+            seen: Vec::new(),
+        }
+    }
+}
+
+impl<T: Transport + Clone> Node<T> {
+    async fn full(&mut self, room: RoomId, theirs: bool) {
+        self.wait("storage full", |e| {
+            matches!(e, Event::StorageFull { room: r, theirs: t } if *r == room && *t == theirs)
+                .then_some(())
+        })
+        .await;
+    }
+
+    async fn erased(&mut self, room: RoomId) {
+        self.wait("erased", |e| {
+            matches!(e, Event::Erased(r) if *r == room).then_some(())
+        })
+        .await;
+    }
+
+    async fn deleted(&mut self, room: RoomId, key: MessageKey) {
+        self.wait("deleted", |e| {
+            matches!(e, Event::Deleted { room: r, key: k } if *r == room && *k == key).then_some(())
+        })
+        .await;
+    }
+
+    async fn history(&mut self, room: RoomId) -> (Vec<String>, bool) {
+        self.send(Command::ReadOlder { room }).await;
+        self.wait("history", |e| match e {
+            Event::History {
+                room: r,
+                messages,
+                more,
+            } if *r == room => Some((messages.iter().map(text_of).collect(), *more)),
+            _ => None,
+        })
+        .await
+    }
+
+    /// Whether a message with this text comes within `time`.
+    async fn shows(&mut self, time: Duration, text: &str) -> bool {
+        let found = self
+            .within(time, |e| match e {
+                Event::Message(view) => (text_of(view) == text).then_some(()),
+                _ => None,
+            })
+            .await;
+        found.is_some()
+    }
+}
+
+fn text_of(view: &MessageView) -> String {
+    match &view.body {
+        Body::Text(text) | Body::Action(text) => text.clone(),
+    }
+}
+
+/// Room for one short permanent message of a contact, not for two.
+fn room_for_one() -> Quota {
+    let sample = SignedMessage::sign(
+        &Identity::generate(),
+        RoomId([0; 32]),
+        Timestamp(START),
+        MessageMode::Permanent,
+        Body::Text("text-1".into()),
+    )
+    .unwrap();
+    let value = 1 + akiba_proto::wire::encode(&sample).len();
+    let size = akiba_store::record::sealed_len(value).unwrap() as u64;
+    Quota {
+        room: None,
+        author: Some(size + size / 2),
+    }
+}
+
+/// kenji, and lina with room for one message of his; contacts.
+async fn lina_nearly_full() -> (MemNetwork, Node<MemTransport>, Node<MemTransport>) {
+    let net = MemNetwork::new();
+    let clock = TokioClock(Instant::now());
+    let mut kenji = Home::new(net.transport(), "kenji").start(clock.clone());
+    let mut lina = Home::new(net.transport(), "lina").start_limited(clock, room_for_one());
+    befriend(&mut kenji, &mut lina).await;
+    let first = kenji.say(lina.me(), MessageMode::Permanent, "text-1").await;
+    kenji.delivered(first).await;
+    lina.message("text-1").await;
+    (net, kenji, lina)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_full_quota_is_told_to_both_and_messages_arrive_after_an_erase() {
+    let (_net, mut kenji, mut lina) = lina_nearly_full().await;
+    let room = RoomId::direct(&kenji.me(), &lina.me());
+    let second = kenji.say(lina.me(), MessageMode::Permanent, "text-2").await;
+    kenji.full(room, true).await;
+    lina.full(room, false).await;
+    let delivered = |e: &Event| matches!(e, Event::Delivered(k) if *k == second).then_some(());
+    assert!(kenji.within(s(600), delivered).await.is_none());
+    assert!(!lina.shows(s(0), "text-2").await);
+    // Said once per session, not for every message.
+    let third = kenji.say(lina.me(), MessageMode::Permanent, "text-3").await;
+    let again = |e: &Event| matches!(e, Event::StorageFull { .. }).then_some(());
+    assert!(kenji.within(s(60), again).await.is_none());
+    assert!(lina.within(s(0), again).await.is_none());
+
+    lina.send(Command::EraseConversation(room)).await;
+    lina.erased(room).await;
+    lina.message("text-2").await;
+    kenji.delivered(second).await;
+    // Room for one: the next one is refused again.
+    kenji.full(room, true).await;
+    assert!(!lina.shows(s(60), "text-3").await);
+    let _ = third;
+}
+
+#[tokio::test(start_paused = true)]
+async fn ephemeral_messages_still_pass_when_the_quota_is_full() {
+    let (_net, mut kenji, mut lina) = lina_nearly_full().await;
+    let room = RoomId::direct(&kenji.me(), &lina.me());
+    kenji.say(lina.me(), MessageMode::Permanent, "text-2").await;
+    kenji.full(room, true).await;
+    let brief = kenji.say(lina.me(), MessageMode::Ephemeral, "brief").await;
+    lina.message("brief").await;
+    kenji.delivered(brief).await;
+    // And lina's own permanent messages still reach kenji.
+    let back = lina
+        .say(kenji.me(), MessageMode::Permanent, "from lina")
+        .await;
+    kenji.message("from lina").await;
+    lina.delivered(back).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn erasing_keeps_the_contact_and_the_other_copy() {
+    let (_net, mut kenji, mut lina) = friends().await;
+    let (kenji_id, lina_id) = (kenji.me(), lina.me());
+    let room = RoomId::direct(&kenji_id, &lina_id);
+    let clock = TokioClock(Instant::now());
+    let kept = kenji
+        .say(lina_id, MessageMode::Permanent, "both have it")
+        .await;
+    kenji.delivered(kept).await;
+    lina.message("both have it").await;
+    let theirs = lina
+        .say(kenji_id, MessageMode::Permanent, "from lina")
+        .await;
+    kenji.message("from lina").await;
+    lina.delivered(theirs).await;
+    let lina = lina.quit().await;
+    kenji.online(lina_id, false).await;
+    // Waiting messages go with the rest.
+    kenji
+        .say(lina_id, MessageMode::Permanent, "never sent")
+        .await;
+    kenji.send(Command::EraseConversation(room)).await;
+    kenji.erased(room).await;
+
+    let mut kenji = kenji.quit().await.start(clock.clone());
+    assert_eq!(kenji.contacts(1).await[0].identity, lina_id);
+    for text in ["both have it", "from lina", "never sent"] {
+        assert!(!kenji.shows(s(1), text).await, "{text}");
+    }
+    let mut lina = lina.start(clock);
+    lina.message("both have it").await;
+    lina.message("from lina").await;
+    kenji.online(lina_id, true).await;
+    assert!(!lina.shows(s(600), "never sent").await);
+    // Nothing comes back either: what was delivered is not sent again.
+    assert!(!kenji.shows(s(0), "from lina").await);
+    one_message_each_way(&mut kenji, &mut lina).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_message_deleted_while_the_contact_is_away_disappears_there_later() {
+    let (_net, mut kenji, mut lina) = friends().await;
+    let (kenji_id, lina_id) = (kenji.me(), lina.me());
+    let room = RoomId::direct(&kenji_id, &lina_id);
+    let clock = TokioClock(Instant::now());
+    let key = kenji.say(lina_id, MessageMode::Permanent, "regret").await;
+    kenji.delivered(key).await;
+    lina.message("regret").await;
+    let lina = lina.quit().await;
+    kenji.online(lina_id, false).await;
+    kenji.send(Command::DeleteMessage { room, key }).await;
+    kenji.deleted(room, key).await;
+
+    let mut lina = lina.start(clock.clone());
+    lina.message("regret").await;
+    lina.deleted(room, key).await;
+    let mut lina = lina.quit().await.start(clock.clone());
+    lina.contacts(1).await;
+    assert!(!lina.shows(s(5), "regret").await);
+    let mut kenji = kenji.quit().await.start(clock);
+    kenji.contacts(1).await;
+    assert!(!kenji.shows(s(5), "regret").await);
+    // Acknowledged: not sent again.
+    kenji.online(lina_id, true).await;
+    let again = |e: &Event| matches!(e, Event::Deleted { .. }).then_some(());
+    assert!(lina.within(s(600), again).await.is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_my_own_messages_can_be_deleted_here() {
+    let (_net, mut kenji, mut lina) = friends().await;
+    let room = RoomId::direct(&kenji.me(), &lina.me());
+    let theirs = lina.say(kenji.me(), MessageMode::Permanent, "lina's").await;
+    kenji.message("lina's").await;
+    lina.delivered(theirs).await;
+    let brief = kenji.say(lina.me(), MessageMode::Ephemeral, "brief").await;
+    for key in [theirs, brief] {
+        kenji.send(Command::DeleteMessage { room, key }).await;
+        assert_eq!(kenji.error().await, UserError::CannotDelete);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn older_messages_come_by_pages_of_200() {
+    let (_net, kenji, lina) = friends().await;
+    let room = RoomId::direct(&kenji.me(), &lina.me());
+    let home = kenji.quit().await;
+    {
+        let (store, me) = home.unlock();
+        for i in 0..450 {
+            let body = Body::Text(format!("message {i}"));
+            let at = Timestamp(START + i);
+            let message = SignedMessage::sign(&me, room, at, MessageMode::Permanent, body);
+            PermanentLog::new(&store).append(&message.unwrap()).unwrap();
+        }
+    }
+    let mut kenji = home.start(TokioClock(Instant::now()));
+    kenji.message("message 449").await;
+    kenji.message("message 250").await;
+    assert!(!kenji.shows(s(1), "message 249").await);
+    let texts = |range: std::ops::Range<u64>| range.map(|i| format!("message {i}")).collect();
+    assert_eq!(kenji.history(room).await, (texts(50..250), true));
+    assert_eq!(kenji.history(room).await, (texts(0..50), false));
+    assert_eq!(kenji.history(room).await, (Vec::new(), false));
+}
+
+#[tokio::test(start_paused = true)]
+async fn removing_a_contact_forgets_its_ephemeral_messages() {
+    let (_net, mut kenji, mut lina) = friends().await;
+    let key = lina.say(kenji.me(), MessageMode::Ephemeral, "brief").await;
+    kenji.message("brief").await;
+    lina.delivered(key).await;
+    kenji
+        .send(Command::RemoveContact {
+            id: lina.me(),
+            erase: false,
+        })
+        .await;
+    kenji.contacts(0).await;
+    kenji
+        .wait("expired", |e| {
+            matches!(e, Event::Expired(k) if *k == key).then_some(())
+        })
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn removing_a_contact_can_erase_the_conversation() {
+    let (_net, mut kenji, mut lina) = friends().await;
+    let room = RoomId::direct(&kenji.me(), &lina.me());
+    let key = kenji
+        .say(lina.me(), MessageMode::Permanent, "gone with lina")
+        .await;
+    kenji.delivered(key).await;
+    kenji
+        .send(Command::RemoveContact {
+            id: lina.me(),
+            erase: true,
+        })
+        .await;
+    kenji.erased(room).await;
+    let mut kenji = kenji.quit().await.start(TokioClock(Instant::now()));
+    kenji.contacts(0).await;
+    befriend(&mut kenji, &mut lina).await;
+    assert!(!kenji.shows(s(5), "gone with lina").await);
+}
+
+/// An erase cut in the middle is finished at the next start.
+#[tokio::test(start_paused = true)]
+async fn an_interrupted_erase_ends_at_the_next_start() {
+    let (_net, kenji, lina) = friends().await;
+    let room = RoomId::direct(&kenji.me(), &lina.me());
+    let home = kenji.quit().await;
+    {
+        let (store, me) = home.unlock();
+        let log = PermanentLog::new(&store);
+        let count = akiba_messages::permanent::ERASE_BATCH + 5;
+        for i in 0..count {
+            let body = Body::Text(format!("message {i}"));
+            let message = SignedMessage::sign(
+                &me,
+                room,
+                Timestamp(START + i),
+                MessageMode::Permanent,
+                body,
+            );
+            log.append(&message.unwrap()).unwrap();
+        }
+        assert!(!log.erase_step(&room, Timestamp(START)).unwrap());
+        assert!(log.pending_erase(&room).unwrap().is_some());
+    }
+    let mut kenji = home.start(TokioClock(Instant::now()));
+    kenji.contacts(1).await;
+    assert!(
+        !kenji
+            .shows(
+                s(1),
+                &format!("message {}", akiba_messages::permanent::ERASE_BATCH + 4)
+            )
+            .await
+    );
+    let home = kenji.quit().await;
+    let (store, _) = home.unlock();
+    let log = PermanentLog::new(&store);
+    assert!(log.pending_erase(&room).unwrap().is_none());
+    assert_eq!(log.erased_until(&room).unwrap(), Some(Timestamp(START)));
 }

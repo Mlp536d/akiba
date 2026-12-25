@@ -4,16 +4,23 @@
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
 )]
 
+pub mod catch_up;
 pub mod contacts;
 pub mod events;
 pub mod framing;
 pub mod handshake;
+pub mod invites;
 mod link;
 pub mod outbox;
 pub mod phrase;
+pub mod room_link;
+pub mod room_session;
+pub mod rooms;
 pub mod runtime;
 pub mod session;
 mod settings;
+
+pub use settings::Connection;
 
 use hkdf::Hkdf;
 use sha2::Sha256;

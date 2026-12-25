@@ -1,0 +1,348 @@
+// What a private room offers beyond its messages: inviting into it, its settings, and the
+// invitations received. From docs/maquettes/maquette-2-invitation-annuaire.html.
+
+import { ScrollView } from "std-widgets.slint";
+import { Btn } from "button.slint";
+import { Field, Heading, Paragraph } from "form.slint";
+import { Theme } from "theme.slint";
+
+export struct InvitationRow {
+    // "lina invites you to #family (6 members)."
+    text: string,
+    // "#family"
+    room: string,
+    // Accepted: on its way in.
+    joining: bool,
+}
+
+export struct ActionRow {
+    // "Kick"
+    text: string,
+    // "Kick sam"
+    label: string,
+}
+
+export global RoomPanelView {
+    // The room on screen: "#family".
+    in property <string> room;
+    // This person is its owner, or one of its moderators.
+    in property <bool> owner;
+    in property <bool> staff;
+
+    // "Invite to #family": the contacts who are not in it yet.
+    in property <bool> inviting;
+    in property <[string]> invitable;
+    callback open-invite();
+    callback invite(int);
+    callback create-phrase();
+    callback close-invite();
+
+    // "Room settings": the owner changes them, owner and moderators the topic and the bans.
+    in property <bool> settings-open;
+    in property <bool> ephemeral-only;
+    in property <bool> history;
+    in property <string> topic;
+    in property <[string]> bans;
+    callback open-settings();
+    callback close-settings();
+    callback toggle-ephemeral();
+    callback toggle-history();
+    // False: refused, with a notice.
+    callback save-topic(string) -> bool;
+    callback unban(int);
+
+    // The menu of one member: "sam · member", empty when it is closed.
+    in property <string> menu;
+    // "Actions for sam"
+    in property <string> menu-label;
+    in property <[ActionRow]> actions;
+    callback open-member(int);
+    callback act(int);
+    callback close-menu();
+    // The question before an action that cannot be taken back from here.
+    in property <string> question;
+    in property <string> confirm;
+    in property <string> keep;
+    callback confirmed();
+    callback kept();
+
+    // Received: a line in the left column, never a window over the rest.
+    in property <[InvitationRow]> invitations;
+    callback join(int);
+    callback decline(int);
+}
+
+component Separator inherits Rectangle {
+    height: 1px;
+    background: Theme.line;
+}
+
+component PanelTitle inherits Text {
+    font-size: 14px;
+    font-weight: 700;
+    color: Theme.amber;
+    wrap: word-wrap;
+    accessible-role: text;
+}
+
+// "Invite to #family": one of the contacts, or a passphrase for someone else.
+export component InvitePanel inherits VerticalLayout {
+    spacing: 10px;
+    alignment: start;
+
+    // The focus waits here, before the first control: Enter invites nobody by chance.
+    anchor := FocusScope {
+        height: 0px;
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+    }
+    init => { anchor.focus(); }
+
+    PanelTitle {
+        text: "Invite to " + RoomPanelView.room;
+    }
+    Paragraph {
+        text: "Invite one of your contacts, or give a passphrase to someone who is not one yet. They see the name of the room and how many members it has.";
+    }
+    if RoomPanelView.invitable.length == 0: Paragraph {
+        text: "Your contacts are all in the room already.";
+    }
+    if RoomPanelView.invitable.length > 0: people := ScrollView {
+        min-height: min(rows.preferred-height, 60px);
+        preferred-height: rows.preferred-height;
+        max-height: min(rows.preferred-height, 160px);
+        content-width: self.visible-width;
+        content-height: rows.preferred-height;
+        horizontal-scrollbar-policy: always-off;
+        accessible-role: AccessibleRole.list;
+        accessible-label: "Contacts to invite";
+        rows := VerticalLayout {
+            width: people.visible-width;
+            alignment: start;
+            spacing: 4px;
+            for name[i] in RoomPanelView.invitable: HorizontalLayout {
+                alignment: start;
+                Btn {
+                    text: "Invite " + name;
+                    framed: true;
+                    pad-y: 3px;
+                    clicked => { RoomPanelView.invite(i); }
+                }
+            }
+        }
+    }
+    Separator { }
+    HorizontalLayout {
+        alignment: start;
+        spacing: 10px;
+        Btn {
+            text: "Create a passphrase";
+            framed: true;
+            pad-y: 4px;
+            clicked => { RoomPanelView.create-phrase(); }
+        }
+        Btn {
+            text: "Close";
+            framed: true;
+            pad-y: 4px;
+            clicked => { RoomPanelView.close-invite(); }
+        }
+    }
+}
+
+// One setting: a switch for the owner, words for the others.
+component Setting inherits VerticalLayout {
+    in property <string> name;
+    in property <bool> on;
+    in property <bool> changeable;
+    in property <string> about;
+    callback toggled;
+    spacing: 2px;
+    if root.changeable: HorizontalLayout {
+        alignment: start;
+        Btn {
+            text: root.name + ": " + (root.on ? "on" : "off");
+            label: root.name + ", " + (root.on ? "on" : "off");
+            accessible-description: root.on ? "Turns it off" : "Turns it on";
+            framed: true;
+            pad-y: 3px;
+            clicked => { root.toggled(); }
+        }
+    }
+    if !root.changeable: Text {
+        text: root.name + ": " + (root.on ? "on" : "off");
+        color: Theme.fg;
+    }
+    Paragraph {
+        text: root.about;
+        font-size: 12px;
+    }
+}
+
+// "Room settings": its two settings, its topic, the people banned from it.
+export component RoomSettingsPanel inherits VerticalLayout {
+    spacing: 8px;
+    alignment: start;
+
+    anchor := FocusScope {
+        height: 0px;
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+    }
+    init => { anchor.focus(); }
+
+    PanelTitle {
+        text: "Settings of " + RoomPanelView.room;
+    }
+    if !RoomPanelView.owner: Paragraph {
+        text: "Only the owner changes these settings.";
+    }
+    Setting {
+        name: "Ephemeral only";
+        on: RoomPanelView.ephemeral-only;
+        changeable: RoomPanelView.owner;
+        about: "Members send ephemeral messages only. Turning it on does not erase the permanent messages already written.";
+        toggled => { RoomPanelView.toggle-ephemeral(); }
+    }
+    Setting {
+        name: "History for new members";
+        on: RoomPanelView.history;
+        changeable: RoomPanelView.owner;
+        about: "On, a new member also sees the messages written before. Off, a new member only sees what is written after they join.";
+        toggled => { RoomPanelView.toggle-history(); }
+    }
+    Separator { }
+    if RoomPanelView.staff: HorizontalLayout {
+        spacing: 8px;
+        topic := Field {
+            horizontal-stretch: 1;
+            label: "Topic of " + RoomPanelView.room;
+            init => { self.text = RoomPanelView.topic; }
+            accepted => { save.clicked(); }
+        }
+        VerticalLayout {
+            alignment: end;
+            save := Btn {
+                text: "Save the topic";
+                framed: true;
+                pad-y: 4px;
+                clicked => { RoomPanelView.save-topic(topic.text); }
+            }
+        }
+    }
+    Text {
+        text: "Banned";
+        font-size: 12px;
+        color: Theme.muted;
+    }
+    if RoomPanelView.bans.length == 0: Paragraph {
+        text: "Nobody is banned from this room.";
+        font-size: 12px;
+    }
+    if RoomPanelView.bans.length > 0: banned := ScrollView {
+        min-height: min(ban-rows.preferred-height, 30px);
+        preferred-height: ban-rows.preferred-height;
+        max-height: min(ban-rows.preferred-height, 120px);
+        content-width: self.visible-width;
+        content-height: ban-rows.preferred-height;
+        horizontal-scrollbar-policy: always-off;
+        accessible-role: AccessibleRole.list;
+        accessible-label: "People banned from the room";
+        ban-rows := VerticalLayout {
+            width: banned.visible-width;
+            alignment: start;
+            spacing: 2px;
+            for name[i] in RoomPanelView.bans: HorizontalLayout {
+                spacing: 8px;
+                // Drawn as it is: a nickname is chosen by its owner.
+                Text {
+                    text: name;
+                    color: Theme.fg;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                    wrap: word-wrap;
+                }
+                if RoomPanelView.staff: Btn {
+                    text: "Unban";
+                    label: "Unban " + name;
+                    clicked => { RoomPanelView.unban(i); }
+                }
+            }
+        }
+    }
+    HorizontalLayout {
+        alignment: start;
+        Btn {
+            text: "Close";
+            label: "Close the settings";
+            framed: true;
+            pad-y: 4px;
+            clicked => { RoomPanelView.close-settings(); }
+        }
+    }
+}
+
+// The invitations received, at the top of the left column. Nothing here takes the focus.
+export component InvitationList inherits VerticalLayout {
+    if RoomPanelView.invitations.length > 0: Text {
+        text: "INVITATIONS";
+        x: 12px;
+        height: 24px;
+        font-size: 11px;
+        letter-spacing: 0.7px;
+        color: Theme.muted;
+        vertical-alignment: center;
+        accessible-label: "Invitations";
+    }
+    if RoomPanelView.invitations.length > 0: list := ScrollView {
+        vertical-stretch: 0;
+        min-height: min(rows.preferred-height, 60px);
+        preferred-height: rows.preferred-height;
+        max-height: min(rows.preferred-height, 160px);
+        content-width: self.visible-width;
+        content-height: rows.preferred-height;
+        horizontal-scrollbar-policy: always-off;
+        accessible-role: AccessibleRole.list;
+        accessible-label: "Invitations to rooms";
+        rows := VerticalLayout {
+            width: list.visible-width;
+            alignment: start;
+            for invitation[i] in RoomPanelView.invitations: VerticalLayout {
+                padding-left: 12px;
+                padding-right: 8px;
+                padding-top: 3px;
+                padding-bottom: 3px;
+                spacing: 2px;
+                Text {
+                    text: invitation.joining ? "Joining " + invitation.room + "..." : invitation.text;
+                    color: Theme.amber;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                    accessible-live-region: polite;
+                }
+                if !invitation.joining: Text {
+                    text: "Members will see your nickname and that you are online.";
+                    color: Theme.dim;
+                    font-size: 11px;
+                    wrap: word-wrap;
+                }
+                if !invitation.joining: HorizontalLayout {
+                    alignment: start;
+                    spacing: 4px;
+                    Btn {
+                        text: "Join";
+                        label: "Join " + invitation.room;
+                        framed: true;
+                        clicked => { RoomPanelView.join(i); }
+                    }
+                    Btn {
+                        text: "Decline";
+                        label: "Decline the invitation to " + invitation.room;
+                        framed: true;
+                        clicked => { RoomPanelView.decline(i); }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,5 +1,6 @@
 // Adding a contact with a passphrase, from docs/maquettes/maquette-2-invitation-annuaire.html.
-// Unlike there, both sides confirm the code.
+// Both sides confirm the code. A room passphrase also brings into a room: the same panel,
+// named after the room.
 
 import { Btn } from "button.slint";
 import { Field, Heading, Paragraph } from "form.slint";
@@ -27,6 +28,10 @@ export global PhraseView {
     in property <string> code;
     // This side gave the phrase.
     in property <bool> issuer;
+    // "#family" for a room passphrase, on either side; empty otherwise.
+    in property <string> room;
+    // This side gives the room passphrase.
+    in property <bool> inviting;
     // The name they give, and the start of their key.
     in property <string> peer;
     in property <string> peer-key;
@@ -87,7 +92,7 @@ export component PhrasePanel inherits VerticalLayout {
     changed step => { anchor.focus(); }
 
     Text {
-        text: "Add a contact";
+        text: PhraseView.room == "" ? "Add a contact" : PhraseView.inviting ? "Invite to " + PhraseView.room : "Join " + PhraseView.room;
         font-size: 14px;
         font-weight: 700;
         color: Theme.amber;
@@ -166,7 +171,7 @@ export component PhrasePanel inherits VerticalLayout {
                 clicked => { whole.copy-all(); }
             }
             Btn {
-                text: "Cancel";
+                text: PhraseView.inviting ? "Cancel invitation" : "Cancel";
                 framed: true;
                 pad-y: 4px;
                 clicked => { PhraseView.give-up(); }
@@ -187,7 +192,7 @@ export component PhrasePanel inherits VerticalLayout {
     if root.step == PhraseStep.compare: VerticalLayout {
         spacing: 10px;
         Text {
-            text: PhraseView.issuer ? "Someone used this passphrase. Compare this code with them, out loud or on a call:" : "Compare this code with the person who gave you the passphrase, out loud or on a call:";
+            text: PhraseView.issuer ? "Someone used this passphrase. Compare this code with them, out loud or on a call:" : PhraseView.room != "" ? "Compare this code with the person who invited you, out loud or on a call:" : "Compare this code with the person who gave you the passphrase, out loud or on a call:";
             color: Theme.fg;
             wrap: word-wrap;
             accessible-live-region: assertive;
@@ -199,11 +204,14 @@ export component PhrasePanel inherits VerticalLayout {
             color: Theme.amber;
         }
         Paragraph { text: "They call themselves " + PhraseView.peer + ", key " + PhraseView.peer-key + "."; }
+        if !PhraseView.issuer && PhraseView.room != "": Paragraph {
+            text: "It also brings you into " + PhraseView.room + ". Members will see your nickname and that you are online.";
+        }
         HorizontalLayout {
             alignment: start;
             spacing: 10px;
             Btn {
-                text: PhraseView.issuer ? "It matches, add them" : "It matches";
+                text: PhraseView.issuer && PhraseView.room == "" ? "It matches, add them" : "It matches";
                 framed: true;
                 strong: true;
                 pad-y: 4px;
@@ -221,7 +229,7 @@ export component PhrasePanel inherits VerticalLayout {
     if root.step == PhraseStep.added: VerticalLayout {
         spacing: 10px;
         Text {
-            text: PhraseView.peer + " is now one of your contacts.";
+            text: PhraseView.peer + " is now one of your contacts." + (PhraseView.room == "" ? "" : PhraseView.inviting ? " Akiba brings them into " + PhraseView.room + "." : " You enter " + PhraseView.room + " once " + PhraseView.peer + " adds you.");
             color: Theme.fg;
             wrap: word-wrap;
             accessible-live-region: polite;

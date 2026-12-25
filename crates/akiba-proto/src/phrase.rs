@@ -7,6 +7,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::identity::{Nick, PublicIdentity};
+use crate::room::RoomName;
 use crate::wire::{WireError, peek_version};
 
 pub const MAX_KEY_PACKAGE_BYTES: usize = 16 * 1024;
@@ -38,11 +39,13 @@ pub enum PhraseMsg {
     Hello {
         commitment: [u8; 32],
     },
-    /// Issuer.
+    /// Issuer. `room`: the phrase also brings into this room, as both people
+    /// see before they confirm.
     Offer {
         issuer: PublicIdentity,
         nick: Nick,
         nonce: [u8; 32],
+        room: Option<RoomName>,
     },
     /// Joiner.
     Reveal {
@@ -130,7 +133,7 @@ pub fn decode_frame(bytes: &[u8]) -> Result<PhraseFrame, WireError> {
         return Err(WireError::TooLarge);
     }
     let version = peek_version(bytes)?;
-    if !crate::SUPPORTED_VERSIONS.contains(&version) {
+    if !crate::SESSION_VERSIONS.contains(&version) {
         return Err(WireError::UnsupportedVersion(version));
     }
     let frame: PhraseFrame = decode_exact(bytes)?;

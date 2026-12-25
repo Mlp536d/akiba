@@ -1,0 +1,116 @@
+// The members of a room, on the right, by role: from docs/maquettes/maquette-4-fenetre-adaptative.html.
+
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+
+export struct MemberRow {
+    // "Owner", "Moderators" or "Members" for a title; empty for a member.
+    heading: string,
+    // "~" for the owner, "@" for a moderator.
+    sign: string,
+    // "sam", or "sam#a3f9c2e1" when the name alone could mislead.
+    name: string,
+    // "sam, member, online": the role and the presence in words too.
+    label: string,
+    online: bool,
+    // Enter or a click opens a menu of what this person may do to them.
+    menu: bool,
+}
+
+component MemberItem inherits Rectangle {
+    in property <MemberRow> member;
+    callback clicked;
+
+    accessible-role: list-item;
+    accessible-label: root.member.label;
+    accessible-description: root.member.menu ? "Opens what you can do about this member" : "";
+    accessible-item-selectable: true;
+    accessible-item-selected: false;
+    accessible-action-default => { root.clicked(); }
+
+    VerticalLayout {
+        padding-left: 10px;
+        padding-right: 6px;
+        padding-top: 1px;
+        padding-bottom: 1px;
+        HorizontalLayout {
+            spacing: 4px;
+            Text {
+                text: root.member.online ? "●" : "○";
+                color: Theme.fg;
+                accessible-role: none;
+            }
+            Text {
+                text: root.member.sign + root.member.name;
+                color: root.member.online ? Theme.fg : Theme.dim;
+                horizontal-stretch: 1;
+                wrap: word-wrap;
+                accessible-role: none;
+            }
+        }
+    }
+    Rectangle {
+        border-width: focus.has-focus ? 1px : 0px;
+        border-color: Theme.amber;
+    }
+    TouchArea {
+        mouse-cursor: root.member.menu ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+    focus := FocusScope {
+        // See Btn.
+        focus-on-click: false;
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == " " {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+}
+
+export component MembersColumn inherits Rectangle {
+    in property <[MemberRow]> members;
+    // The place of the row in `members`.
+    callback chosen(int);
+    width: 160px;
+
+    Rectangle {
+        x: 0px;
+        width: 1px;
+        background: Theme.line;
+    }
+    list := ScrollView {
+        x: 1px;
+        width: root.width - 1px;
+        content-width: self.visible-width;
+        content-height: rows.preferred-height;
+        horizontal-scrollbar-policy: always-off;
+        accessible-role: AccessibleRole.list;
+        accessible-label: "Members";
+        rows := VerticalLayout {
+            width: list.visible-width;
+            alignment: start;
+            padding-top: 6px;
+            padding-bottom: 6px;
+            for member[i] in root.members: VerticalLayout {
+                if member.heading != "": HorizontalLayout {
+                    padding-left: 10px;
+                    Text {
+                        text: member.heading;
+                        height: 22px;
+                        font-size: 11px;
+                        letter-spacing: 0.7px;
+                        color: Theme.muted;
+                        vertical-alignment: center;
+                    }
+                }
+                if member.heading == "": MemberItem {
+                    member: member;
+                    clicked => { root.chosen(i); }
+                }
+            }
+        }
+    }
+}

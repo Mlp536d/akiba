@@ -1,6 +1,6 @@
 # 0004 - Messages éphémères ou permanents, au choix de l'auteur
 
-- **Date** : 18/12/2026
+- **Date** : 18/12/2026, mise à jour le 24/12/2026 (plan 3 : place disque, effacement, suppression signée)
 - **Statut** : acceptée (décisions du porteur de projet, complétées en conception le 18/12/2026).
 
 ## Contexte
@@ -32,4 +32,6 @@ Les utilisateurs doivent pouvoir écrire de façon éphémère ou permanente. La
 - Il faut synchroniser l'historique permanent sans serveur : échange de résumés entre pairs (ADR 0010).
 - L'interface distingue les deux modes sans s'appuyer sur la couleur : « EPH » et le temps restant, ou « PERM » encadré.
 - En conversation privée, un message n'arrive que si les deux contacts sont en ligne en même temps. Un éphémère non livré en 12 h, ou en attente quand l'expéditeur ferme l'app, est perdu.
+- **Place disque** (décision du porteur, 23/12/2026) : 200 Mo au plus de messages permanents reçus d'un contact, dans sa conversation ; dans un salon, 500 Mo au plus, et 100 Mo par auteur. Nos propres messages ne sont pas limités. « Effacer la conversation » efface la copie locale, et le contact garde la sienne.
+- **Suppression pour tous** : signée par son auteur (ou, dans un salon, par le owner ou un modérateur du moment), gardée, et renvoyée aux absents (à la session suivante pour un contact, par le rattrapage dans un salon) ; une suppression reçue avant son message prend de la place comme lui.
 - Limites assumées : swap, hibernation, vidages mémoire, et les membres qui copient ce qu'ils lisent.

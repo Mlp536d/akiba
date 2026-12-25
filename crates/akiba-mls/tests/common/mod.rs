@@ -2,6 +2,7 @@
 #![allow(dead_code)]
 
 pub mod forge;
+pub mod room;
 
 use akiba_mls::checks::DmPair;
 use akiba_mls::{CIPHERSUITE, IdentitySigner, Provider, credential};

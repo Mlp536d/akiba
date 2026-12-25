@@ -27,7 +27,7 @@ pub const PADDING_SIZE: usize = 1024;
 /// Secrets of the previous epoch are kept for messages sent before a commit.
 pub const MAX_PAST_EPOCHS: usize = 1;
 
-const GROUP_ID_LEN: usize = 32;
+pub(crate) const GROUP_ID_LEN: usize = 32;
 const RECORD_VERSION: u8 = 1;
 
 /// Saved form: version, own identity, peer, group id, last commit hash,
@@ -48,7 +48,7 @@ const KEY_PACKAGE_LIFE: u64 = 77 * DAY;
 /// Upper bound of a record's encoding without its snapshot.
 const RECORD_OVERHEAD: usize = 1 + 32 + 32 + 1 + GROUP_ID_LEN + 2 * 33 + 10;
 
-fn join_config() -> MlsGroupJoinConfig {
+pub(crate) fn join_config() -> MlsGroupJoinConfig {
     MlsGroupJoinConfig::builder()
         .wire_format_policy(PURE_CIPHERTEXT_WIRE_FORMAT_POLICY)
         .padding_size(PADDING_SIZE)
@@ -57,14 +57,14 @@ fn join_config() -> MlsGroupJoinConfig {
         .build()
 }
 
-fn openmls(e: impl fmt::Debug) -> MlsError {
+pub(crate) fn openmls(e: impl fmt::Debug) -> MlsError {
     MlsError::openmls(&e)
 }
 
 /// Of a KeyPackage. By default OpenMLS starts it 1 h ago, so a clock 1 h ahead
 /// of the other one was enough to be refused. It is used at once and only once:
 /// its dates protect nothing here. The whole range stays under OpenMLS's limit.
-fn lifetime() -> Lifetime {
+pub(crate) fn lifetime() -> Lifetime {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |time| time.as_secs());
@@ -74,18 +74,21 @@ fn lifetime() -> Lifetime {
     )
 }
 
-fn sha256(bytes: &[u8]) -> [u8; 32] {
+pub(crate) fn sha256(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
 }
 
-fn encode(message: &impl tls_codec::Serialize) -> Result<Vec<u8>, MlsError> {
+pub(crate) fn encode(message: &impl tls_codec::Serialize) -> Result<Vec<u8>, MlsError> {
     message
         .tls_serialize_detached()
         .map_err(|_| MlsError::Internal)
 }
 
 /// `me` signs, after checking it is the identity this group was made for.
-fn signer<'a>(me: &'a Identity, expected: &PublicIdentity) -> Result<IdentitySigner<'a>, MlsError> {
+pub(crate) fn signer<'a>(
+    me: &'a Identity,
+    expected: &PublicIdentity,
+) -> Result<IdentitySigner<'a>, MlsError> {
     if me.public() != *expected {
         return Err(Refusal::IdentityChanged.into());
     }
@@ -101,7 +104,7 @@ fn check_group(group: &MlsGroup, pair: &DmPair) -> Result<(), MlsError> {
 
 /// Parses and checks a received KeyPackage: its signature, its lifetime, its
 /// keys, and that its credential is the identity that signed it.
-fn read_key_package(
+pub(crate) fn read_key_package(
     provider: &Provider,
     bytes: &[u8],
 ) -> Result<(KeyPackage, PublicIdentity), MlsError> {

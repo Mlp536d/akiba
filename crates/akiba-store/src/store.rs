@@ -6,8 +6,8 @@ use crate::record::{self, RecordError, Table};
 use chacha20poly1305::aead::{Aead, Payload};
 use chacha20poly1305::{KeyInit, XChaCha20Poly1305, XNonce};
 use redb::{
-    Database, DatabaseError, ReadableDatabase, ReadableTable, StorageError, TableDefinition,
-    TableError, TransactionError, WriteTransaction,
+    CompactionMode, Database, DatabaseError, ReadableDatabase, ReadableTable, StorageError,
+    TableDefinition, TableError, TransactionError, WriteTransaction,
 };
 use std::fs;
 use std::io::ErrorKind;
@@ -29,6 +29,8 @@ const CHECK_KEY: &[u8] = b"check";
 const CHECK_VALUE: &[u8] = b"akiba-check-v1";
 /// Sealed check record length: nonce (24) + 256-byte bucket + tag (16).
 const CHECK_SEALED_LEN: usize = 296;
+/// Present in `meta` when a compaction is asked for the next opening.
+const COMPACT_NAME: &str = "compact";
 const DB_FILE: &str = "profile.redb";
 /// A new profile is written here, then renamed: a crash never leaves a half-made
 /// `profile.redb`. A leftover is deleted by the next `create`.
@@ -413,7 +415,7 @@ impl EncryptedStore {
         }
         make_private(dir)?;
         let lock = ProfileLock::acquire(dir)?;
-        let db = Database::open(&path).map_err(open_error)?;
+        let mut db = Database::open(&path).map_err(open_error)?;
         let meta = read_meta(&db)?;
         // The stored costs are unauthenticated until the wrap opens: bound them
         // before deriving.
@@ -441,11 +443,33 @@ impl EncryptedStore {
             let tx = db.begin_read().map_err(transaction_error)?;
             tx.open_table(RECORDS).map_err(table_error)?;
         }
+        // Before any record is read: nothing else holds a transaction yet.
+        if compaction_requested(&db)? {
+            compact(&mut db);
+        }
         Ok(EncryptedStore {
             db,
             keys,
             _lock: lock,
         })
+    }
+
+    /// Asks for the file to be compacted at the next opening, so the space of erased
+    /// records goes back to the system. Done by `open`, before any read.
+    pub fn request_compaction(&self) -> Result<(), StoreError> {
+        let tx = self.db.begin_write().map_err(backend)?;
+        {
+            let mut meta = tx.open_table(META).map_err(backend)?;
+            meta.insert(COMPACT_NAME, [1u8].as_slice())
+                .map_err(backend)?;
+        }
+        tx.commit().map_err(backend)?;
+        Ok(())
+    }
+
+    /// Whether a compaction is waiting for the next opening.
+    pub fn compaction_pending(&self) -> Result<bool, StoreError> {
+        compaction_requested(&self.db)
     }
 
     /// Argon2id costs the profile is currently wrapped with.
@@ -578,6 +602,29 @@ impl EncryptedStore {
         tx.commit().map_err(backend)?;
         Ok(())
     }
+}
+
+fn compaction_requested(db: &Database) -> Result<bool, StoreError> {
+    let tx = db.begin_read().map_err(transaction_error)?;
+    let meta = tx.open_table(META).map_err(table_error)?;
+    Ok(meta.get(COMPACT_NAME).map_err(storage_error)?.is_some())
+}
+
+/// Compacts, then clears the request. A failure is ignored: the request stays and
+/// the next opening tries again. redb keeps the file consistent either way.
+fn compact(db: &mut Database) {
+    if db.compact(CompactionMode::Maximum).is_err() {
+        return;
+    }
+    let cleared = db.begin_write().map_err(backend).and_then(|tx| {
+        {
+            let mut meta = tx.open_table(META).map_err(backend)?;
+            meta.remove(COMPACT_NAME).map_err(backend)?;
+        }
+        tx.commit().map_err(backend)
+    });
+    // Not cleared: compacted again next time, which is harmless.
+    let _ = cleared;
 }
 
 struct Meta {

@@ -17,3 +17,26 @@ opt-level = 3
 
 [profile.dev.package.blake2]
 opt-level = 3
+
+# The profile's records, signatures and digests, in tests: the room catch-up
+# tests write and check tens of thousands of them.
+[profile.dev.package.chacha20]
+opt-level = 3
+
+[profile.dev.package.poly1305]
+opt-level = 3
+
+[profile.dev.package.chacha20poly1305]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.dev.package.hmac]
+opt-level = 3
+
+[profile.dev.package.curve25519-dalek]
+opt-level = 3
+
+[profile.dev.package.ed25519-dalek]
+opt-level = 3

@@ -10,8 +10,8 @@
 
 - Cadrage : `docs/cadrage.md`, `docs/securite.md`.
 - **Conception validée** le 18/12/2026 : `docs/superpowers/specs/2026-12-18-akiba-conception.md`. Elle l'emporte sur le cadrage en cas d'écart.
-- Décisions : ADR 0001 à 0013 dans `docs/decisions/`.
-- **Code en cours** : phases 0 (spikes) et 1 (socle) terminées. Phase 2 (contacts et conversations privées) exécutée sur la branche `phase-2-contacts`, sauf une partie des ponts (tâche 19). Suite : plan 3 (salons privés), à rédiger.
+- Décisions : ADR 0001 à 0014 dans `docs/decisions/`.
+- **Code en cours** : phases 0 (spikes) et 1 (socle) terminées. Phase 2 (contacts et conversations privées) fusionnée dans `main` le 23/12/2026, sauf la capture réseau des ponts (tâche 19, amorçage vérifié le 24/12/2026). Phase 3 (salons privés) exécutée le 24/12/2026 sur la branche `phase-3-salons`, en attente de la poussée, de la CI, de l'essai réel du porteur et de la fusion. Suite : plan 4 (mesh), à rédiger.
 - Plans d'implémentation : `docs/superpowers/plans/` (feuille de route, puis un plan par phase).
 - Tâche exacte où reprendre : `git log --oneline -10` et le journal local `.superpowers/sdd/<plan>/progress.md` (non versionné : tâches finies, tâches reportées, décisions, points à reprendre). Les cases du plan ne sont pas cochées, ne pas s'y fier.
 - Avancement par phase : `docs/plan-realisation.md`.
@@ -25,12 +25,12 @@
 
 ## Code
 
-- `crates/akiba-proto` : types et format binaire du protocole, sans entrée-sortie.
+- `crates/akiba-proto` : types et format binaire du protocole, sans entrée-sortie (dont l'état d'un salon et ses règles, `RoomState::apply`, et les certificats de commit).
 - `crates/akiba-store` : dérivation de la clé du profil, enregistrements chiffrés (redb).
-- `crates/akiba-messages` : messages éphémères en mémoire, journal permanent chiffré.
-- `crates/akiba-mls` : groupes MLS à deux (X-Wing), vérification de tout ce qui est reçu.
+- `crates/akiba-messages` : messages éphémères en mémoire, journal permanent chiffré (volume, effacement, suppression signée), résumés pour le rattrapage.
+- `crates/akiba-mls` : groupes MLS (X-Wing) à deux et des salons, vérification de tout ce qui est reçu, fenêtre de collecte, chaîne de commits et choix de branche.
 - `crates/akiba-tor` : seul crate réseau. Trait de transport, réseau en mémoire pour les tests.
-- `crates/akiba-core` : échange de contacts et conversations, au-dessus des précédents.
+- `crates/akiba-core` : échange de contacts, conversations et salons (liaisons, sessions, rattrapage, invitations), runtime, au-dessus des précédents.
 - `crates/akiba-ui-generated` : fichiers `.slint` et code généré par Slint, rien d'autre (ADR 0013).
 - `crates/akiba-ui` : code d'interface écrit à la main, binaire `akiba`.
 - `crates/akiba-policy` : règles du dépôt vérifiées par des tests.

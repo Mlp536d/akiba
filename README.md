@@ -11,7 +11,7 @@ Une messagerie façon IRC moderne, **sans serveur central** : les pairs sont rel
 
 ## Statut
 
-Phases 1 (socle) et 2 (contacts par phrase et conversations privées) codées, sauf une partie des ponts Tor : une première application se compile et se lance, essayée sous Windows seulement. Les salons, le lobby et les images ne sont pas encore là. **Projet personnel et prototype : ne pas l'utiliser pour des échanges sensibles avant une revue de sécurité externe.**
+Phases 1 (socle), 2 (contacts par phrase et conversations privées) et 3 (salons privés) codées, sauf une partie des ponts Tor : une première application se compile et se lance, essayée sous Windows seulement. Les salons privés sont sur une branche pas encore fusionnée. Le lobby, les salons publics et les images ne sont pas encore là. **Projet personnel et prototype : ne pas l'utiliser pour des échanges sensibles avant une revue de sécurité externe.**
 
 ## Plateformes et langue
 
@@ -33,7 +33,7 @@ Pas encore d'installateur. Depuis les sources, avec Rust :
 cargo run --release --locked -p akiba-ui --bin akiba
 ```
 
-Sous Linux, il faut aussi les en-têtes de fontconfig (`libfontconfig-dev` sous Debian et Ubuntu). Les deux personnes doivent avoir l'application ouverte en même temps pour que les messages arrivent.
+Sous Linux, il faut aussi les en-têtes de fontconfig (`libfontconfig-dev` sous Debian et Ubuntu). Les deux personnes doivent avoir l'application ouverte en même temps pour que les messages arrivent. Dans un salon, un message arrive quand on est en ligne en même temps qu'un membre qui l'a (le relais par le mesh vient à la phase 4).
 
 - Tests : `cargo test --workspace --locked`.
 - Ponts Tor (obfs4, Snowflake, WebTunnel) : il faut poser lyrebird, non fourni, à côté de l'exécutable et coller ses propres lignes de ponts.

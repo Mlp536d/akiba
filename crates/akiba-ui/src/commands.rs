@@ -17,7 +17,26 @@ pub enum ParsedInput {
     },
     Nick(String),
     SetMode(MessageMode),
-    /// A command of the rooms, still to come.
+    /// `/clear`: asks whether to erase the conversation.
+    Clear,
+    /// `/create -private #x`; without `-private`, a public room, which comes later.
+    Create {
+        private: bool,
+        name: String,
+    },
+    Part,
+    /// `/invite sam`, or `/invite` alone for a passphrase.
+    Invite(Option<String>),
+    // Each with the nickname as typed, `sam` or `sam#a3f9`; empty when missing.
+    Op(String),
+    Deop(String),
+    Kick(String),
+    Ban(String),
+    Unban(String),
+    Owner(String),
+    /// Empty: no topic any more.
+    Topic(String),
+    /// A command of the public rooms or of `/ignore`, still to come.
     NotAvailableYet(String),
     Unknown(String),
 }
@@ -31,6 +50,19 @@ impl fmt::Debug for ParsedInput {
             ParsedInput::Msg { text, .. } => write!(f, "Msg(.., {} bytes)", text.len()),
             ParsedInput::Nick(_) => f.write_str("Nick(..)"),
             ParsedInput::SetMode(mode) => write!(f, "SetMode({mode:?})"),
+            ParsedInput::Clear => f.write_str("Clear"),
+            ParsedInput::Create { private, .. } => write!(f, "Create {{ private: {private}, .. }}"),
+            ParsedInput::Part => f.write_str("Part"),
+            ParsedInput::Invite(who) => {
+                write!(f, "Invite({})", if who.is_some() { ".." } else { "" })
+            }
+            ParsedInput::Op(_) => f.write_str("Op(..)"),
+            ParsedInput::Deop(_) => f.write_str("Deop(..)"),
+            ParsedInput::Kick(_) => f.write_str("Kick(..)"),
+            ParsedInput::Ban(_) => f.write_str("Ban(..)"),
+            ParsedInput::Unban(_) => f.write_str("Unban(..)"),
+            ParsedInput::Owner(_) => f.write_str("Owner(..)"),
+            ParsedInput::Topic(_) => f.write_str("Topic(..)"),
             ParsedInput::NotAvailableYet(name) => write!(f, "NotAvailableYet({name})"),
             ParsedInput::Unknown(_) => f.write_str("Unknown(..)"),
         }
@@ -56,9 +88,31 @@ pub fn parse(input: &str) -> ParsedInput {
         "/nick" => ParsedInput::Nick(rest),
         "/eph" => ParsedInput::SetMode(MessageMode::Ephemeral),
         "/perm" => ParsedInput::SetMode(MessageMode::Permanent),
-        room @ ("/list" | "/join" | "/create" | "/part" | "/invite" | "/op" | "/deop" | "/kick"
-        | "/ban" | "/unban" | "/topic" | "/owner" | "/ignore" | "/unignore") => {
-            ParsedInput::NotAvailableYet(room.to_owned())
+        "/clear" => ParsedInput::Clear,
+        "/create" => {
+            let (flag, name) = split_word(&rest);
+            match flag.eq_ignore_ascii_case("-private") {
+                true => ParsedInput::Create {
+                    private: true,
+                    name: name.to_owned(),
+                },
+                false => ParsedInput::Create {
+                    private: false,
+                    name: rest,
+                },
+            }
+        }
+        "/part" => ParsedInput::Part,
+        "/invite" => ParsedInput::Invite(Some(rest).filter(|who| !who.is_empty())),
+        "/op" => ParsedInput::Op(rest),
+        "/deop" => ParsedInput::Deop(rest),
+        "/kick" => ParsedInput::Kick(rest),
+        "/ban" => ParsedInput::Ban(rest),
+        "/unban" => ParsedInput::Unban(rest),
+        "/owner" => ParsedInput::Owner(rest),
+        "/topic" => ParsedInput::Topic(rest),
+        later @ ("/list" | "/join" | "/ignore" | "/unignore") => {
+            ParsedInput::NotAvailableYet(later.to_owned())
         }
         _ => ParsedInput::Unknown(name.to_owned()),
     }
@@ -68,4 +122,75 @@ pub fn parse(input: &str) -> ParsedInput {
 fn split_word(text: &str) -> (&str, &str) {
     let (word, rest) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
     (word, rest.trim())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The table of section 5.11 of the design, for the rooms.
+    #[test]
+    fn every_room_command_is_parsed() {
+        use ParsedInput::*;
+        let some = |s: &str| Some(s.to_owned());
+        for (input, parsed) in [
+            (
+                "/create -private #x",
+                Create {
+                    private: true,
+                    name: "#x".into(),
+                },
+            ),
+            (
+                "/create  -PRIVATE  #x ",
+                Create {
+                    private: true,
+                    name: "#x".into(),
+                },
+            ),
+            (
+                "/create #x",
+                Create {
+                    private: false,
+                    name: "#x".into(),
+                },
+            ),
+            (
+                "/create",
+                Create {
+                    private: false,
+                    name: "".into(),
+                },
+            ),
+            ("/part", Part),
+            ("/PART", Part),
+            ("/invite", Invite(None)),
+            ("/invite sam", Invite(some("sam"))),
+            ("/invite sam#a3f9", Invite(some("sam#a3f9"))),
+            ("/op lina", Op("lina".into())),
+            ("/deop lina", Deop("lina".into())),
+            ("/kick sam#a3f9", Kick("sam#a3f9".into())),
+            ("/ban sam", Ban("sam".into())),
+            ("/unban sam", Unban("sam".into())),
+            ("/kick", Kick("".into())),
+            ("/topic spike results", Topic("spike results".into())),
+            ("/topic", Topic("".into())),
+            ("/owner lina", Owner("lina".into())),
+            ("/clear", Clear),
+            ("/list", NotAvailableYet("/list".into())),
+            ("/join #x", NotAvailableYet("/join".into())),
+            ("/ignore sam", NotAvailableYet("/ignore".into())),
+            ("/unignore sam", NotAvailableYet("/unignore".into())),
+        ] {
+            assert_eq!(parse(input), parsed, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn what_is_typed_stays_out_of_debug() {
+        let shown = format!("{:?}", parse("/topic secret plans"));
+        assert!(!shown.contains("secret"), "{shown}");
+        let shown = format!("{:?}", parse("/kick secretnick"));
+        assert!(!shown.contains("secretnick"), "{shown}");
+    }
 }

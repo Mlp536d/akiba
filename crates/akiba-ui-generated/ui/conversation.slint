@@ -2,9 +2,11 @@
 
 import { ListView, ScrollView } from "std-widgets.slint";
 import { Btn } from "button.slint";
-import { Field, Paragraph } from "form.slint";
+import { Field, Heading, Paragraph } from "form.slint";
+import { MemberRow, MembersColumn } from "members.slint";
 import { ActionText, MessageText } from "message.slint";
 import { PhraseStep, PhraseView } from "phrase.slint";
+import { InvitationList, RoomPanelView } from "room.slint";
 import { Theme } from "theme.slint";
 
 export struct ContactRow {
@@ -15,6 +17,21 @@ export struct ContactRow {
     unread: int,
     selected: bool,
 }
+
+export struct RoomRow {
+    // "#family", or "unreadable room".
+    name: string,
+    // "owner #a3f9c2e1" when another room could be taken for this one.
+    key: string,
+    // "left", "removed", "banned", "leaving", "not in the room", "unreadable", or empty.
+    state: string,
+    // What a screen reader says of it: "#family, private room, 2 new".
+    label: string,
+    unread: int,
+    selected: bool,
+}
+
+export { MemberRow }
 
 export struct MessageRow {
     // Set on the first message of a day, unless it is today.
@@ -27,9 +44,15 @@ export struct MessageRow {
     text: string,
     // "lina waves"
     action: bool,
+    // A change of the room: "sam joined, invited by kenji".
+    notice: bool,
     pending: bool,
     // It will not arrive.
     refused: bool,
+    // One of the own permanent messages: it can be deleted for everyone.
+    deletable: bool,
+    // The message chosen, by the mouse or the arrows.
+    chosen: bool,
 }
 
 export enum Asking {
@@ -38,9 +61,20 @@ export enum Asking {
     name,
     // Whether to really remove the contact.
     removal,
+    // Whether to really erase the conversation.
+    erase,
+    // Whether to really delete the chosen message for everyone.
+    deletion,
+    // Whether to really forget the room on screen.
+    forget,
+    // Whether to really leave the room on screen.
+    leave,
+    // Whether to really kick, ban or hand the room over to a member: see RoomPanelView.
+    member,
 }
 
 export global TalkView {
+    in property <[RoomRow]> rooms;
     in property <[ContactRow]> contacts;
     // No contact yet.
     in property <bool> alone: true;
@@ -53,22 +87,58 @@ export global TalkView {
     in property <string> label;
     in property <string> key;
     in property <bool> online;
+    // The conversation on screen is a room's.
+    in property <bool> room;
+    // "private room · 6 members · topic: ...".
+    in property <string> about;
+    in property <[MemberRow]> members;
+    in property <int> member-count;
+    // Under 900 px, the members are shown on demand.
+    in-out property <bool> members-open;
+    // Why nothing can be written here any more; empty otherwise.
+    in property <string> ended;
+    in property <bool> writable: true;
+    in property <bool> forgettable;
+    in property <string> forget-question;
+    in property <string> leave-question;
+    // The room takes ephemeral messages only: the mode is not a choice.
+    in property <bool> mode-locked;
+    // The panel that creates a room is open.
+    in property <bool> creating;
     in property <[MessageRow]> messages;
     // It has older ones.
     in property <bool> older;
     // One of them is not delivered yet.
     in property <bool> waiting;
+    // No space left for permanent messages, here or on the other side: what to do.
+    in property <string> full;
+    // The chosen message can be deleted for everyone.
+    in property <bool> chosen-deletable;
     in property <bool> permanent;
     in-out property <string> draft;
     in-out property <Asking> asking;
 
     callback open-contact(int);
+    callback open-room(int);
+    callback open-create();
+    callback close-create();
+    // False: refused, with a notice.
+    callback create-room(string) -> bool;
+    // Asked first by the window.
+    callback forget();
+    callback leave();
     callback toggle-mode();
     // The draft goes away, unless a notice says what is wrong with it.
     callback submit(string);
     // False: refused, with a notice.
     callback rename(string) -> bool;
-    callback remove();
+    // True: the conversation is erased as well.
+    callback remove(bool);
+    callback erase();
+    // The message at this place.
+    callback choose(int);
+    callback delete-chosen();
+    callback read-older();
 }
 
 // One contact: presence, name, new messages. The dot is also what marks a contact.
@@ -145,8 +215,125 @@ component ContactItem inherits Rectangle {
     }
 }
 
+// One room: its name, new messages, and how it ended if it did.
+component RoomItem inherits Rectangle {
+    in property <RoomRow> room;
+    callback clicked;
+    callback reached;
+
+    accessible-role: list-item;
+    accessible-label: root.room.label;
+    accessible-item-selectable: true;
+    accessible-item-selected: root.room.selected;
+    accessible-action-default => { root.clicked(); }
+
+    background: root.room.selected ? Theme.current-bg : transparent;
+
+    property <color> tint: root.room.selected ? Theme.amber : root.room.state == "" ? Theme.fg : Theme.dim;
+
+    VerticalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        padding-top: 2px;
+        padding-bottom: 2px;
+        HorizontalLayout {
+            spacing: 6px;
+            Text {
+                text: root.room.name;
+                color: root.tint;
+                horizontal-stretch: 1;
+                overflow: elide;
+                accessible-role: none;
+            }
+            if root.room.unread > 0: Text {
+                text: root.room.unread + " new";
+                color: Theme.fg;
+                font-size: 12px;
+                font-weight: 700;
+                vertical-alignment: center;
+                accessible-role: none;
+            }
+        }
+        // On their own lines: they must never be cut.
+        if root.room.key != "": Text {
+            text: "  " + root.room.key;
+            color: root.room.selected ? Theme.amber : Theme.muted;
+            font-size: 12px;
+            wrap: word-wrap;
+            accessible-role: none;
+        }
+        if root.room.state != "": Text {
+            text: "  " + root.room.state;
+            color: Theme.muted;
+            font-size: 12px;
+            font-italic: true;
+            accessible-role: none;
+        }
+    }
+    Rectangle {
+        border-width: focus.has-focus ? 1px : 0px;
+        border-color: Theme.amber;
+    }
+    TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+    focus := FocusScope {
+        // See Btn.
+        focus-on-click: false;
+        focus-gained(reason) => { root.reached(); }
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == " " {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+}
+
+component SectionTitle inherits Text {
+    x: 12px;
+    height: 24px;
+    font-size: 11px;
+    letter-spacing: 0.7px;
+    color: Theme.muted;
+    vertical-alignment: center;
+}
+
 // Under the title: the sections, then what adds to them.
 export component SideColumn inherits VerticalLayout {
+    InvitationList { }
+    if TalkView.rooms.length > 0: SectionTitle {
+        text: "MY PRIVATE ROOMS";
+        accessible-label: "My private rooms";
+    }
+    if TalkView.rooms.length > 0: room-list := ScrollView {
+        vertical-stretch: 0;
+        min-height: min(room-rows.preferred-height, 60px);
+        preferred-height: room-rows.preferred-height;
+        max-height: room-rows.preferred-height;
+        content-width: self.visible-width;
+        content-height: room-rows.preferred-height;
+        horizontal-scrollbar-policy: always-off;
+        accessible-role: AccessibleRole.list;
+        accessible-label: "Private rooms";
+        room-rows := VerticalLayout {
+            width: room-list.visible-width;
+            alignment: start;
+            for room[i] in TalkView.rooms: RoomItem {
+                room: room;
+                clicked => { TalkView.open-room(i); }
+                reached => {
+                    if self.y + room-list.content-y < 0px {
+                        room-list.content-y = -self.y;
+                    } else if self.y + self.height + room-list.content-y > room-list.visible-height {
+                        room-list.content-y = room-list.visible-height - self.y - self.height;
+                    }
+                }
+            }
+        }
+    }
     Text {
         text: "DIRECT";
         x: 12px;
@@ -190,6 +377,15 @@ export component SideColumn inherits VerticalLayout {
         padding-top: 8px;
         alignment: start;
         Btn {
+            text: "Create a room";
+            underlined: true;
+            clicked => { TalkView.open-create(); }
+        }
+    }
+    HorizontalLayout {
+        padding-left: 6px;
+        alignment: start;
+        Btn {
             // A passphrase goes on while the person writes elsewhere.
             text: PhraseView.open || PhraseView.step == PhraseStep.start ? "Add a contact" : PhraseView.step == PhraseStep.issued ? "Passphrase: " + PhraseView.time-left : PhraseView.step == PhraseStep.compare ? "Compare the code" : PhraseView.step == PhraseStep.added ? "Contact added" : PhraseView.step == PhraseStep.failed ? "Nobody was added" : "Passphrase...";
             underlined: true;
@@ -205,7 +401,7 @@ component Margin inherits HorizontalLayout {
     in property <MessageRow> message;
     width: 74px;
     alignment: start;
-    if !root.message.permanent: Text {
+    if !root.message.permanent && !root.message.notice: Text {
         text: "EPH " + root.message.left;
         font-size: 11px;
         color: Theme.dim;
@@ -238,6 +434,7 @@ component MessageItem inherits VerticalLayout {
     in property <MessageRow> message;
     in property <bool> current;
     in property <length> font-size;
+    callback chosen;
 
     if root.message.day != "": Text {
         text: root.message.day;
@@ -248,41 +445,46 @@ component MessageItem inherits VerticalLayout {
         vertical-alignment: center;
     }
     Rectangle {
-        background: root.current ? Theme.current-bg : transparent;
+        background: root.current || root.message.chosen ? Theme.current-bg : transparent;
         accessible-role: list-item;
-        accessible-label: (root.message.action ? "" : root.message.nick + ", ") + root.message.time + ", " + (root.message.permanent ? "permanent" : "ephemeral, " + root.message.left + " left") + ": " + (root.message.action ? "* " : "") + root.message.text + (root.message.pending ? ", pending" : "") + (root.message.refused ? ", not delivered" : "");
+        accessible-action-default => { root.chosen(); }
+        accessible-label: root.message.notice ? root.message.time + ": * " + root.message.text : (root.message.action ? "" : root.message.nick + ", ") + root.message.time + ", " + (root.message.permanent ? "permanent" : "ephemeral, " + root.message.left + " left") + ": " + (root.message.action ? "* " : "") + root.message.text + (root.message.pending ? ", pending" : "") + (root.message.refused ? ", not delivered" : "");
         HorizontalLayout {
             padding-left: 12px;
             padding-right: 16px;
             padding-top: 2px;
             padding-bottom: 2px;
             spacing: 6px;
-            // On the first line, whatever the length of the text.
+            // On the first line, whatever the length of the text. A click there chooses
+            // the message: on the text, it selects.
             VerticalLayout {
                 alignment: start;
-                HorizontalLayout {
-                    // Of a line in JetBrains Mono: the name sits level with the text.
-                    height: root.font-size * 1.32;
-                    spacing: 6px;
-                    Margin { message: root.message; }
-                    Text {
-                        width: 44px;
-                        text: root.message.time;
-                        font-size: 12px;
-                        color: Theme.muted;
-                        vertical-alignment: center;
-                        accessible-role: none;
-                    }
-                    Text {
-                        width: 74px;
-                        text: root.message.action ? "*" : root.message.nick;
-                        font-size: root.font-size;
-                        font-weight: 600;
-                        color: Theme.fg;
-                        horizontal-alignment: right;
-                        vertical-alignment: center;
-                        overflow: elide;
-                        accessible-role: none;
+                TouchArea {
+                    clicked => { root.chosen(); }
+                    HorizontalLayout {
+                        // Of a line in JetBrains Mono: the name sits level with the text.
+                        height: root.font-size * 1.32;
+                        spacing: 6px;
+                        Margin { message: root.message; }
+                        Text {
+                            width: 44px;
+                            text: root.message.time;
+                            font-size: 12px;
+                            color: Theme.muted;
+                            vertical-alignment: center;
+                            accessible-role: none;
+                        }
+                        Text {
+                            width: 74px;
+                            text: root.message.action ? "*" : root.message.nick;
+                            font-size: root.font-size;
+                            font-weight: 600;
+                            color: Theme.fg;
+                            horizontal-alignment: right;
+                            vertical-alignment: center;
+                            overflow: elide;
+                            accessible-role: none;
+                        }
                     }
                 }
             }
@@ -310,6 +512,13 @@ component MessageItem inherits VerticalLayout {
 
 export component ConversationScreen inherits VerticalLayout {
     in property <length> font-size: 13px;
+    // 900 px and more: the members stay on the right.
+    in property <bool> wide;
+    // Asks the field where messages are written for the focus, if there is one.
+    property <int> write-asked;
+    function write() {
+        root.write-asked += 1;
+    }
 
     property <int> opened: TalkView.opened;
     property <int> count: TalkView.messages.length;
@@ -324,7 +533,7 @@ export component ConversationScreen inherits VerticalLayout {
     function begin() {
         root.at-end = true;
         list-focus.current = -1;
-        composer.focus();
+        root.write();
         root.show-end();
     }
     init => { root.begin(); }
@@ -350,19 +559,120 @@ export component ConversationScreen inherits VerticalLayout {
             vertical-alignment: center;
             overflow: elide;
         }
-        Text {
+        if !TalkView.room: Text {
             text: TalkView.key + " · " + (TalkView.online ? "online" : "offline");
             color: Theme.dim;
             vertical-alignment: center;
         }
-        Rectangle { horizontal-stretch: 1; }
-        Btn {
+        // Drawn as it is: a topic is written by others.
+        if TalkView.room: Text {
+            text: TalkView.about;
+            color: Theme.dim;
+            horizontal-stretch: 1;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        if !TalkView.room: Rectangle { horizontal-stretch: 1; }
+        if !TalkView.room: Btn {
             text: "Rename";
             clicked => { TalkView.asking = Asking.name; }
         }
-        Btn {
+        if !TalkView.room: Btn {
+            text: "Erase";
+            label: "Erase the conversation on this computer";
+            clicked => { TalkView.asking = Asking.erase; }
+        }
+        if !TalkView.room: Btn {
             text: "Remove contact";
             clicked => { TalkView.asking = Asking.removal; }
+        }
+        if TalkView.room && TalkView.writable && RoomPanelView.staff: Btn {
+            text: "Invite";
+            label: "Invite someone to " + TalkView.name;
+            clicked => { RoomPanelView.open-invite(); }
+        }
+        if TalkView.room && TalkView.writable && RoomPanelView.staff: Btn {
+            text: "Room settings";
+            clicked => { RoomPanelView.open-settings(); }
+        }
+        if TalkView.room && TalkView.writable: Btn {
+            text: "Leave";
+            label: "Leave the room";
+            accessible-description: "After a question";
+            clicked => { TalkView.asking = Asking.leave; }
+        }
+        if TalkView.room && !root.wide && TalkView.member-count > 0: Btn {
+            text: "Members (" + TalkView.member-count + ")";
+            accessible-description: TalkView.members-open ? "Hides the members" : "Shows the members";
+            clicked => { TalkView.members-open = !TalkView.members-open; }
+        }
+    }
+    if TalkView.room && RoomPanelView.menu != "" && TalkView.asking == Asking.nothing: VerticalLayout {
+        padding: 12px;
+        padding-top: 4px;
+        spacing: 6px;
+        Paragraph {
+            text: RoomPanelView.menu;
+            accessible-label: RoomPanelView.menu-label;
+            color: Theme.fg;
+        }
+        HorizontalLayout {
+            alignment: start;
+            spacing: 8px;
+            for action[i] in RoomPanelView.actions: Btn {
+                text: action.text;
+                label: action.label;
+                framed: true;
+                pad-y: 4px;
+                clicked => { RoomPanelView.act(i); }
+            }
+            // The focus comes here, never on an action.
+            Btn {
+                text: "Close";
+                label: "Close the menu";
+                framed: true;
+                pad-y: 4px;
+                init => { self.focus(); }
+                clicked => {
+                    RoomPanelView.close-menu();
+                    root.write();
+                }
+            }
+        }
+    }
+    if TalkView.asking == Asking.member: VerticalLayout {
+        padding: 12px;
+        padding-top: 4px;
+        spacing: 8px;
+        Paragraph {
+            text: RoomPanelView.question;
+            color: Theme.amber;
+            accessible-live-region: assertive;
+        }
+        HorizontalLayout {
+            alignment: start;
+            spacing: 8px;
+            Btn {
+                text: RoomPanelView.confirm;
+                framed: true;
+                pad-y: 4px;
+                clicked => {
+                    TalkView.asking = Asking.nothing;
+                    RoomPanelView.confirmed();
+                    root.write();
+                }
+            }
+            Btn {
+                text: RoomPanelView.keep;
+                framed: true;
+                pad-y: 4px;
+                init => { self.focus(); }
+                clicked => {
+                    TalkView.asking = Asking.nothing;
+                    RoomPanelView.kept();
+                    root.write();
+                }
+            }
         }
     }
     if TalkView.asking == Asking.name: HorizontalLayout {
@@ -387,7 +697,7 @@ export component ConversationScreen inherits VerticalLayout {
                     clicked => {
                         if TalkView.rename(new-name.text) {
                             TalkView.asking = Asking.nothing;
-                            composer.focus();
+                            root.write();
                         }
                     }
                 }
@@ -397,7 +707,7 @@ export component ConversationScreen inherits VerticalLayout {
                     pad-y: 4px;
                     clicked => {
                         TalkView.asking = Asking.nothing;
-                        composer.focus();
+                        root.write();
                     }
                 }
             }
@@ -419,7 +729,13 @@ export component ConversationScreen inherits VerticalLayout {
                 text: "Remove " + TalkView.label;
                 framed: true;
                 pad-y: 4px;
-                clicked => { TalkView.remove(); }
+                clicked => { TalkView.remove(false); }
+            }
+            Btn {
+                text: "Remove " + TalkView.label + " and erase the messages";
+                framed: true;
+                pad-y: 4px;
+                clicked => { TalkView.remove(true); }
             }
             keep := Btn {
                 text: "Keep " + TalkView.label;
@@ -428,7 +744,138 @@ export component ConversationScreen inherits VerticalLayout {
                 init => { self.focus(); }
                 clicked => {
                     TalkView.asking = Asking.nothing;
-                    composer.focus();
+                    root.write();
+                }
+            }
+        }
+    }
+    if TalkView.asking == Asking.erase: VerticalLayout {
+        padding: 12px;
+        padding-top: 4px;
+        spacing: 8px;
+        Paragraph {
+            text: "Erase this conversation? Your copy is erased on this computer. " + TalkView.label + " keeps theirs." + (TalkView.waiting ? " Messages still pending are erased too: they will not be sent." : "");
+            color: Theme.amber;
+            accessible-live-region: assertive;
+        }
+        HorizontalLayout {
+            alignment: start;
+            spacing: 8px;
+            Btn {
+                text: "Erase the conversation";
+                framed: true;
+                pad-y: 4px;
+                clicked => {
+                    TalkView.asking = Asking.nothing;
+                    TalkView.erase();
+                    root.write();
+                }
+            }
+            Btn {
+                text: "Keep the conversation";
+                framed: true;
+                pad-y: 4px;
+                init => { self.focus(); }
+                clicked => {
+                    TalkView.asking = Asking.nothing;
+                    root.write();
+                }
+            }
+        }
+    }
+    if TalkView.asking == Asking.deletion: VerticalLayout {
+        padding: 12px;
+        padding-top: 4px;
+        spacing: 8px;
+        Paragraph {
+            text: TalkView.room ? "Delete this message for everyone? Akiba removes it for every member. A modified app could keep it." : "Delete this message for everyone? Akiba removes it on both sides. A modified app could keep it.";
+            color: Theme.amber;
+            accessible-live-region: assertive;
+        }
+        HorizontalLayout {
+            alignment: start;
+            spacing: 8px;
+            Btn {
+                text: "Delete it";
+                framed: true;
+                pad-y: 4px;
+                clicked => {
+                    TalkView.asking = Asking.nothing;
+                    TalkView.delete-chosen();
+                    root.write();
+                }
+            }
+            Btn {
+                text: "Keep the message";
+                framed: true;
+                pad-y: 4px;
+                init => { self.focus(); }
+                clicked => {
+                    TalkView.asking = Asking.nothing;
+                    root.write();
+                }
+            }
+        }
+    }
+    if TalkView.asking == Asking.forget: VerticalLayout {
+        padding: 12px;
+        padding-top: 4px;
+        spacing: 8px;
+        Paragraph {
+            text: TalkView.forget-question;
+            color: Theme.amber;
+            accessible-live-region: assertive;
+        }
+        HorizontalLayout {
+            alignment: start;
+            spacing: 8px;
+            Btn {
+                text: "Forget the room";
+                framed: true;
+                pad-y: 4px;
+                clicked => {
+                    TalkView.asking = Asking.nothing;
+                    TalkView.forget();
+                }
+            }
+            Btn {
+                text: "Keep the room";
+                framed: true;
+                pad-y: 4px;
+                init => { self.focus(); }
+                clicked => { TalkView.asking = Asking.nothing; }
+            }
+        }
+    }
+    if TalkView.asking == Asking.leave: VerticalLayout {
+        padding: 12px;
+        padding-top: 4px;
+        spacing: 8px;
+        Paragraph {
+            text: TalkView.leave-question;
+            color: Theme.amber;
+            accessible-live-region: assertive;
+        }
+        HorizontalLayout {
+            alignment: start;
+            spacing: 8px;
+            Btn {
+                text: "Leave " + TalkView.name;
+                framed: true;
+                pad-y: 4px;
+                clicked => {
+                    TalkView.asking = Asking.nothing;
+                    TalkView.leave();
+                }
+            }
+            Btn {
+                text: "Stay in " + TalkView.name;
+                framed: true;
+                pad-y: 4px;
+                init => { self.focus(); }
+                clicked => {
+                    TalkView.asking = Asking.nothing;
+                    root.write();
                 }
             }
         }
@@ -439,28 +886,71 @@ export component ConversationScreen inherits VerticalLayout {
         background: Theme.line;
     }
 
-    if TalkView.older: VerticalLayout {
+    if TalkView.ended != "": HorizontalLayout {
+        vertical-stretch: 0;
+        padding-left: 12px;
+        padding-right: 12px;
+        padding-top: 6px;
+        spacing: 8px;
+        Paragraph {
+            horizontal-stretch: 1;
+            text: TalkView.ended;
+            color: Theme.amber;
+            accessible-live-region: polite;
+        }
+        if TalkView.forgettable && TalkView.asking != Asking.forget: VerticalLayout {
+            alignment: start;
+            Btn {
+                text: "Forget this room";
+                accessible-description: "Erases it from this computer, after a question";
+                clicked => { TalkView.asking = Asking.forget; }
+            }
+        }
+    }
+
+    if TalkView.full != "": VerticalLayout {
         vertical-stretch: 0;
         padding-left: 12px;
         padding-right: 12px;
         padding-top: 6px;
         Paragraph {
+            text: TalkView.full;
+            color: Theme.amber;
+            font-size: 12px;
+            accessible-live-region: polite;
+        }
+    }
+    if TalkView.older: HorizontalLayout {
+        vertical-stretch: 0;
+        padding-left: 12px;
+        padding-right: 12px;
+        padding-top: 6px;
+        spacing: 8px;
+        Paragraph {
+            horizontal-stretch: 1;
             text: "Older permanent messages are kept on this computer, but not shown yet.";
             font-size: 12px;
+        }
+        Btn {
+            text: "Show older messages";
+            clicked => { TalkView.read-older(); }
         }
     }
 
     // Tab reaches the messages, the arrows go from one to the next, which screen readers
     // read.
+    HorizontalLayout {
+    vertical-stretch: 1;
     list-focus := FocusScope {
         in-out property <int> current: -1;
-        vertical-stretch: 1;
+        horizontal-stretch: 1;
         focus-on-click: false;
         accessible-role: none;
         function go(index: int) {
             self.current = clamp(index, 0, max(0, root.count - 1));
             if root.count > 0 {
                 list.ensure-row-visible(self.current, ScrollBehavior.instant);
+                TalkView.choose(self.current);
             }
             root.at-end = self.current >= root.count - 1;
         }
@@ -480,6 +970,8 @@ export component ConversationScreen inherits VerticalLayout {
                 self.go(0);
             } else if event.text == Key.End {
                 self.go(root.count - 1);
+            } else if event.text == Key.Delete && TalkView.chosen-deletable {
+                TalkView.asking = Asking.deletion;
             } else {
                 return reject;
             }
@@ -487,7 +979,7 @@ export component ConversationScreen inherits VerticalLayout {
         }
         VerticalLayout {
             list := ListView {
-                accessible-label: "Messages with " + TalkView.label;
+                accessible-label: (TalkView.room ? "Messages in " : "Messages with ") + TalkView.label;
                 accessible-delegate-focus: list-focus.current;
                 accessible-item-count: root.count;
                 horizontal-scrollbar-policy: always-off;
@@ -498,6 +990,7 @@ export component ConversationScreen inherits VerticalLayout {
                     message: message;
                     font-size: root.font-size;
                     current: list-focus.has-focus && list-focus.current == i;
+                    chosen => { TalkView.choose(i); }
                 }
             }
         }
@@ -507,32 +1000,49 @@ export component ConversationScreen inherits VerticalLayout {
             border-color: Theme.amber;
         }
     }
+    if TalkView.room && (root.wide || TalkView.members-open): MembersColumn {
+        members: TalkView.members;
+        chosen(i) => { RoomPanelView.open-member(i); }
+    }
+    }
 
+    if TalkView.chosen-deletable && TalkView.asking != Asking.deletion: HorizontalLayout {
+        vertical-stretch: 0;
+        padding-left: 12px;
+        padding-right: 12px;
+        padding-bottom: 6px;
+        alignment: start;
+        Btn {
+            text: "Delete for everyone";
+            accessible-description: "The chosen message, also on the other side";
+            clicked => { TalkView.asking = Asking.deletion; }
+        }
+    }
     if TalkView.waiting: VerticalLayout {
         vertical-stretch: 0;
         padding-left: 12px;
         padding-right: 12px;
         padding-bottom: 6px;
         Paragraph {
-            text: "Delivered only when you are both online. Ephemeral messages are lost after 12 h or when you close Akiba.";
+            text: TalkView.room ? "Delivered once a member is online. Ephemeral messages are lost after 12 h or when you close Akiba." : "Delivered only when you are both online. Ephemeral messages are lost after 12 h or when you close Akiba.";
             font-size: 12px;
         }
     }
-    Rectangle {
+    if TalkView.writable: Rectangle {
         vertical-stretch: 0;
         height: 1px;
         background: Theme.line;
     }
-    HorizontalLayout {
+    if TalkView.writable: HorizontalLayout {
         vertical-stretch: 0;
         padding: 8px;
         padding-left: 12px;
         padding-right: 12px;
         spacing: 8px;
         Btn {
-            text: TalkView.permanent ? "Permanent ▾" : "Ephemeral · 12h ▾";
-            label: "Message mode: " + (TalkView.permanent ? "permanent" : "ephemeral, 12 hours");
-            accessible-description: "Switches between ephemeral and permanent";
+            text: TalkView.mode-locked ? "Ephemeral only" : TalkView.permanent ? "Permanent ▾" : "Ephemeral · 12h ▾";
+            label: TalkView.mode-locked ? "Message mode: ephemeral only, set for this room" : "Message mode: " + (TalkView.permanent ? "permanent" : "ephemeral, 12 hours");
+            accessible-description: TalkView.mode-locked ? "The room's settings allow no other" : "Switches between ephemeral and permanent";
             accessible-live-region: polite;
             framed: true;
             strong: true;
@@ -543,9 +1053,51 @@ export component ConversationScreen inherits VerticalLayout {
             horizontal-stretch: 1;
             bare: true;
             label: "Message " + TalkView.label;
-            placeholder: "Message " + TalkView.label + " · Enter to send · " + (TalkView.permanent ? "/eph for 12 h only" : "/perm to keep");
+            placeholder: "Message " + TalkView.label + " · Enter to send" + (TalkView.mode-locked ? "" : TalkView.permanent ? " · /eph for 12 h only" : " · /perm to keep");
             text <=> TalkView.draft;
             accepted => { TalkView.submit(self.text); }
+            property <int> asked: root.write-asked;
+            changed asked => { self.focus(); }
+            init => { self.focus(); }
+        }
+    }
+}
+
+// "Create a room", from the left column.
+export component CreateRoomPanel inherits VerticalLayout {
+    spacing: 12px;
+    alignment: start;
+    Heading {
+        text: "A new private room";
+    }
+    Paragraph {
+        text: "Only the people you invite see it, and nobody else knows it exists. You are its owner.";
+    }
+    name := Field {
+        label: "Name of the new private room";
+        placeholder: "#family";
+        init => { self.focus(); }
+        accepted => { create.clicked(); }
+    }
+    HorizontalLayout {
+        alignment: start;
+        spacing: 8px;
+        create := Btn {
+            text: "Create";
+            framed: true;
+            strong: true;
+            pad-y: 4px;
+            clicked => {
+                if TalkView.create-room(name.text) {
+                    name.text = "";
+                }
+            }
+        }
+        Btn {
+            text: "Cancel";
+            framed: true;
+            pad-y: 4px;
+            clicked => { TalkView.close-create(); }
         }
     }
 }

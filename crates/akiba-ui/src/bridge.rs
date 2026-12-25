@@ -86,14 +86,27 @@ fn apply(event: &Event, ui: &AppWindow) {
         | Event::Delivered(_)
         | Event::Refused(_)
         | Event::OlderMessages(_)
-        | Event::Expired(_) => {}
+        | Event::History { .. }
+        | Event::Erased(_)
+        | Event::Deleted { .. }
+        | Event::StorageFull { .. }
+        | Event::Expired(_)
+        | Event::Rooms(_)
+        | Event::RoomsUnreadable(_)
+        | Event::RoomNotice { .. }
+        | Event::RoomInvited { .. }
+        | Event::RoomInviteOver(_) => {}
     }
 }
 
 /// The core has one text per case, in English and without details: only the sentence
 /// is made here.
 pub fn text(error: &UserError) -> String {
-    sentence(&error.to_string())
+    match error {
+        // A nickname stays as written: "lina", not "Lina".
+        UserError::OldVersion { name: Some(_) } => format!("{error}."),
+        _ => sentence(&error.to_string()),
+    }
 }
 
 fn tor_text(error: &UserError) -> String {
@@ -117,6 +130,9 @@ pub(crate) fn nick_error(error: NickError) -> &'static str {
         NickError::Empty => "Choose a nickname.",
         NickError::TooLong => "The nickname is too long: 24 characters at most.",
         NickError::ForbiddenChar(_) => "In a nickname, only letters, digits, - and _ are allowed.",
+        NickError::Misleading => {
+            "This nickname could pass for another: use letters of one alphabet, none hidden."
+        }
     }
 }
 

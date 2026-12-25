@@ -131,7 +131,7 @@ Deux façons, toutes deux réservées au owner et aux modérateurs.
    - l'app génère une **phrase de 6 mots**, à usage unique, qui expire au bout d'une heure par défaut et peut être annulée ;
    - la phrase est transmise hors d'Akiba (de vive voix, autre canal), jamais dans un salon ;
    - la personne saisit la phrase. Les deux écrans affichent un **code de vérification de 8 chiffres**, à comparer de vive voix ou par téléphone ;
-   - celui qui a émis la phrase confirme. Lui seul confirme, puisque c'est lui qui ajoute la personne au salon ;
+   - **les deux personnes confirment** (décision du porteur, 23/12/2026 ; la première version ne faisait confirmer que celui qui a émis la phrase). Sinon, quelqu'un qui a intercepté la phrase pourrait se faire passer pour lui auprès de la personne invitée ;
    - la personne entre dans le salon et **devient contact** de celui qui l'a invitée.
 
 Une phrase déjà utilisée, expirée ou annulée est refusée. Si les codes ne correspondent pas, personne n'entre. Écrans : maquette 2, section 2.

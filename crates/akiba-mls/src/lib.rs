@@ -1,16 +1,24 @@
-//! Two-member MLS groups for Akiba: the X-Wing provider, the adapter that signs
-//! with the profile identity, sealed group storage, a panic guard, the checks on
-//! everything received and the conversation group ([`dm::DmGroup`]).
+//! MLS groups for Akiba: the X-Wing provider, the adapter that signs with the
+//! profile identity, sealed group storage, a panic guard, the checks on
+//! everything received, the conversation group ([`dm::DmGroup`]), the group
+//! of a private room ([`room::RoomGroup`]) and the chain of its commits
+//! ([`branch::Chain`]).
 #![cfg_attr(
     not(test),
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
 )]
 
+pub mod branch;
+pub mod card;
 pub mod checks;
 pub mod dm;
 pub mod epoch;
 mod guard;
+pub mod hpke;
 mod provider;
+pub mod room;
+pub mod room_checks;
+pub mod room_epoch;
 mod signer;
 
 use std::fmt;
@@ -64,6 +72,9 @@ pub enum MlsError {
     /// No own commit is pending.
     #[error("no pending commit")]
     NoPendingCommit,
+    /// An own commit is already pending: one per epoch.
+    #[error("a commit is already pending")]
+    PendingCommit,
 }
 
 impl From<Refusal> for MlsError {
