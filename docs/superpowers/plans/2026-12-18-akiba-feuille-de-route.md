@@ -12,7 +12,7 @@ La conception couvre plusieurs sous-systèmes indépendants (Tor, crypto de grou
 | [1 - Socle](2026-12-18-akiba-plan-1-socle.md) | 1 | Workspace, CI, identité, format des messages, base chiffrée, profil, éphémère 12 h, journal permanent | - | Exécuté, fusionné le 19/12/2026 |
 | [2 - Contacts](2026-12-19-akiba-plan-2-contacts.md) | 2 | Abstraction Tor, services onion, phrase de contact, conversations privées, premiers écrans | 0 (Tor, MLS, liste de vérifications Slint du porteur), 1 | Exécuté sous Windows et fusionné le 23/12/2026 (`f34a261`, CI verte sur les 3 OS), sauf une partie de la tâche 19 (ponts) |
 | [3 - Salons privés](2026-12-23-akiba-plan-3-salons.md) | 3 | Compléments des conversations (place disque, effacement, choix de Tor au premier lancement), rôles, invitations, sanctions, réglages du owner, ordre des validations MLS, reprise d'un salon scindé, rattrapage entre deux membres | 2 | Exécuté sous Windows du 23 au 24/12/2026, fusionné dans `main` le 25/12/2026 |
-| 4 - Mesh | 4 | Gossip à 6 voisins, relais des messages en direct, vérifications avant relais, rattrapage à plus de deux, banc simulé | 3 | À rédiger |
+| [4 - Mesh](2026-12-25-akiba-plan-4-mesh.md) | 4 | Restes du plan 3, gossip à 6 voisins, relais des messages en direct, vérifications avant relais, rattrapage à plus de deux, banc simulé | 3 | Rédigé le 25/12/2026, décisions à valider par le porteur |
 | 5 - Lobby et salons publics | 5 | Amorçage, clé du owner du lobby, annuaire, preuves de travail, demandes de contact | 4 | À rédiger |
 | 6 - Médias | 6 | Ré-encodage, annonce, essaim | 4 | À rédiger |
 | 7 - Capacité | 7 | Mesure de la machine, estimation | 4 | À rédiger |
