@@ -2320,13 +2320,15 @@ impl RoomHub {
 
     /// What `who` is served: from the date the one who added it gave, or from
     /// when this member saw it come in if that is earlier, as the clock of the
-    /// one who added it may run ahead.
+    /// one who added it may run ahead; never more than the skew allowed
+    /// before that, as the date given may run behind or be old.
     fn served_from(&self, who: &PublicIdentity) -> Option<MemberView> {
         let view = catch_up::view_of(self.state(), who)?;
-        let joined_at = self
-            .room
-            .seen_join(who)
-            .map_or(view.joined_at, |seen| seen.min(view.joined_at));
+        let skew = u64::try_from(MAX_FUTURE_SKEW.as_millis()).unwrap_or(u64::MAX);
+        let joined_at = self.room.seen_join(who).map_or(view.joined_at, |seen| {
+            let earliest = Timestamp(seen.0.saturating_sub(skew));
+            view.joined_at.min(seen).max(earliest)
+        });
         Some(MemberView {
             joined_at,
             history: view.history,
@@ -2759,9 +2761,14 @@ impl RoomHub {
         if waits || !self.idle() || self.too_fast(now) {
             return Ok(());
         }
-        let Some((op, key_package)) = self.redo.pop_front() else {
+        let Some((mut op, key_package)) = self.redo.pop_front() else {
             return Ok(());
         };
+        // An Add is dated when it is made: what was written since it was
+        // first tried, maybe days ago, is not the newcomer's.
+        if let RoomOp::Add { at, .. } = &mut op {
+            *at = (*at).max(env.clock.wall());
+        }
         match self.commit_op(env, op, key_package, out) {
             // It no longer means anything, or is not ours to make any more.
             Err(RoomError::Mls(MlsError::Refused(_))) => Ok(()),

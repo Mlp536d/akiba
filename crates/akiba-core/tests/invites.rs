@@ -1346,15 +1346,17 @@ fn the_pending_add_is_sealed_with_the_room() {
 fn an_add_lost_while_closed_is_made_again() {
     let mut bench = lina_adds_noor();
     let (kenji, lina, noor) = (0, 1, 2);
-    // lina closes the app before her window ends, and kenji changes the topic
-    // in the same epoch meanwhile.
+    // lina closes the app before her window ends, for an hour, and kenji
+    // changes the topic in the same epoch meanwhile.
     bench.go_offline(lina, kenji);
     bench.go_offline(lina, noor);
     bench.nodes[lina].hub = None;
+    bench.clock.advance(minutes(60));
     let tides = RoomOp::Topic(Topic::parse("tides").unwrap());
     bench.call(kenji, |hub, env| hub.request(env, tides, None));
     bench.settle();
     // She opens it again: kenji's change comes first, her Add loses.
+    let reopened = bench.clock.wall();
     bench.restart(lina);
     bench.go_online(lina, kenji);
     bench.go_online(lina, noor);
@@ -1365,4 +1367,9 @@ fn an_add_lost_while_closed_is_made_again() {
     assert!(bench.entered(noor), "in within 2 minutes, not 7 days");
     bench.relink();
     bench.assert_agree(&[kenji, lina, noor]);
+    // Dated when it was made again: what was written while lina was away is
+    // not noor's.
+    let state = bench.room(noor).group.state().clone();
+    let entry = state.members.iter().find(|m| m.who == bench.who(noor));
+    assert!(entry.unwrap().joined_at >= reopened);
 }

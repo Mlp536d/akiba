@@ -1267,3 +1267,41 @@ fn nothing_from_before_the_arrival_is_served_without_history() {
     bench.serve_forged(mallory, sam, day_of(now), entries, items);
     assert!(!bench.logged(sam, &before));
 }
+
+#[test]
+fn a_member_serves_a_newcomer_from_when_it_saw_it_come_in() {
+    let mut bench = Bench::with(&["lina"]);
+    let (kenji, lina) = (0, 1);
+    // The Add dated an hour early: a clock behind, or an Add made again late.
+    bench.skew(kenji, -HOUR_MS);
+    let at = bench.wall(lina);
+    let before = bench.say(lina, MessageMode::Permanent, "ten minutes before");
+    bench.settle();
+    bench.pass(minutes(10));
+    // sam's client takes whatever it is offered, and asks for everything.
+    let sam = bench.add_raw(kenji, "sam");
+    let start = bench.sent.len();
+    let everything = RoomDigest {
+        ephemeral_from: Timestamp(0),
+        permanent_from: Timestamp(0),
+        buckets: vec![(
+            day_of(at),
+            BucketSum {
+                count: 99,
+                sum: [9; 32],
+            },
+        )],
+    };
+    bench.inject(sam, lina, RoomBody::Digest(everything));
+    bench.inject(sam, lina, RoomBody::KeysWanted(vec![day_of(at)]));
+    bench.deliver();
+    let answered = bench.sent[start..].iter().any(|(_, from, to, body)| {
+        (*from, *to) == (lina, sam) && matches!(body, RoomBody::Keys(_))
+    });
+    assert!(answered, "lina answers");
+    let offered = bench.sent[start..].iter().any(|(_, from, to, body)| {
+        (*from, *to) == (lina, sam)
+            && matches!(body, RoomBody::Keys(k) if k.iter().any(|e| e.key == before))
+    });
+    assert!(!offered, "nothing from before she saw sam come in");
+}
