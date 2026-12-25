@@ -1,7 +1,7 @@
 # 0002 - Transport Tor : arti, derrière une abstraction
 
 - **Date** : 18/12/2026, mise à jour le 19/12/2026 après le spike Tor le 23/12/2026 (plan 2, tâche 12 : transport arti) et le 24/12/2026 (plan 2, tâche 19 : ponts avec le vrai lyrebird)
-- **Statut** : acceptée (décision du porteur : approche « tout en Rust »). Le spike de la phase 0 ([rapport](../spikes/tor.md)) confirme l'hébergement onion avec arti **sous Windows** ; Linux et macOS restent à vérifier. L'amorçage par les ponts obfs4 et Snowflake est vérifié sous Windows le 24/12/2026 ; la capture des connexions pendant cet amorçage reste à faire. Le Tor en C n'est qu'un plan B si ces vérifications échouent.
+- **Statut** : acceptée (décision du porteur : approche « tout en Rust »). Le spike de la phase 0 ([rapport](../spikes/tor.md)) confirme l'hébergement onion avec arti **sous Windows** ; Linux et macOS restent à vérifier. L'amorçage par les ponts obfs4 et Snowflake est vérifié sous Windows le 24/12/2026 ; les connexions pendant cet amorçage sont capturées dans l'application le 25/12/2026. Le Tor en C n'est qu'un plan B si ces vérifications échouent.
 
 ## Contexte
 
@@ -40,9 +40,9 @@ Chaque membre est joignable par un service onion, ce qui suppose de **l'héberge
 - Connexions onion simultanées : 100 flux entrants tenus en même temps par un service.
 - Ponts fonctionnels avec lyrebird : **vérifié** le 24/12/2026 pour obfs4 et Snowflake. lyrebird 0.10.0 (Tor Expert Bundle 16.0.4, signature vérifiée par le porteur, 18,2 Mo) ; amorçage complet depuis un dossier neuf en 13 s par obfs4 et 33 s par Snowflake, compilation comprise. Les ponts intégrés sont ceux du `pt_config.json` de ce bundle : 7 obfs4 et 2 Snowflake. Il n'en donne aucun en WebTunnel, qui reste possible avec des ponts collés.
   - Déjà vérifié le 23/12/2026 avec un faux lyrebird : arti le lance, lui confie les ponts des trois sortes, en change en marche, et ne joint alors aucun relais directement.
-  - **Reste à mesurer** avec le vrai lyrebird : la capture des connexions (obfs4 ne joint que les adresses des ponts ; destinations de Snowflake : CDN du courtier, 8 serveurs STUN, pairs WebRTC) et l'absence de console ouverte par lyrebird sous Windows.
+  - **Mesuré** le 25/12/2026 avec le vrai lyrebird, dans l'application : obfs4 ne joint que les 7 adresses des ponts, sans aucune requête DNS ; Snowflake joint le CDN du courtier, des serveurs STUN et des pairs WebRTC, et demande au résolveur DNS du système les noms des façades et des 8 serveurs STUN (le fournisseur d'accès les voit). Akiba lui-même ne parle qu'à lyrebird, en local. Reste à confirmer l'absence de console ouverte par lyrebird sous Windows.
   - Les lignes intégrées sont à reprendre quand Tor Browser les change. Un choix de ponts intégrés n'est gardé dans le profil que par sa sorte : la mise à jour d'Akiba suffit.
-- Aucune fuite : toutes les connexions observées vont vers des relais Tor, aucun appel au résolveur DNS du système ; confirmé par une capture complète le 23/12/2026 ([rapport](../spikes/tor.md)). À refaire sur l'application.
+- Aucune fuite : toutes les connexions observées vont vers des relais Tor, aucun appel au résolveur DNS du système ; confirmé par une capture complète le 23/12/2026 ([rapport](../spikes/tor.md)), puis sur l'application le 25/12/2026.
 
 ## Mesures du transport (Windows, 23/12/2026)
 
