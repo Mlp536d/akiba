@@ -1666,16 +1666,34 @@ async fn three_runtimes_in_a_room_over_real_tor() {
         "lina-over-tor-6120",
         "noor-over-tor-6120",
     ];
-    kenji.say_in(room, MessageMode::Permanent, words[0]).await;
-    lina.say_in(room, MessageMode::Ephemeral, words[1]).await;
-    noor.say_in(room, MessageMode::Permanent, words[2]).await;
-    for (i, node) in [&mut kenji, &mut lina, &mut noor].into_iter().enumerate() {
-        for (j, said) in words.iter().enumerate() {
-            if i != j {
-                assert_eq!(node.message_in(room, said).await.author, everyone[j]);
-            }
+    // Each message waited for by both others at once: the delay from the
+    // send to each reception is one hop over Tor (the hop of the mesh bench).
+    let modes = [
+        MessageMode::Permanent,
+        MessageMode::Ephemeral,
+        MessageMode::Permanent,
+    ];
+    let mut nodes = [kenji, lina, noor];
+    for (j, said) in words.iter().enumerate() {
+        let sent = std::time::Instant::now();
+        nodes[j].say_in(room, modes[j], said).await;
+        let [a, b, c] = &mut nodes;
+        let (x, y) = match j {
+            0 => (b, c),
+            1 => (a, c),
+            _ => (a, b),
+        };
+        let timed = async |node: &mut Node<ArtiTransport, SystemClock>| {
+            let author = node.message_in(room, said).await.author;
+            (author, sent.elapsed())
+        };
+        let (one, two) = tokio::join!(timed(x), timed(y));
+        for (author, delay) in [one, two] {
+            assert_eq!(author, everyone[j]);
+            println!("hop: message {j} received after {delay:?}");
         }
     }
+    let [mut kenji, mut lina, mut noor] = nodes;
     println!("messages after {:?}", start.elapsed());
 
     // kenji removes noor: noor is told, lina sees it, noor reads nothing more.
