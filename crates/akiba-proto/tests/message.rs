@@ -88,10 +88,10 @@ fn wire_roundtrip_and_limits() {
 #[test]
 fn unknown_version_is_rejected_on_decode() {
     let mut m = text(MessageMode::Ephemeral, "hi").unwrap();
-    m.message.version = 3;
+    m.message.version = 4;
     assert!(matches!(
         wire::decode(&wire::encode(&m)),
-        Err(WireError::UnsupportedVersion(3))
+        Err(WireError::UnsupportedVersion(4))
     ));
 }
 
@@ -116,7 +116,7 @@ fn supported_versions_contain_the_written_version() {
 #[test]
 fn peek_version_reads_the_leading_varint() {
     let m = text(MessageMode::Ephemeral, "hi").unwrap();
-    assert_eq!(wire::peek_version(&wire::encode(&m)), Ok(2));
+    assert_eq!(wire::peek_version(&wire::encode(&m)), Ok(3));
     assert_eq!(wire::peek_version(&[0x02, 0xFF]), Ok(2));
     assert_eq!(wire::peek_version(&[]), Err(WireError::Malformed));
     // Larger than u16::MAX.
@@ -128,9 +128,9 @@ fn peek_version_reads_the_leading_varint() {
 
 #[test]
 fn future_version_is_refused_before_full_parse() {
-    let mut bytes = vec![0x03];
+    let mut bytes = vec![0x04];
     bytes.extend([0xFF; 40]);
-    assert_eq!(wire::decode(&bytes), Err(WireError::UnsupportedVersion(3)));
+    assert_eq!(wire::decode(&bytes), Err(WireError::UnsupportedVersion(4)));
 }
 
 #[test]

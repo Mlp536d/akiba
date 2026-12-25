@@ -17,11 +17,15 @@
 //!
 //! The invitee takes the join info only from the contact it answered, who
 //! must be the one whose commit added it ([`PendingRoomJoin::finish`]), and
-//! only for the room it was invited into. It accepts without asking in two
-//! cases: the invitation that follows a room phrase it just exchanged (once,
-//! within [`PHRASE_GRACE`], for the room both people saw), and the one that
-//! brings it back into a room it lost with a branch, from the contact who had
-//! added it. An invitation into a room it is in is ignored.
+//! only for the room it was invited into, its KeyPackage naming that room.
+//! The room must have about the number of members the invitation said
+//! ([`counts_agree`]), and a room this member was in before must go on from
+//! where it left it ([`FormerRoom::continued_by`]). It accepts without asking
+//! in two cases: the invitation that follows a room phrase it just exchanged
+//! (once, within [`PHRASE_GRACE`], for the room both people saw, by its id;
+//! one for another room is declined), and the one that brings it back into a
+//! room it lost with a branch, from the contact who had added it. An
+//! invitation into a room it is in is ignored.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -34,6 +38,7 @@ use akiba_mls::room::{PendingRoomJoin, RoomGroup};
 use akiba_proto::chain::JoinInfo;
 use akiba_proto::identity::{Identity, Nick, PublicIdentity};
 use akiba_proto::message::{RoomId, Timestamp};
+use akiba_proto::phrase::PhraseRoom;
 use akiba_proto::room::{OpRefusal, Role, RoomName, RoomOp};
 use akiba_proto::session::{DmPayload, MAX_WELCOME_PIECE_BYTES, RoomInviteId};
 use akiba_store::record::Table;
@@ -42,7 +47,7 @@ use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::random;
-use crate::rooms::{Room, RoomError, RoomKeys, RoomStatus};
+use crate::rooms::{FormerRoom, Room, RoomError, RoomKeys, RoomStatus};
 
 /// An invitation not finished by then is over, on both sides.
 pub const INVITE_TTL: Duration = Duration::from_secs(7 * 24 * 3600);
@@ -61,7 +66,9 @@ const MAX_ASSEMBLING: usize = 8;
 /// An Add the room could not commit yet is tried again this often.
 const ADD_RETRY_MS: u64 = 10_000;
 
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
+/// Records saved before grants named their room by its id.
+const VERSION_1: u8 = 1;
 /// Neither 32 bytes nor `index`: never a room of [`crate::rooms::RoomBook`].
 const RECORD_KEY: &[u8] = b"invites";
 const INFO_PREFIX: &[u8] = b"invite-info/";
@@ -85,6 +92,10 @@ pub enum InviteError {
     Store(#[from] StoreError),
     #[error(transparent)]
     Room(#[from] RoomError),
+    /// The room entered is not the one the invitation described: far more or
+    /// fewer members, or not the room this member was in before.
+    #[error("the room is not the one the invitation described")]
+    Mismatch,
 }
 
 /// What a call works with.
@@ -94,6 +105,9 @@ pub struct InviteEnv<'a> {
     pub nick: &'a Nick,
     pub store: &'a EncryptedStore,
     pub now: Timestamp,
+    /// The rooms this member is out of: one it is brought back into must go
+    /// on from where it left it.
+    pub formers: &'a [FormerRoom],
 }
 
 /// What the caller must do.
@@ -262,6 +276,7 @@ struct Finished {
 #[derive(Clone, Serialize, Deserialize)]
 struct Grant {
     issuer: PublicIdentity,
+    room: RoomId,
     name: RoomName,
     at: Timestamp,
 }
@@ -272,6 +287,44 @@ struct Record {
     received: Vec<Received>,
     done: Vec<Finished>,
     grants: Vec<Grant>,
+}
+
+/// A grant of version 1: the room by its name only.
+#[derive(Deserialize)]
+struct GrantV1 {
+    _issuer: PublicIdentity,
+    _name: RoomName,
+    _at: Timestamp,
+}
+
+/// A record of version 1. Its grants, of 10 minutes, are dropped: the
+/// invitation that follows is then asked.
+#[derive(Deserialize)]
+struct RecordV1 {
+    sent: Vec<Sent>,
+    received: Vec<Received>,
+    done: Vec<Finished>,
+    _grants: Vec<GrantV1>,
+}
+
+impl From<RecordV1> for Record {
+    fn from(old: RecordV1) -> Record {
+        Record {
+            sent: old.sent,
+            received: old.received,
+            done: old.done,
+            grants: Vec::new(),
+        }
+    }
+}
+
+/// The members a room has when its Welcome comes, `entered` the newcomer
+/// included, against `announced`, the count the invitation gave: off by at
+/// most 2, or a quarter, for those who came or left in between.
+pub fn counts_agree(announced: u16, entered: usize) -> bool {
+    let others = entered.saturating_sub(1);
+    let announced = usize::from(announced);
+    others.abs_diff(announced) <= (announced / 4).max(2)
 }
 
 /// The pieces of one join info that arrived.
@@ -350,11 +403,14 @@ impl Invites {
         let Some(bytes) = store.get(Table::Rooms, RECORD_KEY)? else {
             return Ok(Invites::default());
         };
-        let (&VERSION, body) = bytes.split_first().ok_or(InviteError::Damaged)? else {
-            return Err(InviteError::Damaged);
-        };
-        let (record, rest) =
-            postcard::take_from_bytes::<Record>(body).map_err(|_| InviteError::Damaged)?;
+        let (&version, body) = bytes.split_first().ok_or(InviteError::Damaged)?;
+        let (record, rest) = match version {
+            VERSION => postcard::take_from_bytes::<Record>(body),
+            VERSION_1 => postcard::take_from_bytes::<RecordV1>(body)
+                .map(|(old, rest)| (Record::from(old), rest)),
+            _ => return Err(InviteError::Damaged),
+        }
+        .map_err(|_| InviteError::Damaged)?;
         let bounded = rest.is_empty()
             && record.sent.len() <= MAX_SENT
             && record.received.len() <= MAX_RECEIVED
@@ -593,15 +649,16 @@ impl Invites {
         &mut self,
         env: &InviteEnv<'_>,
         issuer: PublicIdentity,
-        room: Option<RoomName>,
+        room: Option<PhraseRoom>,
     ) -> Result<(), InviteError> {
         self.record.grants.retain(|g| g.issuer != issuer);
-        if let Some(name) = room {
+        if let Some(PhraseRoom { id, name }) = room {
             if self.record.grants.len() >= MAX_GRANTS {
                 self.record.grants.remove(0);
             }
             self.record.grants.push(Grant {
                 issuer,
+                room: id,
                 name,
                 at: env.now,
             });
@@ -664,7 +721,9 @@ impl Invites {
     /// before the answer leaves.
     fn accept(&mut self, env: &InviteEnv<'_>, at: usize) -> Result<Vec<InviteOut>, InviteError> {
         let keys = RoomKeys::generate();
-        let (pending, key_package) = RoomGroup::start_join(env.me, keys.card(env.nick.clone()))?;
+        let room = self.record.received[at].room;
+        let (pending, key_package) =
+            RoomGroup::start_join(env.me, keys.card(env.nick.clone()), room)?;
         let received = &mut self.record.received[at];
         received.step = ReceivedStep::Accepted {
             join: pending.key(),
@@ -818,13 +877,24 @@ impl Invites {
         }
         let grant = by_phrase
             .then(|| {
-                self.record.grants.iter().position(|g| {
-                    g.issuer == from && g.name == invite.name && !older(g.at, env.now, PHRASE_GRACE)
-                })
+                self.record
+                    .grants
+                    .iter()
+                    .position(|g| g.issuer == from && !older(g.at, env.now, PHRASE_GRACE))
             })
             .flatten();
         if let Some(grant) = grant {
-            self.record.grants.remove(grant);
+            let grant = self.record.grants.remove(grant);
+            if grant.room != invite.room || grant.name != invite.name {
+                // Not the room both people saw: declined, never shown.
+                self.finish(&invite, Done::Declined, env.now);
+                self.store(env)?;
+                let payload = DmPayload::RoomAnswer {
+                    id,
+                    key_package: None,
+                };
+                return Ok(vec![send(from, payload)]);
+            }
             self.record.received.push(invite);
             let at = self.record.received.len() - 1;
             return self.accept(env, at);
@@ -942,7 +1012,7 @@ impl Invites {
         {
             return self.entered(env, id);
         }
-        match self.enter(env, at, &whole) {
+        match self.enter(env, rooms, at, &whole) {
             Ok(room) => Ok(vec![InviteOut::Enter {
                 id,
                 room: Box::new(room),
@@ -963,8 +1033,15 @@ impl Invites {
 
     /// The room the join info `bytes` brings into, by the inviter's Welcome,
     /// for the room invited into: the one accepted, by its id and the name
-    /// shown (asked, or under the phrase's code).
-    fn enter(&self, env: &InviteEnv<'_>, at: usize, bytes: &[u8]) -> Result<Room, InviteError> {
+    /// shown (asked, or under the phrase's code), with about the members it
+    /// said, and going on from where this member left it, if it was in it.
+    fn enter(
+        &self,
+        env: &InviteEnv<'_>,
+        rooms: &[&Room],
+        at: usize,
+        bytes: &[u8],
+    ) -> Result<Room, InviteError> {
         let received = &self.record.received[at];
         let ReceivedStep::Accepted { join, secrets, .. } = &received.step else {
             return Err(InviteError::Unknown);
@@ -975,8 +1052,21 @@ impl Invites {
         if group.room() != received.room || group.state().name != received.name {
             return Err(InviteError::Damaged);
         }
+        if !counts_agree(received.members, group.state().members.len()) {
+            return Err(InviteError::Mismatch);
+        }
         let chain = Chain::from_join(group.room(), info.certs, info.authorities)
             .map_err(RoomError::from)?;
+        let held = rooms.iter().find(|r| r.id == received.room);
+        let former = env.formers.iter().find(|f| f.id == received.room);
+        let goes_on = match (held, former) {
+            (Some(room), _) => akiba_mls::branch::continues(&room.chain, &chain),
+            (None, Some(former)) => former.continued_by(&chain),
+            (None, None) => true,
+        };
+        if !goes_on {
+            return Err(InviteError::Mismatch);
+        }
         Ok(Room::new(secrets.keys(), group, chain, env.now)?)
     }
 

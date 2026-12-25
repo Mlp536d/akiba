@@ -142,6 +142,29 @@ fn openings_and_proofs_round_trip() {
 }
 
 #[test]
+fn an_opening_of_version_2_is_refused_but_says_who_it_claims() {
+    let hello = RoomOpening::Hello {
+        nonce: [1; 32],
+        identity: kenji().public(),
+        kem: vec![2; 1216],
+    };
+    let old = postcard::to_allocvec(&(2u16, &hello)).unwrap();
+    assert_eq!(decode_opening(&old), Err(WireError::UnsupportedVersion(2)));
+    assert_eq!(
+        akiba_proto::room_link::claimed_opening_identity(&old),
+        Some(kenji().public())
+    );
+    assert_eq!(
+        akiba_proto::room_link::claimed_opening_identity(&[&old[..], &[0]].concat()),
+        None
+    );
+    assert_eq!(
+        akiba_proto::room_link::claimed_opening_identity(&vec![2; MAX_OPENING_BYTES + 1]),
+        None
+    );
+}
+
+#[test]
 fn a_debug_form_shows_no_content() {
     let body = RoomBody::Items(vec![RoomItem::Message(message("secret plans"))]);
     assert!(!format!("{body:?}").contains("secret"));
@@ -208,7 +231,7 @@ fn lists_and_blobs_are_bounded() {
     for body in too_big {
         // Never written, and refused if someone else writes it.
         assert!(Parts::split(&body).is_err(), "{body:?}");
-        let bytes = postcard::to_allocvec(&(2u16, &body)).unwrap();
+        let bytes = postcard::to_allocvec(&(akiba_proto::PROTOCOL_VERSION, &body)).unwrap();
         assert!(Parts::default().push(&bytes).is_err(), "{body:?}");
         if bytes.len() <= MAX_ROOM_FRAME_BYTES {
             assert!(decode_body(&bytes).is_err(), "{body:?}");
@@ -218,7 +241,7 @@ fn lists_and_blobs_are_bounded() {
 
 fn part(index: u16, total: u16, bytes: Vec<u8>) -> Vec<u8> {
     postcard::to_allocvec(&(
-        2u16,
+        akiba_proto::PROTOCOL_VERSION,
         RoomBody::Part {
             index,
             total,
@@ -289,8 +312,11 @@ fn parts_are_bounded_and_ordered() {
     }
     assert!(refused);
     // What the parts make together obeys the bounds of its body.
-    let oversized =
-        postcard::to_allocvec(&(2u16, RoomBody::GroupInfo(vec![0; MAX_BULK_BYTES + 1]))).unwrap();
+    let oversized = postcard::to_allocvec(&(
+        akiba_proto::PROTOCOL_VERSION,
+        RoomBody::GroupInfo(vec![0; MAX_BULK_BYTES + 1]),
+    ))
+    .unwrap();
     let pieces: Vec<_> = oversized.chunks(PART_BYTES).collect();
     let total = u16::try_from(pieces.len()).unwrap();
     let mut parts = Parts::default();

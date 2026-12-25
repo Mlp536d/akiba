@@ -53,6 +53,12 @@ const MAX_DEPARTED: usize = MAX_AUTHORIZED_CLIENTS - 1;
 const VERSION: u8 = 2;
 /// Records saved before the joins seen and the Add kept.
 const VERSION_1: u8 = 1;
+/// The list of rooms. Versions 1 and 2 have the same layout: builds of plan 4
+/// before its task 3 wrote 2.
+const INDEX_VERSION: u8 = 1;
+/// Former rooms with where their chain stood. Lists of versions 1 and 2
+/// have none: such a room cannot be taken back ([`FormerRoom::last`]).
+const FORMERS_VERSION: u8 = 3;
 /// Not 32 bytes, so never a room.
 const INDEX_KEY: &[u8] = b"index";
 const FORMERS_KEY: &[u8] = b"formers";
@@ -204,6 +210,29 @@ pub struct FormerRoom {
     pub at: Timestamp,
     /// Its forgetting began: what is left of it goes at the next chance.
     pub forgetting: bool,
+    /// The last cert of its chain, and the authority of that epoch, when it
+    /// ended: whoever brings this member back must continue that chain
+    /// ([`FormerRoom::continued_by`]). `None` for a room with no cert, or
+    /// left before version 3.
+    pub last: Option<(CommitCert, Authority)>,
+}
+
+impl FormerRoom {
+    /// Whether `chain`, of a room this member is brought back into, continues
+    /// this one.
+    pub fn continued_by(&self, chain: &Chain) -> bool {
+        let Some((cert, authority)) = &self.last else {
+            return false;
+        };
+        let epoch = cert.epoch;
+        Chain::restore(
+            self.id,
+            vec![cert.clone()],
+            vec![(epoch, authority.clone())],
+            Vec::new(),
+        )
+        .is_ok_and(|former| akiba_mls::branch::continues(&former, chain))
+    }
 }
 
 impl fmt::Debug for FormerRoom {
@@ -224,6 +253,32 @@ struct StoredFormer {
     status: RoomStatus,
     at: Timestamp,
     forgetting: bool,
+    last: Option<(CommitCert, Authority)>,
+}
+
+/// As versions 1 and 2 wrote it.
+#[derive(Serialize, Deserialize)]
+struct StoredFormerV1 {
+    id: RoomId,
+    name: String,
+    topic: String,
+    status: RoomStatus,
+    at: Timestamp,
+    forgetting: bool,
+}
+
+impl From<StoredFormerV1> for StoredFormer {
+    fn from(f: StoredFormerV1) -> StoredFormer {
+        StoredFormer {
+            id: f.id,
+            name: f.name,
+            topic: f.topic,
+            status: f.status,
+            at: f.at,
+            forgetting: f.forgetting,
+            last: None,
+        }
+    }
 }
 
 fn encode_formers(formers: &[FormerRoom]) -> Result<Vec<u8>, RoomError> {
@@ -236,17 +291,31 @@ fn encode_formers(formers: &[FormerRoom]) -> Result<Vec<u8>, RoomError> {
             status: f.status,
             at: f.at,
             forgetting: f.forgetting,
+            last: f.last.clone(),
         })
         .collect();
-    postcard::to_extend(&stored, vec![VERSION]).map_err(|_| RoomError::Damaged)
+    postcard::to_extend(&stored, vec![FORMERS_VERSION]).map_err(|_| RoomError::Damaged)
 }
 
 fn parse_formers(bytes: &[u8]) -> Option<Vec<FormerRoom>> {
-    let (&VERSION, body) = bytes.split_first()? else {
-        return None;
+    let (&version, body) = bytes.split_first()?;
+    let (stored, rest) = match version {
+        FORMERS_VERSION => postcard::take_from_bytes::<Vec<StoredFormer>>(body).ok()?,
+        1 | 2 => {
+            let (old, rest) = postcard::take_from_bytes::<Vec<StoredFormerV1>>(body).ok()?;
+            (old.into_iter().map(StoredFormer::from).collect(), rest)
+        }
+        _ => return None,
     };
-    let (stored, rest) = postcard::take_from_bytes::<Vec<StoredFormer>>(body).ok()?;
     if !rest.is_empty() || stored.len() > MAX_FORMER_ROOMS {
+        return None;
+    }
+    let bound = |f: &StoredFormer| {
+        f.last.as_ref().is_none_or(|(cert, authority)| {
+            cert.room == f.id && authority.moderators.len() <= akiba_proto::room::MAX_MODERATORS
+        })
+    };
+    if !stored.iter().all(bound) {
         return None;
     }
     let formers = stored
@@ -259,6 +328,7 @@ fn parse_formers(bytes: &[u8]) -> Option<Vec<FormerRoom>> {
                 status: f.status,
                 at: f.at,
                 forgetting: f.forgetting,
+                last: f.last,
             })
         })
         .collect::<Option<Vec<_>>>()?;
@@ -874,13 +944,13 @@ fn put_index<'a>(
     txn: &mut StoreTxn<'_>,
     ids: impl Iterator<Item = &'a RoomId>,
 ) -> Result<(), StoreError> {
-    let mut index = vec![VERSION];
+    let mut index = vec![INDEX_VERSION];
     ids.for_each(|id| index.extend_from_slice(&id.0));
     txn.put(Table::Rooms, INDEX_KEY, &index)
 }
 
 fn parse_index(index: &[u8]) -> Option<Vec<RoomId>> {
-    let (&VERSION, ids) = index.split_first()? else {
+    let (&(1 | 2), ids) = index.split_first()? else {
         return None;
     };
     let (ids, rest) = ids.as_chunks::<32>();
@@ -1323,7 +1393,12 @@ impl RoomBook {
                 max: MAX_FORMER_ROOMS,
             });
         }
-        let state = self.rooms[position].group.state();
+        let room = &self.rooms[position];
+        let state = room.group.state();
+        let last = room.chain.last().and_then(|cert| {
+            let authority = room.chain.authority_at(cert.epoch)?;
+            Some((cert.clone(), authority.clone()))
+        });
         let former = FormerRoom {
             id: *id,
             name: state.name.clone(),
@@ -1331,6 +1406,7 @@ impl RoomBook {
             status,
             at: now,
             forgetting,
+            last,
         };
         let mut formers = self.formers.clone();
         formers.push(former.clone());
@@ -1407,6 +1483,48 @@ fn delete_room(txn: &mut StoreTxn<'_>, id: &RoomId) -> Result<(), RoomError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_index_and_formers_of_version_1_still_load() {
+        let ids = [RoomId([1; 32]), RoomId([2; 32])];
+        for version in [1u8, 2] {
+            let mut index = vec![version];
+            ids.iter().for_each(|id| index.extend_from_slice(&id.0));
+            assert_eq!(parse_index(&index).unwrap(), ids);
+        }
+        index_refused(&[3]);
+        let old = StoredFormerV1 {
+            id: ids[0],
+            name: "#den".to_owned(),
+            topic: String::new(),
+            status: RoomStatus::Left,
+            at: Timestamp(9),
+            forgetting: false,
+        };
+        for version in [1u8, 2] {
+            let bytes = postcard::to_extend(&vec![&old], vec![version]).unwrap();
+            let formers = parse_formers(&bytes).unwrap();
+            assert_eq!(formers.len(), 1);
+            assert_eq!((formers[0].id, formers[0].at), (ids[0], Timestamp(9)));
+            assert!(
+                formers[0].last.is_none(),
+                "a former of before cannot be taken back"
+            );
+        }
+        let written = encode_formers(
+            &parse_formers(&postcard::to_extend(&vec![&old], vec![1]).unwrap()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(written[0], FORMERS_VERSION);
+        assert_eq!(parse_formers(&written).unwrap().len(), 1);
+        let mut future = written;
+        future[0] = FORMERS_VERSION + 1;
+        assert!(parse_formers(&future).is_none());
+    }
+
+    fn index_refused(index: &[u8]) {
+        assert!(parse_index(index).is_none());
+    }
 
     #[test]
     fn a_record_of_version_1_still_reads() {

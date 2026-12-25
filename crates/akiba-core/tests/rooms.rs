@@ -113,7 +113,7 @@ fn add_card(
     keys: RoomKeys,
     card: akiba_mls::card::MemberCard,
 ) -> Peer {
-    let (pending, key_package) = RoomGroup::start_join(&id, card).unwrap();
+    let (pending, key_package) = RoomGroup::start_join(&id, card, by.room.id).unwrap();
     // Each arrives later than the one before, as in a real room.
     let op = RoomOp::Add {
         who: id.public(),
@@ -198,7 +198,7 @@ fn a_full_room_never_exceeds_the_cap() {
         let id = Identity::generate();
         let keys = RoomKeys::generate();
         let (_, key_package) =
-            RoomGroup::start_join(&id, keys.card(nick(&format!("m{i}")))).unwrap();
+            RoomGroup::start_join(&id, keys.card(nick(&format!("m{i}"))), kenji.room.id).unwrap();
         let op = RoomOp::Add {
             who: id.public(),
             at: T0,
@@ -554,7 +554,8 @@ fn a_card_copied_in_the_commit_that_brings_its_owner_is_ignored() {
     // In the very commit that adds sam, kenji takes sam's address.
     let id = Identity::generate();
     let keys = RoomKeys::generate();
-    let (_, key_package) = RoomGroup::start_join(&id, keys.card(nick("sam"))).unwrap();
+    let (_, key_package) =
+        RoomGroup::start_join(&id, keys.card(nick("sam")), kenji.room.id).unwrap();
     let mut card = kenji.room.keys.card(nick("kenji"));
     card.onion = keys.service.address().to_bytes();
     let op = RoomOp::Add {

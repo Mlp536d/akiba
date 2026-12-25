@@ -8,8 +8,9 @@
 use akiba_mls::branch::Chain;
 use akiba_mls::room::RoomGroup;
 use akiba_proto::chain::JoinInfo;
+use akiba_proto::phrase::PhraseRoom;
 use akiba_proto::room::{OpRefusal, Role, RoomName, RoomOp, RoomState};
-use akiba_proto::room_link::RoomBody;
+use akiba_proto::room_link::{RoomBody, claimed_opening_identity};
 use akiba_proto::session::{DmPayload, RoomInviteId};
 use akiba_tor::AuthorizedClients;
 
@@ -19,6 +20,7 @@ use crate::invites::{InviteEnv, InviteError, InviteOut, may_invite};
 use crate::room_link::{Access, RoomAuthStep, RoomClientAuth, RoomLink, RoomServerAuth};
 use crate::room_session::{Outs, RoomHub, RoomOut};
 use crate::rooms::{FormerRoom, Room, RoomBook, RoomError, RoomKeys, RoomStatus};
+use crate::session::CloseReason;
 
 /// Calls to a member: after a failed one, then once 3 have failed, for
 /// [`ROOM_BURST`] after an entry or a lost link; past it.
@@ -107,12 +109,16 @@ pub(super) enum Due {
 }
 
 /// What the invitations work with.
-fn invite_env<C: Clock + Clone>(local: &Local<C>) -> InviteEnv<'_> {
+fn invite_env<'a, C: Clock + Clone>(
+    local: &'a Local<C>,
+    formers: &'a [FormerRoom],
+) -> InviteEnv<'a> {
     InviteEnv {
         me: &local.profile.identity,
         nick: &local.profile.nick,
         store: &local.store,
         now: local.clock.wall(),
+        formers,
     }
 }
 
@@ -540,7 +546,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
                     let Some(i) = self.run_index(&room) else {
                         continue;
                     };
-                    let env = invite_env(&self.local);
+                    let env = invite_env(&self.local, &self.formers);
                     let hub_room = self.rooms[i].hub.room();
                     match self.room_invites.add_lost(&env, hub_room, who, by_phrase) {
                         Ok(more) => invites.extend(more),
@@ -553,7 +559,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
                     let Some(i) = self.run_index(&room) else {
                         continue;
                     };
-                    let env = invite_env(&self.local);
+                    let env = invite_env(&self.local, &self.formers);
                     let hub_room = self.rooms[i].hub.room();
                     match self.room_invites.room_lost(&env, hub_room) {
                         Ok(more) => invites.extend(more),
@@ -618,7 +624,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         who: PublicIdentity,
         info: &JoinInfo,
     ) -> Vec<InviteOut> {
-        let env = invite_env(&self.local);
+        let env = invite_env(&self.local, &self.formers);
         match self.room_invites.joined(&env, room, who, info) {
             Ok(out) => out,
             Err(e) => {
@@ -703,7 +709,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
                 self.sync_room(&room);
             }
         }
-        let env = invite_env(&self.local);
+        let env = invite_env(&self.local, &self.formers);
         match self.room_invites.on_tick(&env) {
             Ok(out) => self.carry_invites(out),
             Err(e) => warn!("invitations not updated: {e}"),
@@ -885,7 +891,32 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
                     None => self.keep(id, link, deadline, Stage::RoomIncoming(room, auth)),
                 }
             }
+            Err(CloseReason::OldVersion) => {
+                if let Some(who) = claimed_opening_identity(&frame) {
+                    self.show_older_member(&room, &who);
+                }
+            }
             Err(reason) => debug!(?reason, "room caller refused"),
+        }
+    }
+
+    /// A member of `room` uses an older version: said once per launch, named
+    /// as a contact, or by its nick in the room. Anyone else is not announced.
+    fn show_older_member(&mut self, room: &RoomId, who: &PublicIdentity) {
+        let Some(i) = self.run_index(room) else {
+            return;
+        };
+        let hub_room = self.rooms[i].hub.room();
+        if hub_room.group.state().role(who).is_none() {
+            return;
+        }
+        let name = match self.local.book.get(who) {
+            Some(contact) => Some(contact.local_name.clone()),
+            None => nick_in(hub_room, who),
+        };
+        if self.older.insert(*who) {
+            self.out
+                .push_back(Event::Error(UserError::OldVersion { name }));
         }
     }
 
@@ -900,8 +931,11 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         who: PublicIdentity,
         frame: Option<Vec<u8>>,
     ) {
-        let step = frame.and_then(|f| auth.on_frame(&self.local.profile.identity, &f).ok());
-        let Some(RoomAuthStep { send, link: linked }) = step else {
+        let step = frame.map(|f| auth.on_frame(&self.local.profile.identity, &f));
+        if let Some(Err(CloseReason::OldVersion)) = step {
+            self.show_older_member(&room, &who);
+        }
+        let Some(Ok(RoomAuthStep { send, link: linked })) = step else {
             debug!("the member's room service did not accept the link");
             return self.room_call_failed(room, who);
         };
@@ -1044,7 +1078,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
             return Err(UserError::UnknownContact);
         }
         let i = self.run_index(&room).ok_or(UserError::NotInRoom)?;
-        let env = invite_env(&self.local);
+        let env = invite_env(&self.local, &self.formers);
         let hub_room = self.rooms[i].hub.room();
         let op = RoomOp::Add {
             who,
@@ -1067,7 +1101,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         id: RoomInviteId,
         accept: bool,
     ) -> Result<(), UserError> {
-        let env = invite_env(&self.local);
+        let env = invite_env(&self.local, &self.formers);
         match self.room_invites.answer(&env, id, accept) {
             Ok(out) => self.carry_invites(out),
             // Over in the meantime.
@@ -1183,11 +1217,14 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
     }
 
     /// The name of `room` if a phrase may bring someone into it.
-    pub(super) fn phrase_room(&self, room: &RoomId) -> Result<RoomName, UserError> {
+    pub(super) fn phrase_room(&self, room: &RoomId) -> Result<PhraseRoom, UserError> {
         let i = self.run_index(room).ok_or(UserError::NotInRoom)?;
         let hub_room = self.rooms[i].hub.room();
         may_invite(hub_room, &self.local.me(), None).map_err(|_| UserError::NotInRoom)?;
-        Ok(hub_room.group.state().name.clone())
+        Ok(PhraseRoom {
+            id: hub_room.id,
+            name: hub_room.group.state().name.clone(),
+        })
     }
 
     // Invitations.
@@ -1198,7 +1235,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         let Some(i) = self.run_index(&room) else {
             return;
         };
-        let env = invite_env(&self.local);
+        let env = invite_env(&self.local, &self.formers);
         let hub_room = self.rooms[i].hub.room();
         match self.room_invites.invite(&env, hub_room, contact, true) {
             Ok(out) => self.carry_invites(out),
@@ -1207,8 +1244,8 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
     }
 
     /// On the side that typed the phrase: what the issuer may bring it into.
-    pub(super) fn phrase_room_done(&mut self, issuer: PublicIdentity, room: Option<RoomName>) {
-        let env = invite_env(&self.local);
+    pub(super) fn phrase_room_done(&mut self, issuer: PublicIdentity, room: Option<PhraseRoom>) {
+        let env = invite_env(&self.local, &self.formers);
         if let Err(e) = self.room_invites.phrase_done(&env, issuer, room) {
             self.out.push_back(Event::Error(e.into()));
         }
@@ -1216,7 +1253,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
 
     /// A payload of an invitation, from the conversation with `from`.
     pub(super) fn on_room_payload(&mut self, from: PublicIdentity, payload: DmPayload) {
-        let env = invite_env(&self.local);
+        let env = invite_env(&self.local, &self.formers);
         let rooms: Vec<&Room> = self.rooms.iter().map(|r| r.hub.room()).collect();
         match self.room_invites.on_payload(&env, &rooms, from, payload) {
             Ok(out) => self.carry_invites(out),
@@ -1227,7 +1264,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
 
     /// The conversation with `contact` opened: what the invitations owe it.
     pub(super) fn resume_invites(&mut self, contact: PublicIdentity) {
-        let env = invite_env(&self.local);
+        let env = invite_env(&self.local, &self.formers);
         match self.room_invites.resume(&env, &contact) {
             Ok(out) => self.carry_invites(out),
             Err(e) => warn!("invitations not resumed: {e}"),
@@ -1259,7 +1296,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
                 } => {
                     let added =
                         self.with_hub_raw(room, |hub, env| hub.request(env, op, Some(key_package)));
-                    let env = invite_env(&self.local);
+                    let env = invite_env(&self.local, &self.formers);
                     let next = match added {
                         Ok(()) => self
                             .room_invites
@@ -1293,7 +1330,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         let service = self.joining_services.remove(&room_id);
         self.add_run(room, service);
         info!("room entered");
-        let env = invite_env(&self.local);
+        let env = invite_env(&self.local, &self.formers);
         let out = self.room_invites.entered(&env, id)?;
         self.carry_invites(out);
         self.show_rooms();

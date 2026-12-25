@@ -1004,6 +1004,70 @@ async fn a_member_linking_again_at_once_is_refused() {
     drop(kenji);
 }
 
+/// lina's Akiba of version 2 calls the room service at `address`, and is closed.
+async fn call_in_version_2(
+    transport: &MemTransport,
+    claimed: PublicIdentity,
+    address: OnionAddress,
+) {
+    let mut stream = transport
+        .connect_once(&address, IsolationToken::fresh(), s(20))
+        .await
+        .unwrap();
+    let hello = akiba_proto::room_link::RoomOpening::Hello {
+        nonce: [7; 32],
+        identity: claimed,
+        kem: vec![1; 1216],
+    };
+    let old = postcard::to_allocvec(&(2u16, hello)).unwrap();
+    write_frame(&mut stream, &old).await.unwrap();
+    let answer = tokio::time::timeout(s(30), read_frame(&mut stream)).await;
+    assert!(!matches!(answer, Ok(Ok(_))), "answered a version 2 opening");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_version_2_member_is_told_to_update() {
+    let (net, nodes, room) = den(&["lina", "noor"]).await;
+    let [mut kenji, lina, mut noor] = <[Node; 3]>::try_from(nodes).ok().unwrap();
+    let lina_id = lina.me();
+    let (kenji_id, noor_id) = (kenji.me(), noor.me());
+    let home = lina.quit().await;
+    let (store, _) = Profile::unlock(home.dir.path(), PASSWORD).unwrap();
+    let book = RoomBook::load(&store).unwrap();
+    let mine = book.get(&room).unwrap();
+    let address_of = |who: PublicIdentity| {
+        (mine.addresses().into_iter())
+            .find(|(w, _)| *w == who)
+            .unwrap()
+            .1
+    };
+    let transport = net.transport();
+    for who in [kenji_id, noor_id] {
+        transport
+            .set_client_key(&address_of(who), Some(&mine.keys.client))
+            .unwrap();
+    }
+    let told = |e: &Event| match e {
+        Event::Error(UserError::OldVersion { name }) => Some(name.clone()),
+        _ => None,
+    };
+    // kenji knows lina as a contact; noor only by her nick in the room.
+    call_in_version_2(&transport, lina_id, address_of(kenji_id)).await;
+    assert_eq!(kenji.wait("older version", told).await, Some(nick("lina")));
+    call_in_version_2(&transport, lina_id, address_of(noor_id)).await;
+    assert_eq!(noor.wait("older version", told).await, Some(nick("lina")));
+    // Once per launch; someone who is not a member is not announced.
+    call_in_version_2(&transport, lina_id, address_of(noor_id)).await;
+    call_in_version_2(
+        &transport,
+        Identity::generate().public(),
+        address_of(noor_id),
+    )
+    .await;
+    assert!(noor.within(s(60), told).await.is_empty());
+    drop(kenji);
+}
+
 // Task 17: leaving, handing over, being removed.
 
 /// What `home` keeps of `room` once out of it: neither its keys, nor its group,
@@ -1398,7 +1462,7 @@ fn forge_member(home: &Home, room: RoomId, name: &str, onion: OnionAddress) -> P
     let id = Identity::generate();
     let mut card = RoomKeys::generate().card(nick(name));
     card.onion = onion.to_bytes();
-    let (_, key_package) = RoomGroup::start_join(&id, card).unwrap();
+    let (_, key_package) = RoomGroup::start_join(&id, card, room).unwrap();
     let now = home.clock.wall();
     let op = RoomOp::Add {
         who: id.public(),

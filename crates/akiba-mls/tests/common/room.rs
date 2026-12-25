@@ -82,7 +82,8 @@ impl Room {
     /// `by` adds a newcomer: its KeyPackage, the commit merged everywhere, its Welcome.
     pub fn add(&mut self, by: usize, nick: &'static str) {
         let id = Identity::generate();
-        let (pending, key_package) = RoomGroup::start_join(&id, card(nick)).unwrap();
+        let room = self.people[by].group.room();
+        let (pending, key_package) = RoomGroup::start_join(&id, card(nick), room).unwrap();
         let op = RoomOp::Add {
             who: id.public(),
             at: T0,

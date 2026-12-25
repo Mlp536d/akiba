@@ -1,15 +1,21 @@
 //! Room link frames: any input either decodes or is refused, never panics, and
 //! what decodes encodes back to the same value. The input is also fed to the
-//! assembly of bodies sent in parts, both as frames and as their pieces.
+//! assembly of bodies sent in parts, both as frames and as their pieces, and
+//! to the reading of who an opening of any version says it is.
 #![no_main]
 
+use akiba_proto::PROTOCOL_VERSION;
 use akiba_proto::room_link::{
-    Parts, RoomBody, decode_body, decode_opening, decode_proof, encode_opening, encode_proof,
+    Parts, RoomBody, RoomOpening, claimed_opening_identity, decode_body, decode_opening,
+    decode_proof, encode_opening, encode_proof,
 };
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
+    let claimed = claimed_opening_identity(data);
     if let Ok(opening) = decode_opening(data) {
+        let (RoomOpening::Hello { identity, .. } | RoomOpening::Offer { identity, .. }) = &opening;
+        assert!(claimed == Some(*identity));
         assert!(decode_opening(&encode_opening(&opening)) == Ok(opening));
     }
     if let Ok(proof) = decode_proof(data) {
@@ -45,10 +51,10 @@ fuzz_target!(|data: &[u8]| {
     }
 });
 
-/// The frame of piece `index` of 2, written by hand: version 2, the variant of
-/// `RoomBody::Part`, then its fields as postcard writes them.
+/// The frame of piece `index` of 2, written by hand: the version, the variant
+/// of `RoomBody::Part`, then its fields as postcard writes them.
 fn part(index: u8, bytes: &[u8]) -> Vec<u8> {
-    let mut frame = vec![2, 20, index, 2];
+    let mut frame = vec![PROTOCOL_VERSION as u8, 20, index, 2];
     let mut len = bytes.len();
     while len >= 0x80 {
         frame.push(len as u8 | 0x80);

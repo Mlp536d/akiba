@@ -7,6 +7,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::identity::{Nick, PublicIdentity};
+use crate::message::RoomId;
 use crate::room::RoomName;
 use crate::wire::{WireError, peek_version};
 
@@ -32,7 +33,24 @@ pub enum AbortReason {
     Invalid,
 }
 
+/// The room a room phrase also brings into: its id, which the invitation that
+/// follows must name, and its name, which both people see.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PhraseRoom {
+    pub id: RoomId,
+    pub name: RoomName,
+}
+
+/// Neither the id nor the name.
+impl fmt::Debug for PhraseRoom {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PhraseRoom(..)")
+    }
+}
+
 /// One step of the exchange, between the issuer of the phrase and the joiner.
+// Kept unboxed: four messages in an exchange, each built and read once.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PhraseMsg {
     /// Joiner: binds what `Reveal` will contain, before seeing the issuer's nonce.
@@ -45,7 +63,7 @@ pub enum PhraseMsg {
         issuer: PublicIdentity,
         nick: Nick,
         nonce: [u8; 32],
-        room: Option<RoomName>,
+        room: Option<PhraseRoom>,
     },
     /// Joiner.
     Reveal {

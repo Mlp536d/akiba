@@ -547,6 +547,24 @@ fn key(branch: &[CommitCert], authority: &Authority) -> (Rank, [u8; 32]) {
     (best, branch.first().map_or([0xFF; 32], |c| c.hash))
 }
 
+/// Whether `theirs`, the chain a member got from the join info that brings it
+/// back into a room, continues `former`, what it kept of that room: their
+/// certs follow it, or part from it and win (it had lost with a branch).
+/// Past the end of `former` with a gap their certs do not cover, the owner
+/// must be the one it knew last: a successor named in the gap is not seen.
+pub fn continues(former: &Chain, theirs: &Chain) -> bool {
+    match compare(former, &theirs.certs) {
+        Verdict::Same | Verdict::TheyAreAhead { .. } | Verdict::TakeTheirs { .. } => true,
+        Verdict::Unrelated if theirs.start > former.next_epoch() => {
+            let last = former.next_epoch().saturating_sub(1);
+            let known = former.authority_at(last).map(|a| a.owner);
+            let first = theirs.authorities.first().map(|(_, a)| a.owner);
+            known.is_some() && known == first
+        }
+        _ => false,
+    }
+}
+
 /// Compares `mine` with `theirs`, certs another member sent from some epoch
 /// on. The same certs give opposite verdicts on the two sides.
 pub fn compare(mine: &Chain, theirs: &[CommitCert]) -> Verdict {

@@ -23,6 +23,7 @@ use akiba_mls::MlsError;
 use akiba_mls::dm::{DmGroup, Opened, PendingJoin, key_package_owner};
 use akiba_proto::identity::{Identity, Nick, PublicIdentity};
 use akiba_proto::message::Timestamp;
+use akiba_proto::phrase::PhraseRoom;
 use akiba_proto::phrase::{AbortReason, ContactCard, PhraseMsg};
 use akiba_proto::room::RoomName;
 use akiba_tor::{ClientAuthPublic, ClientAuthSecret, OnionAddress};
@@ -132,7 +133,7 @@ pub struct NewContact {
     pub reach_key: ClientAuthSecret,
     pub group: DmGroup,
     /// The room the phrase also brings into, as both people saw it.
-    pub room: Option<RoomName>,
+    pub room: Option<PhraseRoom>,
 }
 
 impl fmt::Debug for NewContact {
@@ -226,7 +227,7 @@ struct Transcript<'a> {
     joiner_nonce: &'a [u8; 32],
     key_package: &'a [u8],
     joiner_nick: &'a Nick,
-    room: &'a Option<RoomName>,
+    room: &'a Option<PhraseRoom>,
 }
 
 impl Transcript<'_> {
@@ -298,7 +299,7 @@ pub struct IssuerHandshake {
     me: PublicIdentity,
     nick: Nick,
     card: Option<MyCard>,
-    room: Option<RoomName>,
+    room: Option<PhraseRoom>,
     state: IssuerState,
 }
 
@@ -322,7 +323,7 @@ impl IssuerHandshake {
 
     /// A room phrase: the exchange also brings into `room`. Its rights are
     /// checked by the caller, before and at the addition.
-    pub fn for_room(mut self, room: RoomName) -> IssuerHandshake {
+    pub fn for_room(mut self, room: PhraseRoom) -> IssuerHandshake {
         self.room = Some(room);
         self
     }
@@ -378,7 +379,7 @@ impl IssuerHandshake {
                     key_package,
                     nick: nick.clone(),
                 };
-                let room = self.room.clone();
+                let room = self.room.as_ref().map(|r| r.name.clone());
                 Outcome {
                     send: Vec::new(),
                     event: Some(Event::ShowCode {
@@ -497,7 +498,7 @@ pub struct JoinerHandshake {
     handshake_key: Zeroizing<[u8; 32]>,
     nick: Nick,
     /// The room the issuer's offer named.
-    room: Option<RoomName>,
+    room: Option<PhraseRoom>,
     /// Our half, used once.
     mine: Option<(PendingJoin, MyCard)>,
     state: JoinerState,
@@ -572,6 +573,7 @@ impl JoinerHandshake {
                 }
                 .code(&self.handshake_key);
                 self.room = room.clone();
+                let room = room.map(|r| r.name);
                 self.state = JoinerState::Compare {
                     issuer,
                     issuer_nick: issuer_nick.clone(),

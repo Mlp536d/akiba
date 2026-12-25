@@ -8,8 +8,8 @@ use akiba_core::phrase::{PHRASE_TTL, Phrase, PhraseKeys, VerificationCode};
 use akiba_messages::clock::{Clock, ManualClock};
 use akiba_mls::dm::{DmGroup, Opened};
 use akiba_proto::identity::{Identity, Nick};
-use akiba_proto::message::Timestamp;
-use akiba_proto::phrase::{AbortReason, ContactCard, PhraseMsg};
+use akiba_proto::message::{RoomId, Timestamp};
+use akiba_proto::phrase::{AbortReason, ContactCard, PhraseMsg, PhraseRoom};
 use akiba_proto::room::RoomName;
 use akiba_store::kdf::KdfParams;
 use akiba_tor::{ClientAuthPublic, ClientAuthSecret, OnionAddress, OnionIdentity};
@@ -196,7 +196,11 @@ fn finish(
 #[test]
 fn a_room_phrase_shows_the_room_and_the_code_covers_it() {
     let (kenji, lina) = (Person::new("kenji"), Person::new("lina"));
-    let den = RoomName::parse("#den").unwrap();
+    let name = RoomName::parse("#den").unwrap();
+    let den = PhraseRoom {
+        id: RoomId([5; 32]),
+        name: name.clone(),
+    };
     let keys = phrase_keys();
     let mut issuer = kenji.issue(&keys).for_room(den.clone());
     let (mut joiner, hello) = lina.join(&keys);
@@ -204,21 +208,30 @@ fn a_room_phrase_shows_the_room_and_the_code_covers_it() {
     let outcome = joiner.on_msg(&lina.id, offer.clone()).unwrap();
     assert!(matches!(
         &outcome.event,
-        Some(Event::ShowCode { room: Some(room), .. }) if *room == den
+        Some(Event::ShowCode { room: Some(room), .. }) if *room == name
     ));
     let lina_code = code(&outcome);
     let shown = issuer.on_msg(one(outcome)).unwrap();
     assert!(matches!(
         &shown.event,
-        Some(Event::ShowCode { room: Some(room), .. }) if *room == den
+        Some(Event::ShowCode { room: Some(room), .. }) if *room == name
     ));
     assert_eq!(code(&shown), lina_code);
     let (kenji_side, lina_side) = finish((&kenji, issuer), (&lina, joiner));
     assert_eq!(kenji_side.room, Some(den.clone()));
     assert_eq!(lina_side.room, Some(den.clone()));
 
-    // Taken out, or put into a contact phrase, the room changes the code.
-    for (room, changed) in [(Some(den.clone()), None), (None, Some(den))] {
+    // Taken out, put into a contact phrase, or another room of the same name:
+    // the code changes.
+    let other = PhraseRoom {
+        id: RoomId([6; 32]),
+        name,
+    };
+    for (room, changed) in [
+        (Some(den.clone()), None),
+        (None, Some(den.clone())),
+        (Some(den), Some(other)),
+    ] {
         let keys = phrase_keys();
         let mut issuer = kenji.issue(&keys);
         if let Some(room) = room {

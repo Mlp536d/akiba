@@ -65,6 +65,8 @@ pub enum CloseReason {
     RateLimited,
     /// The other side stopped answering while the keys were changing.
     Stalled,
+    /// The other side opened with a version of Akiba older than this one's.
+    OldVersion,
 }
 
 // Authentication.

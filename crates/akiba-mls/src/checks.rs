@@ -88,6 +88,9 @@ pub enum Refusal {
     /// match its commit, the chain or the group info it comes with.
     #[error("commit certificate does not match")]
     CertMismatch,
+    /// A KeyPackage for a room that does not name this room, exactly once.
+    #[error("key package is not for this room")]
+    OtherRoom,
 }
 
 pub fn kind_of(proposal: &Proposal) -> ProposalKind {

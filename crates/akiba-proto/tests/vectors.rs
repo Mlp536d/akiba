@@ -16,6 +16,9 @@ const EXPECTED_SIGNATURE: &str = "ec48c05ecc5c2aedc787fe80b0c5c19db4e407f2ec3736
 /// The same message in version 2, frozen at first run too.
 const EXPECTED_SIGNATURE_V2: &str = "ad36032068c8303320a1986348844764d44a39832b7dc69526b596a804269cb021cf02435d7764b7153630c65fcafdfdf9a4f5b341d750b760c67b70891d8d0b";
 
+/// And in version 3, frozen at first run too.
+const EXPECTED_SIGNATURE_V3: &str = "e4a02342ab9431d80c9b1e6affe6295dbeff757d0ed2aeef78eb97ac06519e55955d3cb85112c317101de933f566ff6b4bc330bb3962b68293d9d7064efbb907";
+
 fn vector_message() -> AuthoredMessage {
     vector_message_of(1)
 }
@@ -146,4 +149,58 @@ fn version_2_vector_is_stable() {
         signature,
     };
     assert_eq!(signed.verify(), Ok(()));
+}
+
+/// The signing bytes of the vector message in `version`: only the first byte
+/// changes with it.
+fn expected_bytes(m: &AuthoredMessage, version: u8) -> Vec<u8> {
+    let mut expected = vec![version];
+    expected.extend([0x09; 32]);
+    expected.extend([0x03; 16]);
+    expected.extend(m.author.to_bytes());
+    expected.extend(varint(SENT_AT));
+    expected.push(0x00);
+    let body: Vec<u8> = [&[0x00, 0x05][..], b"hello"].concat();
+    expected.extend(Sha256::digest(&body));
+    expected
+}
+
+fn unhex(s: &str) -> [u8; 64] {
+    let bytes: Vec<u8> = (0..s.len() / 2)
+        .map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap())
+        .collect();
+    bytes.try_into().unwrap()
+}
+
+#[test]
+fn version_1_and_2_vectors_are_unchanged() {
+    for (version, frozen) in [(1, EXPECTED_SIGNATURE), (2, EXPECTED_SIGNATURE_V2)] {
+        let m = vector_message_of(version);
+        let expected = expected_bytes(&m, version as u8);
+        assert_eq!(hex(&m.signing_bytes()), hex(&expected), "v{version}");
+        let signature = Identity::from_secret_bytes(&SECRET).sign(b"akiba/msg/v1", &expected);
+        assert_eq!(hex(&signature), frozen, "v{version}");
+        // Still read and verified with this build.
+        let signed = SignedMessage {
+            message: m,
+            signature: unhex(frozen),
+        };
+        let read = wire::decode(&wire::encode(&signed)).unwrap();
+        assert_eq!(read.verify(), Ok(()), "v{version}");
+    }
+}
+
+#[test]
+fn version_3_vector_is_stable() {
+    let m = vector_message_of(3);
+    let expected = expected_bytes(&m, 3);
+    assert_eq!(hex(&m.signing_bytes()), hex(&expected));
+    let signature = Identity::from_secret_bytes(&SECRET).sign(b"akiba/msg/v1", &expected);
+    assert_eq!(hex(&signature), EXPECTED_SIGNATURE_V3);
+    let signed = SignedMessage {
+        message: m,
+        signature,
+    };
+    assert_eq!(signed.verify(), Ok(()));
+    assert_eq!(wire::decode(&wire::encode(&signed)).unwrap(), signed);
 }

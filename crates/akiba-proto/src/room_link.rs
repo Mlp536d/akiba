@@ -332,6 +332,21 @@ pub fn decode_opening(bytes: &[u8]) -> Result<RoomOpening, WireError> {
     decode(bytes, MAX_OPENING_BYTES)
 }
 
+/// The identity an opening of any version claims, unchecked: only to say who
+/// must update, once [`decode_opening`] found its version too old.
+pub fn claimed_opening_identity(bytes: &[u8]) -> Option<PublicIdentity> {
+    if bytes.len() > MAX_OPENING_BYTES {
+        return None;
+    }
+    let ((_, opening), rest) = postcard::take_from_bytes::<(u16, RoomOpening)>(bytes).ok()?;
+    if !rest.is_empty() {
+        return None;
+    }
+    match opening {
+        RoomOpening::Hello { identity, .. } | RoomOpening::Offer { identity, .. } => Some(identity),
+    }
+}
+
 /// A side's proof, the first encrypted frame it sends.
 pub fn encode_proof(signature: &[u8; 64]) -> Vec<u8> {
     encode(&Signature(*signature)).to_vec()

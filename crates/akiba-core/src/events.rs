@@ -549,7 +549,9 @@ impl From<InviteError> for UserError {
     fn from(e: InviteError) -> UserError {
         match e {
             InviteError::Refused(e) => e.into(),
-            InviteError::NotInRoom | InviteError::Unknown => UserError::NotInRoom,
+            InviteError::NotInRoom | InviteError::Unknown | InviteError::Mismatch => {
+                UserError::NotInRoom
+            }
             InviteError::TooMany => UserError::TooManyInvites,
             InviteError::Damaged => UserError::ProfileDamaged,
             InviteError::Mls(e) => e.into(),

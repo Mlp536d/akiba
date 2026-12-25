@@ -244,7 +244,8 @@ fn a_pending_join_survives_restart() {
     let mut room = Room::new(&["lina"]);
     let dir = tempfile::tempdir().unwrap();
     let orin = Identity::generate();
-    let (pending, key_package) = RoomGroup::start_join(&orin, card("orin")).unwrap();
+    let (pending, key_package) =
+        RoomGroup::start_join(&orin, card("orin"), room.people[0].group.room()).unwrap();
     let key = pending.key();
     store(&dir).update(|txn| pending.save(txn)).unwrap();
     drop(pending);
@@ -290,7 +291,8 @@ fn sizes_at_100_members_fit_in_512_kib() {
     let mut largest = (0, 0);
     for n in 1..100 {
         let id = Identity::generate();
-        let (_pending, key_package) = RoomGroup::start_join(&id, card(&format!("m{n}"))).unwrap();
+        let (_pending, key_package) =
+            RoomGroup::start_join(&id, card(&format!("m{n}")), group.room()).unwrap();
         let op = RoomOp::Add {
             who: id.public(),
             at: T0,

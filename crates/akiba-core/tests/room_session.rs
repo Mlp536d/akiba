@@ -154,7 +154,8 @@ impl Bench {
         let i = self.spawn(name);
         let keys = RoomKeys::generate();
         let card = keys.card(Nick::parse(name).unwrap());
-        let (pending, key_package) = RoomGroup::start_join(&self.nodes[i].id, card).unwrap();
+        let room = self.room(by).id;
+        let (pending, key_package) = RoomGroup::start_join(&self.nodes[i].id, card, room).unwrap();
         let who = self.who(i);
         let at = self.clock.wall();
         let op = RoomOp::Add {
@@ -1305,7 +1306,9 @@ fn states_of_a_gap_before_a_new_add_are_not_served() {
     // mallory comes back, with a new KeyPackage of the same identity.
     let keys = RoomKeys::generate();
     let card = keys.card(Nick::parse("mallory").unwrap());
-    let (_pending, key_package) = RoomGroup::start_join(&bench.nodes[mallory].id, card).unwrap();
+    let room = bench.room(0).id;
+    let (_pending, key_package) =
+        RoomGroup::start_join(&bench.nodes[mallory].id, card, room).unwrap();
     let op = RoomOp::Add {
         who,
         at: bench.clock.wall(),

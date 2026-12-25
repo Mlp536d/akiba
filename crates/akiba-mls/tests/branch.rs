@@ -563,7 +563,8 @@ fn found(others: &[&'static str]) -> Vec<Member> {
     for nick in others {
         let everyone: Vec<usize> = (0..people.len()).collect();
         let id = Identity::generate();
-        let (pending, key_package) = RoomGroup::start_join(&id, card(nick)).unwrap();
+        let room = people[0].group.room();
+        let (pending, key_package) = RoomGroup::start_join(&id, card(nick), room).unwrap();
         let op = RoomOp::Add {
             who: id.public(),
             at: T0,

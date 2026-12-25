@@ -19,10 +19,12 @@
 use std::fmt;
 
 use akiba_mls::{MlsError, hpke};
+use akiba_proto::SESSION_VERSIONS;
 use akiba_proto::identity::{Identity, PublicIdentity};
 use akiba_proto::room_link::{
     Parts, RoomBody, RoomOpening, decode_opening, decode_proof, encode_opening, encode_proof,
 };
+use akiba_proto::wire::WireError;
 use akiba_tor::OnionAddress;
 use sha2::{Digest, Sha256};
 
@@ -192,9 +194,9 @@ impl RoomClientAuth {
         // Closed unless a branch below says otherwise.
         match std::mem::replace(&mut self.state, ClientState::Closed) {
             ClientState::WaitOffer { key, hello } => {
-                let Ok(RoomOpening::Offer {
+                let RoomOpening::Offer {
                     identity, sealed, ..
-                }) = decode_opening(frame)
+                } = read_opening(frame)?
                 else {
                     return Err(CloseReason::Protocol);
                 };
@@ -227,6 +229,16 @@ impl RoomClientAuth {
     }
 }
 
+/// An opening of an older version closes the link as [`CloseReason::OldVersion`].
+fn read_opening(frame: &[u8]) -> Result<RoomOpening, CloseReason> {
+    decode_opening(frame).map_err(|e| match e {
+        WireError::UnsupportedVersion(v) if v < *SESSION_VERSIONS.start() => {
+            CloseReason::OldVersion
+        }
+        _ => CloseReason::Protocol,
+    })
+}
+
 enum ServerState {
     WaitHello,
     WaitProof { link: Box<RoomLink>, proof: Proof },
@@ -257,7 +269,7 @@ impl RoomServerAuth {
     ) -> Result<RoomAuthStep, CloseReason> {
         match std::mem::replace(&mut self.state, ServerState::Closed) {
             ServerState::WaitHello => {
-                let Ok(RoomOpening::Hello { identity, kem, .. }) = decode_opening(frame) else {
+                let RoomOpening::Hello { identity, kem, .. } = read_opening(frame)? else {
                     return Err(CloseReason::Protocol);
                 };
                 let (secret, sealed) =

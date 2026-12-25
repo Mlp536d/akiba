@@ -179,7 +179,8 @@ impl Bench {
         self.skew(i, ms);
         let keys = RoomKeys::generate();
         let card = keys.card(Nick::parse(name).unwrap());
-        let (pending, key_package) = RoomGroup::start_join(&self.nodes[i].id, card).unwrap();
+        let room = self.room(by).id;
+        let (pending, key_package) = RoomGroup::start_join(&self.nodes[i].id, card, room).unwrap();
         let who = self.who(i);
         let op = RoomOp::Add {
             who,
