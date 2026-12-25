@@ -1,7 +1,10 @@
 name: CI
 
 on:
+  # Pushes run only on main: a branch with a pull request runs once,
+  # through pull_request, instead of twice.
   push:
+    branches: [main]
   pull_request:
 
 permissions:

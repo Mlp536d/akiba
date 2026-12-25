@@ -45,13 +45,13 @@ Plan 0 exécuté le 19/12/2026, sous Windows seulement. Ce qui reste est repris 
 - [x] Conversations privées entre deux contacts (MLS à 2), éphémères ou permanentes
 - [x] Premiers écrans : profil, déverrouillage, Tor, contacts, conversations
 - [ ] **Ponts** : ponts collés et ponts intégrés (7 obfs4 et 2 Snowflake du Tor Expert Bundle 16.0.4, aucun WebTunnel). Les deux tests ignorés de `crates/akiba-tor/tests/bridges.rs` passent avec lyrebird 0.10.0 (24/12/2026). Reste la capture des connexions pendant l'amorçage
-- [ ] **Linux et macOS** : le code est compilé et testé par la CI, mais les tests sur le vrai réseau (`tor.yml`) n'ont jamais été lancés et l'interface n'y a jamais été vue
+- [ ] **Linux et macOS** : code compilé et testé par la CI, tests sur le vrai réseau Tor (`tor.yml`) verts sur les 3 OS le 25/12/2026. Reste : l'interface n'y a jamais été vue
 
 Le reste est noté dans la [feuille de route](superpowers/plans/2026-12-18-akiba-feuille-de-route.md) (« Contraintes reportées du plan 2 »).
 
 ## Phase 3 - Salons privés
 
-[Plan 3](superpowers/plans/2026-12-23-akiba-plan-3-salons.md), exécuté du 23 au 24/12/2026 sous Windows, sur la branche `phase-3-salons`, **pas encore poussé ni fusionné**. Vérifié par les tests (en mémoire, et `three_runtimes_in_a_room_over_real_tor` : trois profils sur le vrai réseau Tor, phrase de salon, invitation, un message de chacun et `/kick`, en 7 min, le 24/12/2026). Pas encore essayé dans la vraie application.
+[Plan 3](superpowers/plans/2026-12-23-akiba-plan-3-salons.md), exécuté du 23 au 24/12/2026 sous Windows et fusionné dans `main` le 25/12/2026. Les jobs CI de la branche n'ont pas démarré (paiement ou plafond de dépenses GitHub, dépôt encore privé). Le dépôt est public depuis le 25/12/2026, les minutes des runners GitHub sont donc gratuites : après la fusion, la CI de `main` et `tor.yml` sont verts sur Windows, macOS et Linux (25/12/2026), dont `three_runtimes_in_a_room_over_real_tor` en 4 à 5 min. Vérifié par les tests (en mémoire, et `three_runtimes_in_a_room_over_real_tor` : trois profils sur le vrai réseau Tor, phrase de salon, invitation, un message de chacun et `/kick`, en 7 min, le 24/12/2026). Pas encore essayé dans la vraie application.
 
 - [x] Avant les salons : choix de Tor au premier lancement, limite de 200 Mo par contact, « effacer la conversation », supprimer un message pour tous, pseudos trompeurs refusés
 - [x] Création, owner, `/op` et `/deop`, `/invite pseudo`, `/invite` avec phrase et confirmation des deux personnes, `/kick`, `/ban`, `/unban`, `/topic`, `/part`, `/owner`
@@ -60,7 +60,8 @@ Le reste est noté dans la [feuille de route](superpowers/plans/2026-12-18-akiba
 - [x] Départ du owner : transmission, repli sur le modérateur le plus ancien, salon sans owner
 - [x] Un service onion privé par salon, liaisons entre membres chiffrées en hybride
 - [x] Reprise d'un salon scindé, rattrapage par résumés entre deux membres
-- [ ] **Essai réel du porteur** : trois profils dans la vraie application, puis à plusieurs PC ; CI sur la branche et `tor.yml` (accord pour pousser)
+- [x] CI de `main` et `tor.yml` sur les 3 OS (25/12/2026)
+- [ ] **Essai réel du porteur** : trois profils dans la vraie application, puis à plusieurs PC
 
 Le reste est noté dans la [feuille de route](superpowers/plans/2026-12-18-akiba-feuille-de-route.md) (« Contraintes reportées du plan 3 »).
 
