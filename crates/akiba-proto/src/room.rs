@@ -49,8 +49,15 @@ pub enum TopicError {
 }
 
 /// Name of a room, without its `#`: the rules of [`Nick`], 32 characters at most.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct RoomName(String);
+
+/// Its length only: a room's name is never logged.
+impl fmt::Debug for RoomName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "RoomName({} chars)", self.0.chars().count())
+    }
+}
 
 impl RoomName {
     /// A typed or received name; one leading `#` is dropped.
@@ -78,8 +85,15 @@ impl fmt::Display for RoomName {
 }
 
 /// Topic of a room: 200 characters at most, on one line, empty allowed.
-#[derive(Clone, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, PartialEq, Eq, Default)]
 pub struct Topic(String);
+
+/// Its length only: a topic is never logged.
+impl fmt::Debug for Topic {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Topic({} chars)", self.0.chars().count())
+    }
+}
 
 impl Topic {
     /// Refuses control characters, and also the characters that turn text
@@ -170,10 +184,31 @@ pub enum RoomOp {
 }
 
 /// The last change applied, and who made it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpRecord {
     pub author: PublicIdentity,
     pub op: RoomOp,
+}
+
+/// The kind of change only: neither a topic, a nick nor who made it.
+impl fmt::Debug for OpRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let kind = match self.op {
+            RoomOp::Add { .. } => "Add",
+            RoomOp::Kick(_) => "Kick",
+            RoomOp::Ban { .. } => "Ban",
+            RoomOp::Unban(_) => "Unban",
+            RoomOp::Op(_) => "Op",
+            RoomOp::Deop(_) => "Deop",
+            RoomOp::Transfer(_) => "Transfer",
+            RoomOp::Abandon => "Abandon",
+            RoomOp::Topic(_) => "Topic",
+            RoomOp::EphemeralOnly(_) => "EphemeralOnly",
+            RoomOp::History(_) => "History",
+            RoomOp::Leave(_) => "Leave",
+        };
+        write!(f, "OpRecord {{ op: {kind}, .. }}")
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -233,7 +268,7 @@ pub enum OpRefusal {
     OwnerMustHandOver,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoomState {
     pub name: RoomName,
     pub topic: Topic,
@@ -249,6 +284,19 @@ pub struct RoomState {
     pub settings: RoomSettings,
     pub rev: u64,
     pub last: Option<OpRecord>,
+}
+
+/// Sizes only: neither the name, the topic, the members nor the nicks of the bans.
+impl fmt::Debug for RoomState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "RoomState {{ members: {}, moderators: {}, bans: {}, .. }}",
+            self.members.len(),
+            self.moderators.len(),
+            self.bans.len()
+        )
+    }
 }
 
 impl RoomState {

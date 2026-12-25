@@ -159,7 +159,7 @@ pub struct ContactView {
 }
 
 /// One private room as this member sees it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct RoomView {
     pub room: RoomId,
     pub name: RoomName,
@@ -176,6 +176,21 @@ pub struct RoomView {
     /// who leaves.
     pub moderators: Vec<PublicIdentity>,
     pub bans: Vec<Ban>,
+}
+
+/// Sizes only: neither the name, the topic nor a nick.
+impl fmt::Debug for RoomView {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "RoomView {{ status: {:?}, my_role: {:?}, members: {}, moderators: {}, bans: {}, .. }}",
+            self.status,
+            self.my_role,
+            self.members.len(),
+            self.moderators.len(),
+            self.bans.len()
+        )
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

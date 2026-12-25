@@ -1279,3 +1279,94 @@ fn a_long_renewal_schedule_converges() {
     assert!(bench.epoch(0) > start + 20, "the keys kept turning");
     bench.assert_all_talk(&all);
 }
+
+#[test]
+fn a_message_sent_while_leaving_is_still_delivered() {
+    let mut bench = Bench::with(&["lina", "sam"]);
+    let (lina, sam) = (1, 2);
+    bench.call(sam, |hub, env| hub.leave(env));
+    bench.say(lina, MessageMode::Ephemeral, "before you go");
+    bench.deliver();
+    assert_eq!(bench.room(sam).status, RoomStatus::Leaving);
+    assert_eq!(bench.heard(sam), ["before you go"]);
+}
+
+#[test]
+fn states_of_a_gap_before_a_new_add_are_not_served() {
+    let mut bench = Bench::with(&["lina"]);
+    let mallory = bench.add_raw(0, "mallory");
+    let who = bench.who(mallory);
+    bench.call(0, |hub, env| hub.request(env, RoomOp::Kick(who), None));
+    bench.settle();
+    for name in ["gap", "back"] {
+        bench.call(0, |hub, env| hub.request(env, topic(name), None));
+        bench.settle();
+    }
+    // mallory comes back, with a new KeyPackage of the same identity.
+    let keys = RoomKeys::generate();
+    let card = keys.card(Nick::parse("mallory").unwrap());
+    let (_pending, key_package) = RoomGroup::start_join(&bench.nodes[mallory].id, card).unwrap();
+    let op = RoomOp::Add {
+        who,
+        at: bench.clock.wall(),
+        by_phrase: false,
+    };
+    bench.call(0, |hub, env| hub.request(env, op, Some(key_package)));
+    bench.settle();
+    assert!(bench.is_in(0, mallory));
+    bench.cut(0, mallory);
+    bench.link(0, mallory);
+    let start = bench.sent.len();
+    bench.inject(mallory, 0, RoomBody::CertsWanted { from: 0 });
+    bench.deliver();
+    let states: Vec<_> = bench.sent[start..]
+        .iter()
+        .filter_map(|(from, to, body)| match body {
+            RoomBody::States(states) if *from == 0 && *to == mallory => Some(states),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert!(states.iter().any(|s| s.topic.as_str() == "back"));
+    assert!(
+        states.iter().all(|s| s.topic.as_str() != "gap"),
+        "{states:?}"
+    );
+}
+
+#[test]
+fn a_window_rebuilt_after_a_return_to_the_same_epoch_keeps_candidates() {
+    let mut bench = Bench::with(&["lina", "noor"]);
+    let (kenji, lina, noor) = (0, 1, 2);
+    let op = RoomOp::Op(bench.who(noor));
+    bench.call(kenji, |hub, env| hub.request(env, op, None));
+    bench.settle();
+    let fork = bench.epoch(kenji);
+
+    // noor alone moves two epochs on, and a third change waits in its window.
+    bench.isolate(noor);
+    for name in ["ebb", "flow"] {
+        bench.call(noor, |hub, env| hub.request(env, topic(name), None));
+        bench.settle();
+    }
+    bench.call(kenji, |hub, env| {
+        hub.request(env, topic("spring tide"), None)
+    });
+    bench.settle();
+    assert_eq!(bench.epoch(kenji), fork + 1);
+    assert_eq!(bench.epoch(noor), fork + 2);
+    bench.call(noor, |hub, env| {
+        hub.request(env, topic("slack water"), None)
+    });
+
+    // noor comes back on kenji's branch, at the epoch number its window had.
+    bench.link_all(&[kenji, lina, noor]);
+    for _ in 0..3 {
+        bench.settle();
+        bench.pass(minutes(11));
+    }
+    bench.settle();
+    assert!(bench.branch_changed(noor));
+    bench.assert_agree(&[kenji, lina, noor]);
+    assert_eq!(bench.topic(kenji), "slack water", "made again");
+}

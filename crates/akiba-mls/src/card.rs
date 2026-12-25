@@ -21,13 +21,20 @@ pub const MAX_CARD_BYTES: usize = 256;
 /// Versions of cards this build reads: they appeared with version 2.
 const CARD_VERSIONS: std::ops::RangeInclusive<u16> = 2..=PROTOCOL_VERSION;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct MemberCard {
     pub nick: Nick,
     /// Public key of the member's onion service for this room.
     pub onion: [u8; 32],
     /// Key the member's client uses to reach the others' services.
     pub client_key: [u8; 32],
+}
+
+/// Nothing of it: a nick and an onion address are never logged.
+impl std::fmt::Debug for MemberCard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MemberCard { .. }")
+    }
 }
 
 impl MemberCard {

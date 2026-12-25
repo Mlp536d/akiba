@@ -401,3 +401,37 @@ fn a_member_never_builds_two_commits_in_one_epoch() {
         .commit_op(&kenji.id, topic("reefs"), None)
         .unwrap();
 }
+
+#[test]
+fn room_types_never_print_names_or_addresses() {
+    let shown = card("lina");
+    let printed = format!("{shown:?}");
+    assert!(!printed.contains("lina"), "{printed}");
+    assert!(
+        !printed.contains(&format!("{:?}", shown.onion)),
+        "{printed}"
+    );
+    assert!(
+        !printed.contains(&format!("{:?}", shown.client_key)),
+        "{printed}"
+    );
+}
+
+#[test]
+fn a_failed_stage_leaves_no_pending_commit() {
+    let mut room = Room::new(&["lina"]);
+    let kenji = &mut room.people[0];
+    let tides = || RoomOp::Topic(Topic::parse("tides").unwrap());
+    kenji.group.fail_after_next_stage();
+    assert!(kenji.group.commit_op(&kenji.id, tides(), None).is_err());
+    assert!(!kenji.group.has_pending());
+    assert_eq!(kenji.group.pending_commit_hash(), None);
+
+    // Saved and read back, the room is not set aside, and the next commit goes.
+    let dir = tempfile::tempdir().unwrap();
+    let saved = store(&dir);
+    saved.update(|txn| kenji.group.save(txn)).unwrap();
+    let key = kenji.group.room().0;
+    kenji.group = RoomGroup::load(&saved, &key).unwrap().unwrap();
+    assert!(kenji.group.commit_op(&kenji.id, tides(), None).is_ok());
+}

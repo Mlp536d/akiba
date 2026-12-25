@@ -842,3 +842,38 @@ fn a_room_set_aside_can_be_forgotten_and_what_still_reads_goes_with_it() {
         book.insert(&store, room, T0).unwrap();
     }
 }
+
+#[test]
+fn room_types_never_print_names_or_addresses() {
+    use akiba_core::events::{RoomMember, RoomView};
+    use akiba_proto::room::{Ban, Role, RoomSettings};
+    let me = Identity::generate().public();
+    let orin = Identity::generate().public();
+    let view = RoomView {
+        room: RoomId([3; 32]),
+        name: RoomName::parse("#tea").unwrap(),
+        topic: Topic::parse("tides at dawn").unwrap(),
+        settings: RoomSettings::default(),
+        status: RoomStatus::Active,
+        my_role: Some(Role::Owner),
+        me,
+        members: vec![RoomMember {
+            identity: me,
+            nick: nick("kenji"),
+            role: Role::Owner,
+            online: true,
+            joined_at: T0,
+            invited_by: None,
+            by_phrase: false,
+        }],
+        moderators: Vec::new(),
+        bans: vec![Ban {
+            who: orin,
+            nick: nick("orin"),
+        }],
+    };
+    let printed = format!("{view:?}");
+    for secret in ["tea", "tides", "kenji", "orin"] {
+        assert!(!printed.contains(secret), "{secret} in {printed}");
+    }
+}

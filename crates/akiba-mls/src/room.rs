@@ -383,6 +383,8 @@ pub struct RoomGroup {
     broken: bool,
     #[cfg(feature = "test-hooks")]
     panic_next: bool,
+    #[cfg(feature = "test-hooks")]
+    fail_stage: bool,
 }
 
 impl fmt::Debug for RoomGroup {
@@ -424,6 +426,8 @@ impl RoomGroup {
             broken: false,
             #[cfg(feature = "test-hooks")]
             panic_next: false,
+            #[cfg(feature = "test-hooks")]
+            fail_stage: false,
         })
     }
 
@@ -562,29 +566,45 @@ impl RoomGroup {
             .map_err(openmls)?
             .stage_commit(&self.provider)
             .map_err(openmls)?;
-        let bytes = encode(bundle.commit())?;
-        let welcome = bundle.to_welcome_msg().map(|w| encode(&w)).transpose()?;
-        let hash = sha256(&bytes);
-        let staged = self
-            .group
-            .pending_commit()
-            .ok_or(MlsError::NoPendingCommit)?;
-        let context = context_hash_of(staged.group_context());
-        let state = state_digest(&room_checks::check_context(
-            staged.group_context().extensions(),
-        )?);
-        self.own_pending = Some(hash);
-        Ok(OwnRoomCommit {
-            epoch,
-            bytes,
-            hash,
-            welcome,
-            context,
-            state,
-            leave: None,
-            external: false,
-            rank: self.state.authority().rank(&self.me),
-        })
+        let finish = |g: &mut RoomGroup| -> Result<OwnRoomCommit, MlsError> {
+            #[cfg(feature = "test-hooks")]
+            if std::mem::take(&mut g.fail_stage) {
+                return Err(MlsError::NoPendingCommit);
+            }
+            let bytes = encode(bundle.commit())?;
+            let welcome = bundle.to_welcome_msg().map(|w| encode(&w)).transpose()?;
+            let hash = sha256(&bytes);
+            let staged = g.group.pending_commit().ok_or(MlsError::NoPendingCommit)?;
+            let context = context_hash_of(staged.group_context());
+            let state = state_digest(&room_checks::check_context(
+                staged.group_context().extensions(),
+            )?);
+            Ok(OwnRoomCommit {
+                epoch,
+                bytes,
+                hash,
+                welcome,
+                context,
+                state,
+                leave: None,
+                external: false,
+                rank: g.state.authority().rank(&g.me),
+            })
+        };
+        match finish(self) {
+            Ok(own) => {
+                self.own_pending = Some(own.hash);
+                Ok(own)
+            }
+            // The group holds the commit now: kept without its hash, it would
+            // leave the room unreadable at the next start.
+            Err(e) => {
+                self.group
+                    .clear_pending_commit(self.provider.storage())
+                    .map_err(openmls)?;
+                Err(e)
+            }
+        }
     }
 
     /// Commits `op` by `me`, refused here if the rules refuse it. An Add takes
@@ -1172,6 +1192,16 @@ impl RoomGroup {
     /// Makes the next guarded call panic.
     pub fn panic_on_next_call(&mut self) {
         self.panic_next = true;
+    }
+
+    /// Makes the next commit fail once the group holds it.
+    pub fn fail_after_next_stage(&mut self) {
+        self.fail_stage = true;
+    }
+
+    /// Whether the OpenMLS group holds a pending commit.
+    pub fn has_pending(&self) -> bool {
+        self.group.pending_commit().is_some()
     }
 
     /// The provider and the OpenMLS group, to forge what an honest member never sends.
