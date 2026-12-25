@@ -470,6 +470,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
             self.forget_client_key(&previous);
         }
         self.sync_access();
+        self.sync_rooms_keys();
         let call = Call {
             soon_until: self.now() + CALL_LATE,
             ..Call::default()
@@ -498,6 +499,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         self.calls.remove(id);
         self.forget_client_key(&onion);
         self.sync_access();
+        self.sync_rooms_keys();
         self.show_contacts();
         Ok(())
     }

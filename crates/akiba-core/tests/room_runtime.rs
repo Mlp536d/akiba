@@ -6,17 +6,18 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use akiba_core::contacts::OnionKeys;
+use akiba_core::contacts::{ContactBook, OnionKeys};
 use akiba_core::events::{
     Command, Event, ExchangeId, ExchangeOutcome, MessageView, PhraseText, RoomView, Target,
     UserError,
 };
 use akiba_core::framing::{read_frame, write_frame};
 use akiba_core::room_link::RoomClientAuth;
-use akiba_core::rooms::{FormerRoom, RoomBook, RoomStatus};
+use akiba_core::rooms::{FormerRoom, RoomBook, RoomKeys, RoomStatus};
 use akiba_core::runtime::{Runtime, RuntimeHandle};
 use akiba_messages::clock::{Clock, SystemClock};
 use akiba_messages::permanent::PermanentLog;
+use akiba_mls::room::RoomGroup;
 use akiba_proto::identity::{Identity, Nick, PublicIdentity};
 use akiba_proto::message::{Body, MessageKey, MessageMode, RoomId, Timestamp};
 use akiba_proto::room::{Role, RoomName, RoomOp, Topic};
@@ -27,7 +28,8 @@ use akiba_store::record::Table;
 use akiba_store::store::{EncryptedStore, StoreError};
 use akiba_tor::mem::{MemNetwork, MemTransport};
 use akiba_tor::{
-    ArtiTransport, ClientAuthSecret, ConnectError, IsolationToken, OnionAddress, Transport,
+    ArtiTransport, ClientAuthPublic, ClientAuthSecret, ConnectError, IsolationToken, OnionAddress,
+    Transport,
 };
 use tempfile::TempDir;
 use tokio::time::Instant;
@@ -1386,6 +1388,76 @@ async fn forgetting_a_room_leaves_no_record_of_it() {
 }
 
 // The real network.
+
+/// Brings into `room`, in the closed profile at `home`, a member nobody runs
+/// whose card shows `onion`, as a forged card would.
+fn forge_member(home: &Home, room: RoomId, name: &str, onion: OnionAddress) -> PublicIdentity {
+    let (store, profile) = Profile::unlock(home.dir.path(), PASSWORD).unwrap();
+    let mut book = RoomBook::load(&store).unwrap();
+    let den = book.get_mut(&room).unwrap();
+    let id = Identity::generate();
+    let mut card = RoomKeys::generate().card(nick(name));
+    card.onion = onion.to_bytes();
+    let (_, key_package) = RoomGroup::start_join(&id, card).unwrap();
+    let now = home.clock.wall();
+    let op = RoomOp::Add {
+        who: id.public(),
+        at: now,
+        by_phrase: false,
+    };
+    let own = den
+        .group
+        .commit_op(&profile.identity, op, Some(&key_package));
+    den.stage(&profile.identity, own.unwrap());
+    den.merge_own(now).unwrap();
+    store.update(|txn| RoomBook::save(txn, den, now)).unwrap();
+    id.public()
+}
+
+/// The key `home` holds for its contact `who`, and that contact's address.
+fn reach_key(home: &Home, who: &PublicIdentity) -> (OnionAddress, ClientAuthPublic) {
+    let book = ContactBook::load(&home.store()).unwrap();
+    let contact = book.get(who).unwrap();
+    (contact.onion, contact.reach_key.public())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_member_card_never_takes_the_key_kept_for_a_contact() {
+    let net = MemNetwork::new();
+    let clock = TokioClock(Instant::now());
+    let mut kenji = Home::new(&net, "kenji", clock.clone()).start();
+    let room = kenji.create_room("#den").await;
+    let noor = Home::new(&net, "noor", clock.clone());
+    let noor_onion = OnionKeys::load_or_create(&noor.store())
+        .unwrap()
+        .service
+        .address();
+    // yuki shows noor's address in #den, before noor is a contact.
+    let home = kenji.quit().await;
+    let yuki = forge_member(&home, room, "yuki", noor_onion);
+    let mut kenji = home.start();
+    kenji.room(room, "yuki in", |r| r.members.len() == 2).await;
+    let mut noor = noor.start();
+    exchange(&mut kenji, &mut noor, None).await;
+    // yuki gone, the room takes back no key it does not hold.
+    kenji
+        .send(Command::ChangeRoom {
+            room,
+            op: RoomOp::Kick(yuki),
+        })
+        .await;
+    kenji.room(room, "yuki kicked", |r| without(r, yuki)).await;
+    let home = kenji.quit().await;
+    let (onion, key) = reach_key(&home, &noor.me());
+    assert_eq!(onion, noor_onion);
+    assert_eq!(home.transport.client_key(&noor_onion), Some(key));
+    // orin shows it once noor is a contact: the room never takes the key.
+    let orin = forge_member(&home, room, "orin", noor_onion);
+    let mut kenji = home.start();
+    let view = kenji.room(room, "orin in", |r| !without(r, orin)).await;
+    assert_eq!(view.members.len(), 2);
+    assert_eq!(kenji.home.transport.client_key(&noor_onion), Some(key));
+}
 
 /// Three profiles on the real Tor network: a room passphrase, an invitation,
 /// one message from each, then a `/kick`.

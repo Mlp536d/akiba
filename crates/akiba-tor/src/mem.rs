@@ -163,6 +163,11 @@ impl MemTransport {
         });
     }
 
+    /// The public part of the key this node presents to the service at `to`.
+    pub fn client_key(&self, to: &OnionAddress) -> Option<ClientAuthPublic> {
+        lock(&self.keys).get(to).copied()
+    }
+
     /// The last bridges given and accepted.
     pub fn bridges(&self) -> Option<BridgeConfig> {
         lock(&self.bridges).current.clone()

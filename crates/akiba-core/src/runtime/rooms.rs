@@ -233,8 +233,14 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
                 self.out.push_back(Event::Error(e));
             }
         }
-        for room in book.into_rooms().into_iter().filter(|r| !ended(r.status)) {
-            self.add_run(room, None);
+        // Every room is known before any sets its keys: none takes the address
+        // of another opened after it.
+        let rooms: Vec<RoomId> = (book.into_rooms().into_iter())
+            .filter(|r| !ended(r.status))
+            .map(|room| self.push_run(room, None))
+            .collect();
+        for room in rooms {
+            self.sync_room(&room);
         }
         self.sync_joining();
     }
@@ -252,6 +258,11 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
     }
 
     fn add_run(&mut self, room: Room, service: Option<RoomService>) {
+        let id = self.push_run(room, service);
+        self.sync_room(&id);
+    }
+
+    fn push_run(&mut self, room: Room, service: Option<RoomService>) -> RoomId {
         let id = room.id;
         let mut hub = RoomHub::open(room);
         hub.set_nick(self.local.profile.nick.clone());
@@ -269,7 +280,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
                 run.calls.insert(who, RoomCall::fresh(now));
             }
         }
-        self.sync_room(&id);
+        id
     }
 
     fn launch_room_service(
@@ -322,22 +333,8 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         };
         let (wall, now) = (self.local.clock.wall(), self.now());
         let active = self.rooms[i].active();
-        let mut keyed = HashSet::new();
-        if active {
-            for (address, key) in self.rooms[i].hub.room().client_keys() {
-                if self.transport.set_client_key(&address, Some(key)).is_err() {
-                    warn!("a room client key could not be set");
-                }
-                keyed.insert(address);
-            }
-        }
+        self.sync_room_keys(i);
         let run = &mut self.rooms[i];
-        for gone in run.keyed.difference(&keyed) {
-            if self.transport.set_client_key(gone, None).is_err() {
-                warn!("a room client key could not be removed");
-            }
-        }
-        run.keyed = keyed;
         let unwelcome: Vec<PublicIdentity> = run
             .links
             .keys()
@@ -368,6 +365,59 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
             debug!("room link closed: no longer a member");
             self.room_link_over(*room, &who, None);
         }
+    }
+
+    /// Gives the transport the keys to call the other members of the room at
+    /// `i` with, and takes back those of members gone. An address whose key is
+    /// kept for something else is never touched: a member's card could name a
+    /// contact's, this profile's own service or another room's.
+    fn sync_room_keys(&mut self, i: usize) {
+        let held = self.held_besides(&self.rooms[i].id());
+        let mut keyed = HashSet::new();
+        if self.rooms[i].active() {
+            for (address, key) in self.rooms[i].hub.room().client_keys() {
+                if held.contains(&address) {
+                    continue;
+                }
+                if self.transport.set_client_key(&address, Some(key)).is_err() {
+                    warn!("a room client key could not be set");
+                }
+                keyed.insert(address);
+            }
+        }
+        let gone: Vec<OnionAddress> = self.rooms[i].keyed.difference(&keyed).copied().collect();
+        self.take_back_keys(gone, &held);
+        self.rooms[i].keyed = keyed;
+    }
+
+    /// After a change of contacts: the rooms give up or take the addresses
+    /// involved.
+    pub(super) fn sync_rooms_keys(&mut self) {
+        for i in 0..self.rooms.len() {
+            self.sync_room_keys(i);
+        }
+    }
+
+    fn take_back_keys(&self, addresses: Vec<OnionAddress>, held: &HashSet<OnionAddress>) {
+        for address in addresses.iter().filter(|a| !held.contains(a)) {
+            self.forget_client_key(address);
+        }
+    }
+
+    /// The addresses whose client key is kept for something other than `room`:
+    /// the contacts, this profile's own service, the passphrase called, and
+    /// the other rooms (their own services and the keys they set).
+    fn held_besides(&self, room: &RoomId) -> HashSet<OnionAddress> {
+        let mut held: HashSet<OnionAddress> = self.local.book.iter().map(|c| c.onion).collect();
+        held.insert(self.onion.address());
+        if let Some((keys, _)) = self.joining.as_ref().and_then(|j| j.call.as_ref()) {
+            held.insert(keys.onion().address());
+        }
+        for run in self.rooms.iter().filter(|r| r.id() != *room) {
+            held.insert(run.hub.room().keys.service.address());
+            held.extend(run.keyed.iter().copied());
+        }
+        held
     }
 
     pub(super) fn on_room_service_down(&mut self, room: RoomId) {
@@ -672,7 +722,12 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         for run in self.rooms.iter_mut().filter(|r| r.active()) {
             let room = run.id();
             for (who, address) in run.hub.room().addresses() {
-                if run.links.contains_key(&who) || answering.contains(&(room, who)) {
+                // An address kept for something else is not called for this room.
+                let kept_elsewhere = !run.keyed.contains(&address);
+                if kept_elsewhere
+                    || run.links.contains_key(&who)
+                    || answering.contains(&(room, who))
+                {
                     continue;
                 }
                 let call = run.calls.entry(who).or_insert_with(|| RoomCall::fresh(now));
@@ -975,14 +1030,13 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         let Some(i) = self.run_index(room) else {
             return;
         };
+        let held = self.held_besides(room);
         let run = self.rooms.remove(i);
         for (who, (connection, _)) in run.links {
             self.connections.remove(&connection);
             self.room_registry.release(&(*room, who));
         }
-        for address in run.keyed {
-            self.forget_client_key(&address);
-        }
+        self.take_back_keys(run.keyed.into_iter().collect(), &held);
     }
 
     pub(super) fn invite(&mut self, room: RoomId, who: PublicIdentity) -> Result<(), UserError> {
