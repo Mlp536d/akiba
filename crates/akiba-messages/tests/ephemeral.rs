@@ -177,6 +177,7 @@ fn store_refuses_beyond_limits() {
     let limits = EphemeralLimits {
         max_total: 3,
         max_per_room: 2,
+        max_per_author: 2,
         seen_capacity: 10,
     };
     let mut s = EphemeralStore::with_limits(clock.clone(), limits);
@@ -208,11 +209,42 @@ fn store_refuses_beyond_limits() {
 }
 
 #[test]
+fn one_author_cannot_fill_a_room() {
+    assert_eq!(EphemeralLimits::DEFAULT.max_per_author, 500);
+    let clock = ManualClock::new(T);
+    let limits = EphemeralLimits {
+        max_total: 10,
+        max_per_room: 10,
+        max_per_author: 2,
+        seen_capacity: 10,
+    };
+    let mut s = EphemeralStore::with_limits(clock.clone(), limits);
+    s.insert(signed(1, ROOM, [1; 16], "a")).unwrap();
+    s.insert(signed(1, ROOM, [2; 16], "b")).unwrap();
+    assert_eq!(
+        s.insert(signed(1, ROOM, [3; 16], "c")),
+        Err(EphemeralError::Full)
+    );
+    // Others still write, and the author again once its own expire.
+    s.insert(signed(2, ROOM, [4; 16], "d")).unwrap();
+    s.insert(signed(1, RoomId([8u8; 32]), [5; 16], "e"))
+        .unwrap();
+    clock.advance(12 * H);
+    s.purge_expired();
+    assert_eq!(
+        s.insert(msg(MessageMode::Ephemeral, Timestamp(T.0 + 12 * H_MS)))
+            .unwrap(),
+        InsertOutcome::Inserted
+    );
+}
+
+#[test]
 fn full_seen_cache_refuses_new_messages() {
     let clock = ManualClock::new(T);
     let limits = EphemeralLimits {
         max_total: 10,
         max_per_room: 10,
+        max_per_author: 10,
         seen_capacity: 1,
     };
     let mut s = EphemeralStore::with_limits(clock, limits);

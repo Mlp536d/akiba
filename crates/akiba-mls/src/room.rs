@@ -826,6 +826,24 @@ impl RoomGroup {
         })
     }
 
+    /// An application message of this member, signed by `other`: a fake whose
+    /// signature fails where it is opened.
+    #[cfg(feature = "test-hooks")]
+    pub fn seal_signed_by(
+        &mut self,
+        other: &Identity,
+        payload: &[u8],
+    ) -> Result<Vec<u8>, MlsError> {
+        self.run(|g| {
+            let signer = IdentitySigner::new(other);
+            let message = g
+                .group
+                .create_message(&g.provider, &signer, payload)
+                .map_err(openmls)?;
+            encode(&message)
+        })
+    }
+
     /// Opens a message of a member. Commits are checked, not applied. A
     /// standalone proposal is accepted only as a departure of its sender, and
     /// stored then. A handshake message of another epoch is refused before any
@@ -868,7 +886,14 @@ impl RoomGroup {
                 message,
                 LeafNodeLifetimePolicy::Skip,
             )
-            .map_err(openmls)?;
+            .map_err(|e| match e {
+                // OpenMLS keeps the key (it is used up only once verified): told
+                // apart, so that only its maker's link is cut.
+                ProcessMessageError::ValidationError(ValidationError::InvalidSignature) => {
+                    Refusal::BadSignature.into()
+                }
+                e => openmls(e),
+            })?;
         let sender = processed.sender().clone();
         #[allow(unreachable_patterns)]
         match processed.into_content() {

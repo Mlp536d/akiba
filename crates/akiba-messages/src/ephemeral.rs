@@ -5,6 +5,7 @@
 
 use crate::clock::Clock;
 use crate::seen::{SeenCache, SeenOutcome};
+use akiba_proto::identity::PublicIdentity;
 use akiba_proto::message::{
     MessageError, MessageKey, MessageMode, RoomId, SignedMessage, Timestamp,
 };
@@ -28,6 +29,8 @@ pub enum InsertOutcome {
 pub struct EphemeralLimits {
     pub max_total: usize,
     pub max_per_room: usize,
+    /// Of one author in one room: one member cannot fill the room's share.
+    pub max_per_author: usize,
     /// Keys remembered after purge (see [`crate::seen`]).
     pub seen_capacity: usize,
 }
@@ -36,6 +39,7 @@ impl EphemeralLimits {
     pub const DEFAULT: EphemeralLimits = EphemeralLimits {
         max_total: 50_000,
         max_per_room: 5_000,
+        max_per_author: 500,
         seen_capacity: 200_000,
     };
 }
@@ -84,6 +88,7 @@ pub struct EphemeralStore<C: Clock + Clone> {
     limits: EphemeralLimits,
     entries: HashMap<MessageKey, Entry>,
     per_room: HashMap<RoomId, usize>,
+    per_author: HashMap<(RoomId, PublicIdentity), usize>,
     seen: SeenCache<C>,
 }
 
@@ -99,11 +104,19 @@ impl<C: Clock + Clone> EphemeralStore<C> {
             limits,
             entries: HashMap::new(),
             per_room: HashMap::new(),
+            per_author: HashMap::new(),
         }
     }
 
     fn room_count(&self, room: &RoomId) -> usize {
         self.per_room.get(room).copied().unwrap_or(0)
+    }
+
+    fn full_for(&self, room: &RoomId, author: &PublicIdentity) -> bool {
+        let own = self.per_author.get(&(*room, *author)).copied().unwrap_or(0);
+        self.entries.len() >= self.limits.max_total
+            || self.room_count(room) >= self.limits.max_per_room
+            || own >= self.limits.max_per_author
     }
 
     /// Checks, in order: signature, mode, future skew, expiry, duplicate or
@@ -131,14 +144,10 @@ impl<C: Clock + Clone> EphemeralStore<C> {
             SeenOutcome::Conflict => return Err(EphemeralError::Equivocation),
             SeenOutcome::New => {}
         }
-        let room = msg.message.room;
-        if self.entries.len() >= self.limits.max_total
-            || self.room_count(&room) >= self.limits.max_per_room
-        {
+        let (room, author) = (msg.message.room, msg.message.author);
+        if self.full_for(&room, &author) {
             self.purge_expired();
-            if self.entries.len() >= self.limits.max_total
-                || self.room_count(&room) >= self.limits.max_per_room
-            {
+            if self.full_for(&room, &author) {
                 return Err(EphemeralError::Full);
             }
         }
@@ -155,6 +164,7 @@ impl<C: Clock + Clone> EphemeralStore<C> {
             },
         );
         *self.per_room.entry(room).or_insert(0) += 1;
+        *self.per_author.entry((room, author)).or_insert(0) += 1;
         Ok(InsertOutcome::Inserted)
     }
 
@@ -240,13 +250,20 @@ impl<C: Clock + Clone> EphemeralStore<C> {
         let now = self.clock.mono();
         let before = self.entries.len();
         let wall = self.clock.wall().0;
-        let per_room = &mut self.per_room;
+        let (per_room, per_author) = (&mut self.per_room, &mut self.per_author);
         self.entries.retain(|_, e| {
             let keep = now < e.deadline && wall < e.expiry_wall;
-            if !keep && let Some(n) = per_room.get_mut(&e.msg.message.room) {
+            let (room, author) = (e.msg.message.room, e.msg.message.author);
+            if !keep && let Some(n) = per_room.get_mut(&room) {
                 *n -= 1;
                 if *n == 0 {
-                    per_room.remove(&e.msg.message.room);
+                    per_room.remove(&room);
+                }
+            }
+            if !keep && let Some(n) = per_author.get_mut(&(room, author)) {
+                *n -= 1;
+                if *n == 0 {
+                    per_author.remove(&(room, author));
                 }
             }
             keep
@@ -267,6 +284,7 @@ impl<C: Clock + Clone> EphemeralStore<C> {
             keep
         });
         self.per_room.remove(room);
+        self.per_author.retain(|(r, _), _| r != room);
         removed
     }
 

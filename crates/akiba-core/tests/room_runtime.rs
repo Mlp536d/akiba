@@ -1152,11 +1152,11 @@ async fn a_version_2_member_is_told_to_update() {
         Event::Error(UserError::OldVersion { name }) => Some(name.clone()),
         _ => None,
     };
-    // kenji knows lina as a contact; noor only by her nick in the room.
+    // The identity of a caller is not proven yet: it is not named.
     call_in_version_2(&transport, lina_id, address_of(kenji_id)).await;
-    assert_eq!(kenji.wait("older version", told).await, Some(nick("lina")));
+    assert_eq!(kenji.wait("older version", told).await, None);
     call_in_version_2(&transport, lina_id, address_of(noor_id)).await;
-    assert_eq!(noor.wait("older version", told).await, Some(nick("lina")));
+    assert_eq!(noor.wait("older version", told).await, None);
     // Once per launch; someone who is not a member is not announced.
     call_in_version_2(&transport, lina_id, address_of(noor_id)).await;
     call_in_version_2(

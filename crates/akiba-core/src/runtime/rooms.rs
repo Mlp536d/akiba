@@ -17,7 +17,7 @@ use akiba_tor::AuthorizedClients;
 use super::*;
 use crate::events::{RoomMember, RoomView};
 use crate::invites::{InviteEnv, InviteError, InviteOut, may_invite};
-use crate::mesh::{self, LinkInfo, Neighbours};
+use crate::mesh::{self, Admit, LinkInfo, Neighbours};
 use crate::room_link::{Access, RoomAuthStep, RoomClientAuth, RoomLink, RoomServerAuth};
 use crate::room_session::{Outs, RoomHub, RoomOut};
 use crate::rooms::{FormerRoom, Room, RoomBook, RoomError, RoomKeys, RoomStatus};
@@ -115,11 +115,16 @@ impl RoomRun {
     }
 
     /// The links to members, but `except`'s: those who left are not counted.
-    fn member_links(&self, wall: Timestamp, except: &PublicIdentity) -> usize {
-        let links = self.links.keys().filter(|who| *who != except);
+    fn member_links(&self, wall: Timestamp, except: &PublicIdentity) -> Vec<LinkInfo> {
+        let links = self.links.iter().filter(|(who, _)| *who != except);
         links
-            .filter(|who| self.hub.access(who, wall) == Access::Member)
-            .count()
+            .filter(|(who, _)| self.hub.access(who, wall) == Access::Member)
+            .map(|(who, link)| LinkInfo {
+                peer: who.to_bytes(),
+                called: link.called,
+                since: link.since,
+            })
+            .collect()
     }
 }
 
@@ -968,17 +973,19 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
                 }
             }
             Err(CloseReason::OldVersion) => {
+                // Not proven: said, but without a name.
                 if let Some(who) = claimed_opening_identity(&frame) {
-                    self.show_older_member(&room, &who);
+                    self.show_older_member(&room, &who, false);
                 }
             }
             Err(reason) => debug!(?reason, "room caller refused"),
         }
     }
 
-    /// A member of `room` uses an older version: said once per launch, named
-    /// as a contact, or by its nick in the room. Anyone else is not announced.
-    fn show_older_member(&mut self, room: &RoomId, who: &PublicIdentity) {
+    /// A member of `room` uses an older version: said once per launch, and if
+    /// `named` (its own address was called) named as a contact, or by its nick
+    /// in the room. Anyone else is not announced.
+    fn show_older_member(&mut self, room: &RoomId, who: &PublicIdentity, named: bool) {
         let Some(i) = self.run_index(room) else {
             return;
         };
@@ -987,6 +994,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
             return;
         }
         let name = match self.local.book.get(who) {
+            _ if !named => None,
             Some(contact) => Some(contact.local_name.clone()),
             None => nick_in(hub_room, who),
         };
@@ -1009,7 +1017,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
     ) {
         let step = frame.map(|f| auth.on_frame(&self.local.profile.identity, &f));
         if let Some(Err(CloseReason::OldVersion)) = step {
-            self.show_older_member(&room, &who);
+            self.show_older_member(&room, &who, true);
         }
         let Some(Ok(RoomAuthStep { send, link: linked })) = step else {
             debug!("the member's room service did not accept the link");
@@ -1056,15 +1064,23 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         }
         let wall = self.local.clock.wall();
         let run = &mut self.rooms[i];
+        let me = self.local.me();
+        let called = client == me;
         // Those who left are not counted, and never refused for it.
-        let full = run.hub.access(&peer, wall) == Access::Member
-            && !mesh::accepts(run.member_links(wall, &peer));
+        let admit = if run.hub.access(&peer, wall) == Access::Member {
+            mesh::admit(&run.member_links(wall, &peer), called)
+        } else {
+            Admit::Accept
+        };
+        let full = admit == Admit::Refuse;
+        let replaced = match admit {
+            Admit::Replace(key) => run.links.keys().find(|who| who.to_bytes() == key).copied(),
+            _ => None,
+        };
         if let Some(MemberLink { connection, .. }) = run.links.remove(&peer) {
             run.hub.link_down(&peer);
             self.connections.remove(&connection);
         }
-        let me = self.local.me();
-        let called = client == me;
         let member_link = MemberLink {
             connection: id,
             since: now,
@@ -1089,6 +1105,11 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
             }
             let outs = self.rooms[i].hub.busy(peer);
             return self.carry_room(room, outs);
+        }
+        if let Some(other) = replaced {
+            debug!("room link that came in let go for one called");
+            self.room_send(room, other, &RoomBody::Close);
+            self.room_link_over(room, &other, None);
         }
         info!(connection = id, "room link up");
         self.hub_background(room, |hub, env| hub.link_up(env, peer, access));

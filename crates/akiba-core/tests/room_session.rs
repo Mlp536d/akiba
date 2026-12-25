@@ -1647,6 +1647,35 @@ fn a_key_that_does_not_match_the_message_cuts_the_link() {
 }
 
 #[test]
+fn a_message_with_a_false_signature_cuts_the_link() {
+    let mut bench = Bench::with(&["lina"]);
+    let mallory = bench.add_raw(0, "mallory");
+    let kenji = 0;
+    let message = bench.signed(
+        mallory,
+        bench.clock.wall(),
+        MessageMode::Ephemeral,
+        "signed by another",
+    );
+    let other = Identity::generate();
+    let node = &mut bench.nodes[mallory];
+    let bytes = node
+        .raw
+        .as_mut()
+        .unwrap()
+        .group
+        .seal_signed_by(&other, &wire::encode(&message))
+        .unwrap();
+    let live = RoomBody::Live {
+        key: message.key(),
+        bytes,
+    };
+    bench.inject(mallory, kenji, live);
+    assert_eq!(bench.hangups(kenji, mallory), vec![CloseReason::Protocol]);
+    assert!(!bench.heard_once(kenji, "signed by another"));
+}
+
+#[test]
 fn a_message_of_a_banned_or_former_member_is_never_relayed() {
     let mut bench = Bench::with(&["lina", "sam"]);
     let (kenji, lina, sam) = (0, 1, 2);

@@ -2187,13 +2187,18 @@ impl RoomHub {
                 Ok(())
             }
             opened => {
-                self.dirty = true;
+                // A failed open changes nothing in the group (OpenMLS uses a
+                // key up only once the message is verified): nothing to save.
+                self.dirty |= opened.is_ok();
                 match opened {
                     Ok(RoomOpened::Application { sender, payload }) => {
                         self.receive(env, key, named, sender, &payload, bytes, out)
                     }
                     Ok(_) => Err(BAD),
                     Err(e) if ours(&e) => Err(e.into()),
+                    // Honest relays pass on only what they opened: the maker
+                    // of a false signature is the one that sent it.
+                    Err(MlsError::Refused(Refusal::BadSignature)) => Err(BAD),
                     // Too old to be read, for one.
                     Err(_) => Ok(()),
                 }
@@ -2218,9 +2223,17 @@ impl RoomHub {
     ) -> Step {
         let message = wire::decode(payload).map_err(|_| BAD)?;
         let real = message.key();
-        if let Some(new) = self.store_live(env, sender, &message, out)? {
-            let now = env.clock.mono();
+        let now = env.clock.mono();
+        // Its own, signed: its key is used up, so another copy is not opened
+        // again even if it is not taken (its date, a full store). A message of
+        // someone else's is not noted: the real one must still come in.
+        let authentic = message.message.room == self.room.id
+            && message.message.author == sender
+            && message.verify().is_ok();
+        if authentic {
             self.seen.insert(real, now);
+        }
+        if let Some(new) = self.store_live(env, sender, &message, out)? {
             if new {
                 out.push(RoomOut::Deliver(message.clone()));
                 if self.authors.hit(&real.author, now) {

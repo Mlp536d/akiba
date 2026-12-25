@@ -51,6 +51,28 @@ pub fn accepts(linked: usize) -> bool {
 }
 
 /// A link to a member, as the mesh needs to know it.
+/// What to do with a link authenticated, given the other links to members.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Admit {
+    Accept,
+    /// Answered `Busy`: call another member.
+    Refuse,
+    /// Taken, and this link that came in is let go: members that call first
+    /// cannot keep this one from its own choice of neighbours.
+    Replace([u8; 32]),
+}
+
+/// A link this member called is refused only if every other one was called too.
+pub fn admit(others: &[LinkInfo], called: bool) -> Admit {
+    if accepts(others.len()) {
+        return Admit::Accept;
+    }
+    let oldest = (others.iter())
+        .filter(|l| called && !l.called)
+        .min_by_key(|l| (l.since, l.peer));
+    oldest.map_or(Admit::Refuse, |l| Admit::Replace(l.peer))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LinkInfo {
     /// Identity bytes.
@@ -131,10 +153,17 @@ impl Neighbours {
             close: None,
         };
         if rotate && peers.len() >= aim && aim < members.len() {
+            // A member full of links that came in rotates one of those: else
+            // members that call it first could keep it among them for good.
+            let full = !accepts(peers.len());
             let oldest = linked
                 .iter()
                 .filter(|l| l.called)
-                .min_by_key(|l| (l.since, l.peer));
+                .min_by_key(|l| (l.since, l.peer))
+                .or_else(|| {
+                    let incoming = linked.iter().filter(|_| full);
+                    incoming.min_by_key(|l| (l.since, l.peer))
+                });
             if let (Some(oldest), Some((_, next))) = (oldest, free.first()) {
                 plan.close = Some(oldest.peer);
                 plan.call = vec![*next];
@@ -322,6 +351,35 @@ mod tests {
         let plan = mesh.plan(&others, &full, &[], secs(2), never);
         assert!(plan.call.is_empty() && plan.close.is_none());
         assert!(accepts(MAX_LINKS - 1) && !accepts(MAX_LINKS));
+    }
+
+    #[test]
+    fn a_link_this_member_called_is_never_refused_the_oldest_incoming_goes() {
+        let others = ids(14);
+        let incoming: Vec<_> = (0..MAX_LINKS)
+            .map(|i| link(others[i], false, 100 - i as u64))
+            .collect();
+        assert_eq!(admit(&incoming[1..], false), Admit::Accept);
+        assert_eq!(admit(&incoming, false), Admit::Refuse);
+        assert_eq!(
+            admit(&incoming, true),
+            Admit::Replace(others[MAX_LINKS - 1])
+        );
+        let called: Vec<_> = (0..MAX_LINKS).map(|i| link(others[i], true, 0)).collect();
+        assert_eq!(admit(&called, true), Admit::Refuse);
+    }
+
+    #[test]
+    fn a_member_full_of_incoming_links_rotates_one() {
+        let others = ids(20);
+        let mut mesh = Neighbours::new([1; 32], secs(0));
+        let full: Vec<_> = (0..MAX_LINKS)
+            .map(|i| link(others[i], false, 100 - i as u64))
+            .collect();
+        let plan = mesh.plan(&others, &full, &[], ROTATE_PERIOD, || [2; 32]);
+        assert_eq!(plan.close, Some(others[MAX_LINKS - 1]));
+        assert_eq!(plan.call.len(), 1);
+        assert!(full.iter().all(|l| l.peer != plan.call[0]));
     }
 
     #[test]
