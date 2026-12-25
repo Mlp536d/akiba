@@ -11,6 +11,7 @@ pub mod framing;
 pub mod handshake;
 pub mod invites;
 mod link;
+pub mod mesh;
 pub mod outbox;
 pub mod phrase;
 pub mod room_link;
