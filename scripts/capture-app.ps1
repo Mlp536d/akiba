@@ -66,7 +66,7 @@ function Start-Profile([string]$app, [string]$pass, [string]$nick) {
 function Wait-Closed([System.Diagnostics.Process[]]$processes) {
     Write-Host 'Ferme la ou les fenêtres d''Akiba quand c''est fait. Le script attend.' -ForegroundColor Yellow
     foreach ($p in $processes) { $p.WaitForExit() }
-    # lyrebird is started by arti and should end with it; give it a moment.
+    # lyrebird is started by Akiba and should end with it; give it a moment.
     Start-Sleep -Seconds 3
 }
 
