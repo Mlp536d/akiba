@@ -13,13 +13,20 @@
 #        pwsh -File scripts/capture-app.ps1 -NoCapture      (connections only, no admin rights)
 #Requires -Version 7
 param(
-    [ValidateSet('direct', 'obfs4', 'snowflake')][string[]]$Passes = @('direct', 'obfs4', 'snowflake'),
+    [string[]]$Passes = @('direct', 'obfs4', 'snowflake'),
     [switch]$NoCapture,
     [string]$Exe,
     [string]$Lyrebird,
     [int]$IdleSeconds = 30
 )
 $ErrorActionPreference = 'Stop'
+# pwsh -File passes 'a,b' as one string: split it, then check each pass.
+$Passes = $Passes -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ }
+foreach ($pass in $Passes) {
+    if ($pass -notin @('direct', 'obfs4', 'snowflake')) {
+        throw "Passage inconnu : $pass (direct, obfs4 ou snowflake)"
+    }
+}
 $repo = Split-Path $PSScriptRoot -Parent
 if (-not $Exe) { $Exe = "$repo\target\release\akiba.exe" }
 if (-not (Test-Path $Exe)) {
