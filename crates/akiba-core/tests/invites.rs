@@ -648,7 +648,9 @@ fn an_accepted_invitation_enters_the_room() {
     assert_eq!(entry.invited_by, Some(bench.who(kenji)));
     assert!(!entry.by_phrase);
     assert!(bench.idle(kenji) && bench.idle(lina));
-    assert!(bench.nodes[kenji].over.is_empty() && bench.nodes[lina].over.is_empty());
+    // Once in, the invitation is over for the window of the one invited.
+    assert!(bench.nodes[kenji].over.is_empty());
+    assert_eq!(bench.nodes[lina].over, [id]);
     bench.say_heard(lina, kenji);
     bench.say_heard(kenji, lina);
 
@@ -905,7 +907,8 @@ fn a_restart_of_either_side_at_any_step_still_ends_in_the_room() {
             bench.assert_agree(&[0, 1]);
             assert!(bench.idle(0) && bench.idle(1), "{at}");
             assert!(bench.nodes[0].over.is_empty(), "{at}");
-            assert!(bench.nodes[1].over.is_empty(), "{at}");
+            // Entered once: one end for the window of the one invited.
+            assert_eq!(bench.nodes[1].over.len(), 1, "{at}");
         }
     }
     // Before the answer: the invitation is still shown after a restart.
@@ -1511,11 +1514,12 @@ fn a_resumed_room_must_continue_the_former_one() {
     let forged = Room::new(keys, group, Chain::new(den_id), now).unwrap();
     bench.admit(orin, forged);
     bench.befriend(orin, sam);
+    let ended = bench.nodes[sam].over.len();
     bench.invite(orin, sam, false).unwrap();
     bench.accept_all(sam);
     bench.settle();
     assert!(!bench.has_room(sam), "taken into a room that is not #den");
-    assert!(bench.nodes[sam].over.len() == 1 && bench.idle(sam));
+    assert!(bench.nodes[sam].over.len() == ended + 1 && bench.idle(sam));
 
     // kenji brings sam back into the real #den: it goes on.
     bench.invite(kenji, sam, false).unwrap();
