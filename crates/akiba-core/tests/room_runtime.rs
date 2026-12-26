@@ -87,8 +87,13 @@ impl Home {
 
 impl<T: Transport + Clone, C: Clock + Clone + Send + 'static> Home<T, C> {
     fn with(transport: T, name: &str, clock: C) -> Home<T, C> {
+        // Made with its proof of work, as by `Runtime::create_profile`, in
+        // milliseconds.
+        akiba_proto::pow::fast_profile_work_for_tests();
         let dir = tempfile::tempdir().unwrap();
         let (store, profile) = Profile::create(dir.path(), nick(name), PASSWORD, FAST).unwrap();
+        let work = akiba_proto::pow::ProfileWork::solve(&profile.identity.public());
+        Profile::save_work(&store, &work).unwrap();
         OnionKeys::load_or_create(&store).unwrap();
         Home {
             dir,

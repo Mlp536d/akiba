@@ -8,11 +8,13 @@ publish.workspace = true
 workspace = true
 
 [features]
-# Hooks for tests (a cert signed in an earlier version); never in a build of the app.
+# Hooks for tests (a cert signed in an earlier version, a fast profile work);
+# never in a build of the app.
 test-hooks = []
 
 [dependencies]
 ed25519-dalek = { version = "3.0.0", features = ["zeroize"] }
+equix = "0.8.2"
 getrandom = "0.4.4"
 postcard = { version = "1.2.0", default-features = false, features = ["alloc"] }
 serde = { version = "1.0.230", features = ["derive"] }

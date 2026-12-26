@@ -27,6 +27,7 @@ time = { version = "0.3.55", default-features = false, features = ["local-offset
 
 [dev-dependencies]
 akiba-ui-generated = { path = "../akiba-ui-generated", features = ["test-hooks"] }
+akiba-proto = { path = "../akiba-proto", features = ["test-hooks"] }
 # Slint's own testing backend: its version must match slint's exactly.
 i-slint-backend-testing = { version = "=1.19.1", features = ["renderer-software"] }
 tempfile = "3.27.0"

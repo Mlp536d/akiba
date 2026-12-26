@@ -8,6 +8,7 @@
 mod contacts;
 mod phrases;
 mod rooms;
+mod work;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
@@ -24,6 +25,7 @@ use akiba_proto::deletion::SignedDeletion;
 use akiba_proto::identity::{Identity, Nick, PublicIdentity};
 use akiba_proto::message::{Body, MessageKey, MessageMode, RoomId, SignedMessage, Timestamp};
 use akiba_proto::phrase::{AbortReason, PhraseMsg};
+use akiba_proto::pow::ProfileWork;
 use akiba_proto::session::{
     SessionBody, SessionFrame, claimed_identity, decode_frame, encode_frame,
 };
@@ -63,6 +65,7 @@ use crate::session::{
     SessionOut, SessionRegistry,
 };
 use crate::settings::{self, change_connection, load_connection, save_connection};
+use work::WorkSlot;
 
 /// Drives the sessions, the deadlines and the calls.
 const TICK: Duration = Duration::from_secs(1);
@@ -120,21 +123,28 @@ impl Runtime {
         Ok(EncryptedStore::exists(dir)?)
     }
 
-    /// Slow on purpose (Argon2id), like [`Runtime::open`]: not on the interface
-    /// thread.
+    /// Slow on purpose (Argon2id, then the profile's proof of work, about a
+    /// minute), like [`Runtime::open`]: not on the interface thread. A profile
+    /// closed before its work is sealed computes it at its next opening.
     pub fn create_profile(dir: &Path, nick: Nick, password: &str) -> Result<(), UserError> {
-        Profile::create(dir, nick, password, KdfParams::PROFILE_DEFAULT)?;
+        let (store, profile) = Profile::create(dir, nick, password, KdfParams::PROFILE_DEFAULT)?;
+        let work = ProfileWork::solve(&profile.identity.public());
+        Profile::save_work(&store, &work)?;
         Ok(())
     }
 
     /// Before the transport starts: an open profile keeps a second Akiba out of the
-    /// directory, whose Tor files the transport cleans.
+    /// directory, whose Tor files the transport cleans. A profile without its
+    /// proof of work starts computing it in the background.
     pub fn open(dir: &Path, password: &str) -> Result<OpenProfile, UserError> {
         let (store, profile) = Profile::unlock(dir, password)?;
+        let store = Arc::new(store);
+        let work = WorkSlot::load_or_compute(&store, profile.identity.public())?;
         Ok(OpenProfile {
             store,
             profile,
             contact_quota: Quota::CONTACT,
+            work,
         })
     }
 }
@@ -142,12 +152,19 @@ impl Runtime {
 /// An unlocked profile, not online yet.
 #[derive(Debug)]
 pub struct OpenProfile {
-    store: EncryptedStore,
+    store: Arc<EncryptedStore>,
     profile: Profile,
     contact_quota: Quota,
+    work: WorkSlot,
 }
 
 impl OpenProfile {
+    /// The profile's proof of work; `None` while it is computed in the
+    /// background (plan 5, decision 13).
+    pub fn profile_work(&self) -> Option<ProfileWork> {
+        self.work.get()
+    }
+
     /// For tests: the space for the permanent messages of each contact, otherwise
     /// [`Quota::CONTACT`]. 200 MB take long to fill.
     pub fn set_contact_quota(&mut self, quota: Quota) {
@@ -189,6 +206,8 @@ impl OpenProfile {
             store,
             profile,
             contact_quota,
+            // A computation under way seals the work on its own.
+            work: _,
         } = self;
         let book = ContactBook::load(&store)?;
         finish_erases(&store, &book, clock.wall())?;
@@ -370,7 +389,7 @@ fn drop_older_queues(
 /// The profile and what is kept in memory beside it.
 struct Local<C: Clock + Clone> {
     profile: Profile,
-    store: EncryptedStore,
+    store: Arc<EncryptedStore>,
     book: ContactBook,
     ephemeral: EphemeralStore<C>,
     outbox: Outbox,

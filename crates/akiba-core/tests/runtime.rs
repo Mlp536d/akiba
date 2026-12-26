@@ -82,8 +82,13 @@ struct Home<T> {
 
 impl<T: Transport + Clone> Home<T> {
     fn new(transport: T, name: &str) -> Home<T> {
+        // Made with its proof of work, as by `Runtime::create_profile`, in
+        // milliseconds.
+        akiba_proto::pow::fast_profile_work_for_tests();
         let dir = tempfile::tempdir().unwrap();
         let (store, profile) = Profile::create(dir.path(), nick(name), PASSWORD, FAST).unwrap();
+        let work = akiba_proto::pow::ProfileWork::solve(&profile.identity.public());
+        Profile::save_work(&store, &work).unwrap();
         let keys = OnionKeys::load_or_create(&store).unwrap();
         Home {
             dir,
@@ -1695,6 +1700,7 @@ async fn opening_errors_are_told_apart() {
 
 #[test]
 fn a_created_profile_opens_with_its_password() {
+    akiba_proto::pow::fast_profile_work_for_tests();
     let dir = tempfile::tempdir().unwrap();
     let short = Runtime::create_profile(dir.path(), nick("kenji"), "short");
     assert_eq!(short, Err(UserError::PasswordTooShort));

@@ -5,6 +5,7 @@ pub mod deletion;
 pub mod identity;
 pub mod message;
 pub mod phrase;
+pub mod pow;
 pub mod presence;
 pub mod room;
 pub mod room_link;
