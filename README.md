@@ -5,7 +5,7 @@ Une messagerie façon IRC moderne, **sans serveur central** : les pairs sont rel
 - **Lobby** et **salons publics** ouverts à tous, avec un annuaire (`/list`). On devient **contact** avec le consentement de l'autre ou une phrase code.
 - **Salons privés**, invisibles pour les non-membres : on y entre sur invitation d'un contact, ou avec une phrase code donnée par le owner ou un modérateur.
 - Chiffrement de bout en bout **hybride post-quantique** dans les salons privés et les conversations privées (MLS avec X25519 + ML-KEM-768).
-- Chaque message est **éphémère** (effacé après 12 h, jamais écrit sur disque) ou **permanent** (chiffré sur disque), au choix.
+- Chaque message est **éphémère** (effacé après 1 h, 4 h, 8 h, 12 h ou 24 h, jamais écrit sur disque) ou **permanent** (chiffré sur disque), au choix.
 - Images envoyées **sans métadonnées**, téléchargées à la demande.
 - **Indicateur de capacité** : estimation du nombre maximal de membres selon la machine et la connexion.
 

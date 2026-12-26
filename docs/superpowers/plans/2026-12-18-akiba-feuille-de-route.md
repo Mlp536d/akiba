@@ -164,6 +164,7 @@ Les limites acceptées sont dans l'[ADR 0015](../../decisions/0015-mesh-des-salo
 ### Plan 5 (lobby et salons publics)
 
 - Preuve de travail et sujet opaque, avec le lobby et les salons publics (décisions 8 et 9 du plan 4).
+- **Règles de l'ADR 0016** (26/12/2026) : texte seul et 300 caractères dans les espaces publics, quatre paliers contre le spam (`/mute`, suggestion de ban), `/ignore` qui ne relaie plus dans les espaces publics, salon public fermé sans owner ni modérateur en ligne, lobby à 8 h toujours ouvert. Dans le code déjà écrit : durée par message (1 h à 24 h) au lieu de `EPHEMERAL_TTL`, rattrapage sur 24 h, renouvellement des clés à revoir, saisie grisée hors ligne, contacts autorisés pour la session (`/allow`), réglages « Moderator required » et durée maximale. Nouvelle version du protocole.
 - **Remarques mineures de la revue finale du plan 4** : messages en avance d'époque non dédoublonnés (64 places, qu'un menteur peut remplir) ; `RELAY_LIMIT` égal à `ROOM_MESSAGE_LIMIT` (300), sans marge si Tor regroupe deux fenêtres ; le cache `Seen` peut peser des dizaines de Mo par salon sous une inondation (le garder sous une empreinte de 32 octets) ; un message lu, scellé de nouveau loin en avant sous le cliquet de son auteur, retarde jusqu'au rattrapage les messages suivants de cet auteur.
 - **Banc** : il garde l'ancienne règle « Busy dans les deux sens » ; la règle d'admission de la revue (une liaison appelée passe avant les entrantes) n'y est pas modélisée.
 
