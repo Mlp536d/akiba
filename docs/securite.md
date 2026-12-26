@@ -1,6 +1,6 @@
 # Sécurité d'Akiba - modèle de menaces et mesures
 
-Date : 18/12/2026, mise à jour le 23/12/2026 à la fin du plan 2 et le 24/12/2026 à la fin du plan 3 (version 4, alignée sur la [conception validée](superpowers/specs/2026-12-18-akiba-conception.md)). Complète la section 4 de [cadrage.md](cadrage.md).
+Date : 18/12/2026, mise à jour le 23/12/2026 à la fin du plan 2 le 24/12/2026 à la fin du plan 3 et le 26/12/2026 à la partie A du plan 5 (version 4, alignée sur la [conception validée](superpowers/specs/2026-12-18-akiba-conception.md)). Complète la section 4 de [cadrage.md](cadrage.md).
 
 ## Actifs à protéger
 
@@ -91,6 +91,8 @@ L'interface native (Slint, ADR 0007) supprime la surface « webview » de la ver
 - Un salon privé n'est jamais annoncé, listé ni relayé hors de ses membres. Son sujet de gossip est un identifiant opaque.
 - **`/invite pseudo`** : le owner ou un modérateur invite un de ses contacts par leur conversation privée. Le contact accepte, puis est ajouté au groupe MLS.
 - **`/invite` seul** : phrase de salon au porteur, avec les mêmes protections qu'une phrase de contact, avec la confirmation des deux personnes après comparaison du code de vérification (plan 3). La personne entrée devient son contact.
+- **Places d'appel d'une phrase** (plan 5, contact et salon) : une phrase a 4 places. Un appelant sans première trame valide dans les 15 s est coupé. Places pleines, un nouvel appelant évince le plus ancien appelant muet. Raccrocher sans rien dire, envoyer autre chose ou être évincé compte comme une coupure. Au troisième appelant coupé, la phrase est annulée et son auteur averti : « Someone else is using this passphrase. It was cancelled. » Une phrase déjà engagée dans un échange n'est jamais annulée ensuite.
+  - **Limites assumées** : quelqu'un qui a la phrase peut la faire annuler (il pouvait déjà la consommer). Un invité au Tor instable peut annuler sa propre phrase après 3 échecs ; il en faut alors une nouvelle.
 - **Déroulé** (plan 3, tâche 15) : invitation, réponse avec le KeyPackage, ajout validé dans le salon, puis informations d'entrée (Welcome, certificats, autorités) en morceaux de 40 Kio, et accusé d'entrée. Tout passe par la conversation privée des deux contacts, chiffrée dans leur groupe MLS, avec 60 messages d'invitation reçus au plus par 10 s. Chaque côté enregistre son étape, chiffrée avec la clé du profil (clés du futur salon comprises), avant d'envoyer, et renvoie ce qu'il doit à la réouverture de la conversation : un redémarrage à n'importe quelle étape finit quand même dans le salon. Une invitation dure 7 jours, 5 au plus entre deux personnes dans chaque sens.
 - **Contrôles chez celui qui invite** : droits vérifiés à l'invitation, puis de nouveau à la réponse (droit perdu, personne bannie, salon plein entre-temps : l'invitation est retirée). Le KeyPackage doit porter l'identité du contact qui répond ; une réponse d'un autre contact est ignorée.
 - **Contrôles chez l'invité** : les informations d'entrée ne sont prises que du contact à qui il a répondu, qui doit être l'auteur du commit qui l'ajoute et owner ou modérateur, et seulement pour le salon annoncé, sous l'identifiant et le nom qu'il a acceptés (montrés dans la demande, ou sous le code de la phrase) : sinon il n'entre pas et l'invitation est close. Une invitation dans un salon où il est déjà est ignorée.
@@ -111,6 +113,7 @@ L'interface native (Slint, ADR 0007) supprime la surface « webview » de la ver
 
 ### Rattrapage d'un salon privé (plan 3)
 
+- Le rattrapage couvre les éphémères de moins de 24 h (plan 5).
 - À l'ouverture d'un lien, puis toutes les 5 min, deux membres comparent un résumé de ce qu'ils ont : par heure pour les éphémères, par jour pour les permanents. Seuls les messages manquants sont demandés : 100 au plus par demande, 32 Kio au plus par réponse, 30 demandes par 10 s. Les réponses demandées ne comptent pas dans la limite de débit du lien, les demandes si.
 - Chaque message reçu par rattrapage est vérifié avant d'être gardé : signature de l'auteur, bon salon, auteur membre ou ancien membre (jamais un banni : rien de ce qu'il écrit n'est repris, même daté d'avant son bannissement, conception 5.7), date dans ce que ce membre a le droit de recevoir, et réglage « Ephemeral only ». Un message modifié par le membre qui le retransmet, ou écrit par quelqu'un qui n'a jamais été dans le salon, est refusé et le lien est coupé.
 - **« History for new members »** désactivé : chacun ne sert à un nouveau venu que ce qui est daté après son arrivée, et le client du nouveau venu refuse lui-même ce qui est plus ancien que son arrivée, à l'heure de son propre ordinateur. Un membre au client modifié ne peut donc pas lui faire accepter le passé.
@@ -150,6 +153,20 @@ L'interface native (Slint, ADR 0007) supprime la surface « webview » de la ver
 - **Voisins choisis** : un membre plein de liaisons entrantes en ferme une à chaque quart d'heure, et une liaison qu'il appelle passe avant les entrantes : des membres complices ne peuvent pas l'isoler entre eux.
 - **Ce qu'un voisin apprend** : de quelle liaison vient chaque message, donc qui relaie quoi parmi ses voisins, et les heures de présence de ses voisins. Rien de plus que ce qu'un membre voit déjà.
 - **Limites assumées** : un voisin peut retenir un message sans être vu, jusqu'au prochain résumé (5 min) ou à la prochaine rotation (15 min) ; un membre qui inonde atteint ses voisins directs, et plus loin seulement par rattrapage.
+- **Bornes ajoutées au plan 5** (restes de la revue du plan 4) : le cache des messages vus tient 65 536 clés en moins de 4 Mio ; les messages en avance d'époque sont plafonnés à 16 par liaison et dédoublonnés par clé et octets ; un relais envoie moins vite (250 par 10 s) que la limite de réception (300).
+
+### Présence et silences dans un salon privé (plan 5)
+
+- **Présence** : quand un salon en a besoin, le owner et les modérateurs en ligne signent toutes les 60 s une présence (salon, auteur, date ; 160 octets au plus, décodage strict). Elle n'est reçue que des liaisons de membres, vérifiée avant d'être relayée, et ne compte que 3 min.
+- **« Moderator required »** : réglage du owner, désactivé par défaut pour un salon privé invisible. Activé, le salon ferme après 3 min sans présence. L'app de l'auteur refuse alors d'écrire et dit pourquoi ; rien n'est envoyé.
+- **`/mute`** : le owner ou un modérateur réduit un membre au silence pour 12 h, par un changement signé de l'état du salon. Le owner n'est jamais réduit au silence. Les messages du membre ne sont ni affichés ni relayés (en direct, retenus ou par rattrapage). Ses messages MLS le sont toujours.
+- **Remplacement d'un silence** : un seul par membre. Il part avec son membre, ou il est remplacé par un plus long, ou par un nouveau si l'ancien ne commence qu'après la fin du nouveau.
+- **Limites assumées** :
+  - la fin d'un silence vient de l'horloge du modérateur. Elle est contrôlée à l'horloge de l'auteur, puis de chaque receveur, qui n'y croit pas tant que le début est daté de plus de 5 min dans le futur. Les règles de l'état du salon, elles, ne lisent aucune horloge, pour donner le même résultat partout ;
+  - un silence daté entièrement avant celui en cours (horloge d'un modérateur en retard de plus de 12 h) le remplace et le lève. Il retire aussi après coup, au rattrapage, les messages du membre datés dans ses 12 h ;
+  - un silence daté en avance de 12 h au plus bloque un `/mute` honnête pendant au plus 12 h, et ce `/mute` sans effet ne dit rien à son auteur ;
+  - la fermeture d'un salon est appliquée par l'app de l'auteur : un client modifié peut écrire dans un salon fermé, et les autres membres reçoivent son message ;
+  - le changement qui active « Moderator required » compte comme une présence du owner, même reçu par rattrapage des jours plus tard : un membre en retard voit alors le salon ouvert jusqu'à 3 min sans personne.
 
 ### Salons publics et lobby
 
@@ -163,22 +180,28 @@ L'interface native (Slint, ADR 0007) supprime la surface « webview » de la ver
 ### Messages éphémères et permanents
 
 - **Éphémère** (mode par défaut) :
-  - gardé en mémoire seulement, avec sa date d'envoi et sa durée (1 h, 4 h, 8 h, 12 h ou 24 h, signée par l'auteur, ADR 0016), et purgé à la fin de cette durée ;
+  - gardé en mémoire seulement, avec sa date d'envoi et sa durée (1 h, 4 h, 8 h, 12 h ou 24 h, 12 h par défaut, ADR 0016), et purgé à la fin de cette durée ;
+  - la durée est dans le contenu signé (protocole version 4) : un relais qui la change casse la signature. Chaque nœud la ramène au maximum du salon pour sa propre copie ; un maximum abaissé raccourcit les messages gardés, un maximum relevé ne les rallonge pas. Un message des versions 1 à 3 relu garde 12 h. Les sessions n'acceptent que la version 4 ;
   - les dates aberrantes sont refusées (plus de 5 min dans le futur, ou plus anciennes que leur durée). Entre deux contacts dont les horloges diffèrent de plus de 5 min, les éphémères de celui qui avance sont donc perdus. Celui qui les refuse le répond : le message est marqué « not delivered », et chacun est invité une fois à vérifier la date et l'heure de son ordinateur. Pour devenir contact, un écart de quelques jours est accepté, comme par Tor.
 - **Permanent** : stocké chiffré dans la base locale, et synchronisé avec les pairs du salon.
-  - **Place** : 200 Mo au plus de messages permanents par contact (taille scellée, sur cet ordinateur), en plus du débit (30 messages par 10 s et par session). Les nôtres ne sont pas limités. Au-delà, les messages permanents du contact sont refusés et attendent chez lui ; les éphémères passent toujours. Les deux écrans le disent : « This conversation reached 200 MB. Erase it to receive permanent messages again. » d'un côté, « {name} has no room left for your permanent messages. » de l'autre. Une suppression reçue avant son message prend de la place comme lui.
+  - **Place** : 200 Mo au plus de messages permanents par contact (taille scellée, sur cet ordinateur), en plus du débit (30 messages par 10 s et par session). Les nôtres ne sont pas limités. Au-delà, les messages permanents du contact sont refusés et ne sont pas renvoyés (chez lui, « not delivered » au plus tard à la fin de la session) ; les éphémères passent toujours. Les deux écrans le disent : « This conversation reached 200 MB. Erase it to receive permanent messages again. » d'un côté, « {name} has no room left for your permanent messages. » de l'autre. Une suppression reçue avant son message prend de la place comme lui.
   - **Effacer la conversation** (bouton « Erase » ou `/clear`, après une question) efface la copie de cet ordinateur, messages en attente compris, par lots de 1 000 ; un effacement interrompu se termine au démarrage suivant. Le contact garde la sienne : « Your copy is erased on this computer. {name} keeps theirs. » Le fichier `profile.redb` est compacté à l'ouverture suivante, ce qui rend la place et réécrit les pages libérées.
 - **Signature interne de l'auteur** sur chaque message, pour que l'historique retransmis par un autre membre ne puisse pas être falsifié.
 - **Clés MLS** :
-  - chaque membre renouvelle ses clés assez souvent pour que les clés d'un message éphémère disparaissent dans les 12 h (à revoir au plan 5 avec les durées de 1 h à 24 h, ADR 0016) ;
+  - le renouvellement ne change pas avec les durées de 1 h à 24 h (plan 5) : un salon change d'époque au moins toutes les 6 h quand un membre est en ligne, et une conversation renouvelle ses clés toutes les 6 h. Les clés d'un message ne suivent donc pas sa durée ;
+  - dans un salon, pour qu'un message arrivé en retard s'ouvre encore, jusqu'à 1 000 clés de messages sautés sont gardées par auteur et par époque, et un message peut avoir jusqu'à 1 000 d'avance. L'époque précédente est gardée aussi : ces clés restent donc en mémoire jusqu'au deuxième changement d'époque, soit environ 12 h au pire quand un membre est en ligne. Ainsi les clés d'un message de 1 h pas encore ouvert peuvent lui survivre chez les membres en ligne ;
+  - **limite assumée** : un membre peut imposer jusqu'à 1 000 dérivations de clé (HKDF) par faux message daté loin en avant, sans que sa liaison soit coupée. Le coût en calcul est borné, et ni l'authentification ni la protection contre le rejeu ne changent ;
+  - **coût** : avec 1 000 clés sautées, l'état du groupe enregistré grossit d'environ 200 Ko par auteur et par époque ; un enregistrement est borné à 16 Mio ;
   - dans une conversation, un contact ne peut pas repousser ce renouvellement en envoyant ses propres commits l'un après l'autre : au-delà de 20 commits par 10 min, la session est coupée, et si les siens retiennent le nôtre plus de 60 s, elle est coupée aussi, comme avec un contact qui ne répond plus. Un contact au client modifié peut toujours empêcher le renouvellement en ne répondant pas : la session ne dure alors jamais plus d'une minute ;
   - les messages permanents sont rechiffrés avec la clé du profil dès leur réception ;
   - les anciennes clés d'époque sont donc supprimées, et un message éphémère enregistré sur le réseau ne peut plus être déchiffré.
+- **Aucune file d'attente des messages** (plan 5) : écrire à un contact hors ligne est refusé, la saisie est grisée, rien n'est signé ni écrit. Un message parti mais jamais accusé est marqué « not delivered » et n'est pas renvoyé. Seules les suppressions pour tous et les invitations de salon restent en file. À la montée de version, les messages laissés en file par l'ancienne version sont retirés, de la file et de l'historique.
+  - **Limite assumée** : un message dont seul l'accusé s'est perdu reste « not delivered » bien qu'il soit arrivé.
 - Aucun contenu dans les journaux (logs).
 - **Suppression d'un message permanent** (« Delete for everyone ») : seulement nos propres messages. La suppression est signée par l'auteur, gardée jusqu'à ce que le contact l'accuse, et renvoyée à chaque session d'ici là. Un contact ne peut supprimer que ses propres messages : toute autre suppression reçue est ignorée.
   - **Limite assumée**, dite à l'écran : « Akiba removes it on both sides. A modified app could keep it. »
   - L'ancien enregistrement scellé reste dans des pages libérées de `profile.redb` jusqu'à leur réutilisation (copie sur écriture), chiffré avec la clé du profil. Seul l'effacement d'une conversation demande un compactage.
-- **Suppression d'un contact** : ses enregistrements (contact, clés de la conversation) sont effacés du profil, et ses messages éphémères oubliés de la mémoire. Les messages permanents restent, sauf si la personne choisit « Remove {name} and erase the messages » : la conversation est alors effacée comme plus haut, compactage compris. Sinon, ceux qui n'étaient pas encore arrivés repartent si le contact est ajouté de nouveau, et des copies scellées des enregistrements effacés restent dans des pages libérées jusqu'à leur réutilisation.
+- **Suppression d'un contact** : ses enregistrements (contact, clés de la conversation) sont effacés du profil, et ses messages éphémères oubliés de la mémoire. Les messages permanents restent, sauf si la personne choisit « Remove {name} and erase the messages » : la conversation est alors effacée comme plus haut, compactage compris. Sinon, rien ne repart si le contact est ajouté de nouveau, et des copies scellées des enregistrements effacés restent dans des pages libérées jusqu'à leur réutilisation.
 
 ### Médias
 
