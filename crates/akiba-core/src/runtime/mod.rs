@@ -1071,7 +1071,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
                 self.on_public_incoming(id, link, deadline, auth, frame);
             }
             Stage::PublicLinked(public_link) => {
-                self.on_public_frame(id, link, deadline, public_link, frame);
+                self.on_public_frame(id, link, public_link, frame);
             }
         }
     }

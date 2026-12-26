@@ -389,6 +389,16 @@ impl Rate {
         self.hit_over(now, limit, RATE_PERIOD)
     }
 
+    /// Whether `n` more stay within `limit` over [`RATE_PERIOD`]: all are
+    /// counted, or none.
+    pub(crate) fn hit_many(&mut self, now: Duration, n: usize, limit: usize) -> bool {
+        let within = self.count(now).saturating_add(n) <= limit;
+        if within {
+            self.0.extend(std::iter::repeat_n(now, n));
+        }
+        within
+    }
+
     pub(crate) fn hit_over(&mut self, now: Duration, limit: usize, period: Duration) -> bool {
         let within = self.count_over(now, period) < limit;
         if within {

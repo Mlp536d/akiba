@@ -16,13 +16,15 @@
 //! On a room link, each proof signs the openings of both sides and the address
 //! of the service that was called, as on a link of a private room (ADR 0014,
 //! point 9): it cannot be passed on to another service, nor reused on another
-//! link. The side called answers every caller alike until the proof, and only
+//! link. The side called closes a room opening without a word unless it takes
+//! part in that room, so its identity is shown only to callers of its own
+//! public rooms; it then answers every caller alike until the proof, and only
 //! then asks whether it takes this one. Nothing is encrypted beyond Tor: what a
 //! public link carries is public, and whoever takes part in a public room says
 //! so in its attendance.
 //!
 //! A link counts what it receives: past [`PUBLIC_FRAME_LIMIT`] frames or
-//! [`PUBLIC_MESSAGE_LIMIT`] messages per [`RATE_PERIOD`](crate::session::RATE_PERIOD), it is cut.
+//! [`PUBLIC_MESSAGE_LIMIT`] messages (live, or in the catch-up) per [`RATE_PERIOD`](crate::session::RATE_PERIOD), it is cut.
 
 use std::fmt;
 use std::time::Duration;
@@ -103,8 +105,13 @@ impl PublicLink {
             return Err(CloseReason::RateLimited);
         }
         let body = decode_body(frame).map_err(|_| CloseReason::Protocol)?;
-        if matches!(body, PublicBody::Live { .. }) && !self.messages.hit(now, PUBLIC_MESSAGE_LIMIT)
-        {
+        // Each message counts, live or in a batch of the catch-up.
+        let messages = match &body {
+            PublicBody::Live { .. } => 1,
+            PublicBody::Items(items) => items.len(),
+            _ => 0,
+        };
+        if !self.messages.hit_many(now, messages, PUBLIC_MESSAGE_LIMIT) {
             return Err(CloseReason::RateLimited);
         }
         Ok(body)
@@ -278,18 +285,24 @@ impl PublicServerAuth {
         }
     }
 
-    /// `access` is asked once, and only about a caller of a room link that
-    /// proved who it is.
+    /// `hosts` is asked about the room of a room opening, before anything is
+    /// sent: one this side does not take part in is refused in silence, so
+    /// that no caller learns who holds this address. `access` is asked once,
+    /// and only about a caller of a room link that proved who it is.
     pub fn on_frame(
         &mut self,
         me: &Identity,
         frame: &[u8],
+        hosts: impl FnOnce(&ListingId) -> bool,
         access: impl FnOnce(&ListingId, &PublicIdentity) -> bool,
     ) -> Result<PublicAuthStep, CloseReason> {
         match std::mem::replace(&mut self.state, ServerState::Closed) {
             ServerState::WaitOpening => {
                 let PublicOpening { purpose, .. } = read(frame, decode_opening)?;
                 let link = match purpose {
+                    Purpose::Room(listing) if !hosts(&listing) => {
+                        return Err(CloseReason::Refused);
+                    }
                     Purpose::Room(listing) => {
                         self.state = ServerState::WaitHello {
                             listing,

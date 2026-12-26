@@ -44,6 +44,16 @@ fn never(_: &ListingId, _: &PublicIdentity) -> bool {
     panic!("access asked before a proof")
 }
 
+/// The side called takes part in every room.
+fn hosts(_: &ListingId) -> bool {
+    true
+}
+
+/// Only a room opening asks which rooms the side called takes part in.
+fn unasked(_: &ListingId) -> bool {
+    panic!("rooms asked about without a room opening")
+}
+
 #[test]
 fn a_directory_link_shows_no_identity() {
     let lina = Identity::generate();
@@ -52,7 +62,8 @@ fn a_directory_link_shows_no_identity() {
         let (mut caller, opening) = PublicLink::call(purpose).unwrap();
         assert_eq!(caller.peer(), None);
         let mut server = PublicServerAuth::new(at);
-        let PublicAuthStep { send, link } = server.on_frame(&lina, &opening, never).unwrap();
+        let PublicAuthStep { send, link } =
+            server.on_frame(&lina, &opening, unasked, never).unwrap();
         // The side called says nothing of itself either.
         assert!(send.is_none());
         let mut called = link.unwrap();
@@ -82,9 +93,9 @@ fn link_room(
     let (mut client, frames) = PublicClientAuth::room(caller, room, at);
     assert_eq!(frames.len(), 2);
     let mut server = PublicServerAuth::new(at);
-    let step = server.on_frame(callee, &frames[0], never).unwrap();
+    let step = server.on_frame(callee, &frames[0], hosts, never).unwrap();
     assert!(step.send.is_none() && step.link.is_none());
-    let step = server.on_frame(callee, &frames[1], never).unwrap();
+    let step = server.on_frame(callee, &frames[1], hosts, never).unwrap();
     assert!(step.link.is_none());
     let hello = step.send.unwrap();
     let step = client.on_frame(caller, &hello).unwrap();
@@ -92,7 +103,7 @@ fn link_room(
     let proof = step.send.unwrap();
     let mut asked = None;
     let step = server
-        .on_frame(callee, &proof, |r, who| {
+        .on_frame(callee, &proof, hosts, |r, who| {
             asked = Some((*r, *who));
             true
         })
@@ -127,15 +138,15 @@ fn a_room_link_proves_the_identity_and_the_called_address() {
     // kenji's proof names the address he called, and lina refuses it.
     let (mut client, frames) = PublicClientAuth::room(&kenji, room, at);
     let mut server = PublicServerAuth::new(onion());
-    server.on_frame(&lina, &frames[0], never).unwrap();
+    server.on_frame(&lina, &frames[0], hosts, never).unwrap();
     let hello = server
-        .on_frame(&lina, &frames[1], never)
+        .on_frame(&lina, &frames[1], hosts, never)
         .unwrap()
         .send
         .unwrap();
     let proof = client.on_frame(&kenji, &hello).unwrap().send.unwrap();
     assert_eq!(
-        server.on_frame(&lina, &proof, never).err(),
+        server.on_frame(&lina, &proof, hosts, never).err(),
         Some(CloseReason::Refused)
     );
 
@@ -143,39 +154,39 @@ fn a_room_link_proves_the_identity_and_the_called_address() {
     // that only mika can sign.
     let (_, frames) = PublicClientAuth::room(&kenji, room, at);
     let mut server = PublicServerAuth::new(at);
-    server.on_frame(&lina, &frames[0], never).unwrap();
+    server.on_frame(&lina, &frames[0], hosts, never).unwrap();
     let hello = server
-        .on_frame(&lina, &frames[1], never)
+        .on_frame(&lina, &frames[1], hosts, never)
         .unwrap()
         .send
         .unwrap();
     let mut mika_side = PublicClientAuth::room(&mika, room, at).0;
     let forged = mika_side.on_frame(&mika, &hello).unwrap().send.unwrap();
     assert_eq!(
-        server.on_frame(&lina, &forged, never).err(),
+        server.on_frame(&lina, &forged, hosts, never).err(),
         Some(CloseReason::Refused)
     );
 
     // A proof of the side called is good for its own link only.
     let (mut first, frames) = PublicClientAuth::room(&kenji, room, at);
     let mut server = PublicServerAuth::new(at);
-    server.on_frame(&lina, &frames[0], never).unwrap();
+    server.on_frame(&lina, &frames[0], hosts, never).unwrap();
     let hello = server
-        .on_frame(&lina, &frames[1], never)
+        .on_frame(&lina, &frames[1], hosts, never)
         .unwrap()
         .send
         .unwrap();
     let proof = first.on_frame(&kenji, &hello).unwrap().send.unwrap();
     let old_answer = server
-        .on_frame(&lina, &proof, |_, _| true)
+        .on_frame(&lina, &proof, hosts, |_, _| true)
         .unwrap()
         .send
         .unwrap();
     let (mut second, frames) = PublicClientAuth::room(&kenji, room, at);
     let mut server = PublicServerAuth::new(at);
-    server.on_frame(&lina, &frames[0], never).unwrap();
+    server.on_frame(&lina, &frames[0], hosts, never).unwrap();
     let hello = server
-        .on_frame(&lina, &frames[1], never)
+        .on_frame(&lina, &frames[1], hosts, never)
         .unwrap()
         .send
         .unwrap();
@@ -188,22 +199,42 @@ fn a_room_link_proves_the_identity_and_the_called_address() {
     // Refused once proven: no proof goes back.
     let (mut client, frames) = PublicClientAuth::room(&kenji, room, at);
     let mut server = PublicServerAuth::new(at);
-    server.on_frame(&lina, &frames[0], never).unwrap();
+    server.on_frame(&lina, &frames[0], hosts, never).unwrap();
     let hello = server
-        .on_frame(&lina, &frames[1], never)
+        .on_frame(&lina, &frames[1], hosts, never)
         .unwrap()
         .send
         .unwrap();
     let proof = client.on_frame(&kenji, &hello).unwrap().send.unwrap();
-    let refused = server.on_frame(&lina, &proof, |_, _| false);
+    let refused = server.on_frame(&lina, &proof, hosts, |_, _| false);
     assert_eq!(refused.err(), Some(CloseReason::Refused));
+
+    // A room the side called is not in: refused before anything is sent, so
+    // the caller never learns who holds the address.
+    let (_, frames) = PublicClientAuth::room(&kenji, room, at);
+    let mut server = PublicServerAuth::new(at);
+    let mut asked = None;
+    let step = server.on_frame(
+        &lina,
+        &frames[0],
+        |r| {
+            asked = Some(*r);
+            false
+        },
+        never,
+    );
+    assert_eq!(step.err(), Some(CloseReason::Refused));
+    assert_eq!(asked, Some(room));
+    // Nothing goes on after it.
+    let after = server.on_frame(&lina, &frames[1], unasked, never);
+    assert_eq!(after.err(), Some(CloseReason::Protocol));
 
     // Nobody links to itself.
     let (mut client, frames) = PublicClientAuth::room(&kenji, room, at);
     let mut server = PublicServerAuth::new(at);
-    server.on_frame(&kenji, &frames[0], never).unwrap();
+    server.on_frame(&kenji, &frames[0], hosts, never).unwrap();
     let hello = server
-        .on_frame(&kenji, &frames[1], never)
+        .on_frame(&kenji, &frames[1], hosts, never)
         .unwrap()
         .send
         .unwrap();
@@ -218,7 +249,7 @@ fn a_public_link_counts_frames_and_messages() {
     let (caller, opening) = PublicLink::call(Purpose::Directory).unwrap();
     let mut server = PublicServerAuth::new(onion());
     let mut link = server
-        .on_frame(&Identity::generate(), &opening, never)
+        .on_frame(&Identity::generate(), &opening, unasked, never)
         .unwrap()
         .link
         .unwrap();
@@ -231,7 +262,7 @@ fn a_public_link_counts_frames_and_messages() {
     let (caller, opening) = PublicLink::call(Purpose::Directory).unwrap();
     let mut server = PublicServerAuth::new(onion());
     let mut link = server
-        .on_frame(&Identity::generate(), &opening, never)
+        .on_frame(&Identity::generate(), &opening, unasked, never)
         .unwrap()
         .link
         .unwrap();
@@ -240,6 +271,27 @@ fn a_public_link_counts_frames_and_messages() {
         assert!(link.open(s(1), &live).is_ok());
     }
     assert_eq!(link.open(s(10), &live), Err(CloseReason::RateLimited));
+
+    // The messages of the catch-up count as well, each of them.
+    let open = || {
+        let (caller, opening) = PublicLink::call(Purpose::Directory).unwrap();
+        let mut server = PublicServerAuth::new(onion());
+        let step = server.on_frame(&Identity::generate(), &opening, unasked, never);
+        (caller, step.unwrap().link.unwrap())
+    };
+    let items = |n: usize| PublicBody::Items(vec![PublicMessage(vec![1; 64]); n]);
+    let (caller, mut link) = open();
+    let full = caller.seal(&items(PUBLIC_MESSAGE_LIMIT)).unwrap();
+    assert!(link.open(s(1), &full).is_ok());
+    assert_eq!(link.open(s(2), &live), Err(CloseReason::RateLimited));
+    let (caller, mut link) = open();
+    assert!(link.open(s(1), &caller.seal(&items(60)).unwrap()).is_ok());
+    let over = caller.seal(&items(41)).unwrap();
+    assert_eq!(link.open(s(2), &over), Err(CloseReason::RateLimited));
+    // An empty answer counts as a frame only.
+    let (caller, mut link) = open();
+    assert!(link.open(s(1), &full).is_ok());
+    assert!(link.open(s(2), &caller.seal(&items(0)).unwrap()).is_ok());
 }
 
 fn live(n: u8) -> PublicBody {
@@ -292,7 +344,11 @@ impl Home {
         akiba_proto::pow::fast_profile_work_for_tests();
         let dir = tempfile::tempdir().unwrap();
         let nick = Nick::parse(name).unwrap();
-        let (store, _) = Profile::create(dir.path(), nick, PASSWORD, FAST).unwrap();
+        let (store, profile) = Profile::create(dir.path(), nick, PASSWORD, FAST).unwrap();
+        // With its proof of work: none is computed in the background, which
+        // would hold the profile open past a quit.
+        let work = akiba_proto::pow::ProfileWork::solve(&profile.identity.public());
+        Profile::save_work(&store, &work).unwrap();
         let keys = akiba_core::contacts::OnionKeys::load_or_create(&store).unwrap();
         Home {
             dir,
@@ -368,7 +424,12 @@ async fn stays_open(stream: &mut DuplexStream, time: Duration) -> bool {
 
 /// The connection is closed within a second.
 async fn is_cut(stream: &mut DuplexStream) -> bool {
-    matches!(timeout(s(1), read_frame(stream)).await, Ok(Err(_)))
+    cut_within(stream, s(1)).await
+}
+
+/// The connection is closed within `time`, nothing received before.
+async fn cut_within(stream: &mut DuplexStream, time: Duration) -> bool {
+    matches!(timeout(time, read_frame(stream)).await, Ok(Err(_)))
 }
 
 #[tokio::test(start_paused = true)]
@@ -425,6 +486,16 @@ async fn a_flooding_public_link_is_cut() {
     let _ = write_frame(&mut stream, &encode_body(&live(0)).unwrap()).await;
     assert!(is_cut(&mut stream).await);
 
+    // The catch-up has the same limit.
+    let mut stream = open(&net, &address, Purpose::Directory).await;
+    let items = PublicBody::Items(vec![PublicMessage(vec![1; 64]); PUBLIC_MESSAGE_LIMIT]);
+    write_frame(&mut stream, &encode_body(&items).unwrap())
+        .await
+        .unwrap();
+    assert!(stays_open(&mut stream, s(1)).await);
+    let _ = write_frame(&mut stream, &encode_body(&live(0)).unwrap()).await;
+    assert!(is_cut(&mut stream).await);
+
     // A frame over its bound is refused before it is read.
     let mut stream = open(&net, &address, Purpose::Directory).await;
     let len = u32::try_from(MAX_PUBLIC_FRAME_BYTES + 1).unwrap();
@@ -433,5 +504,47 @@ async fn a_flooding_public_link_is_cut() {
     // The service still takes others.
     let mut stream = open(&net, &address, Purpose::Directory).await;
     assert!(stays_open(&mut stream, s(1)).await);
+    node.quit().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_room_opening_is_refused_without_a_word() {
+    let net = MemNetwork::new();
+    let node = Home::new(net.transport(), "kenji").start().await;
+    let sam = Identity::generate();
+    // No public room yet: whatever the room, nothing comes back, not even the
+    // identity of the node.
+    let (_, frames) = PublicClientAuth::room(&sam, ListingId([8; 32]), node.public());
+    let transport = net.transport();
+    let mut stream = transport
+        .connect_once(&node.public(), IsolationToken::fresh(), s(30))
+        .await
+        .unwrap();
+    for frame in &frames {
+        let _ = write_frame(&mut stream, frame).await;
+    }
+    assert!(is_cut(&mut stream).await);
+    node.quit().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_idle_public_link_is_cut_after_3_min() {
+    let net = MemNetwork::new();
+    let node = Home::new(net.transport(), "kenji").start().await;
+    let ping = encode_body(&PublicBody::PeersWanted).unwrap();
+    let mut busy = open(&net, &node.public(), Purpose::Directory).await;
+    let mut idle = open(&net, &node.public(), Purpose::Directory).await;
+    // Silent for 2 min 50 s: still there, then gone at 3 min.
+    assert!(stays_open(&mut idle, s(170)).await);
+    write_frame(&mut busy, &ping).await.unwrap();
+    assert!(cut_within(&mut idle, s(15)).await);
+    // Each frame gives a link 3 min more: the busy one, last heard at 2 min
+    // 50 s, is there at 5 min 40 s, and long after.
+    for _ in 0..2 {
+        assert!(stays_open(&mut busy, s(160)).await);
+        write_frame(&mut busy, &ping).await.unwrap();
+    }
+    assert!(stays_open(&mut busy, s(160)).await);
+    assert!(cut_within(&mut busy, s(30)).await);
     node.quit().await;
 }

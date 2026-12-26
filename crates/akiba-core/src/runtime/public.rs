@@ -24,6 +24,9 @@ use crate::public_link::{PublicAuthStep, PublicLink, PublicServerAuth};
 const MAX_PUBLIC_CALLERS: usize = 32;
 /// Links open at a time: past it, a new one is told [`PublicBody::Busy`].
 const MAX_PUBLIC_LINKS: usize = 64;
+/// An open link that sends nothing for this long is cut: silent links would
+/// otherwise keep every place taken.
+const PUBLIC_IDLE: Duration = Duration::from_secs(3 * 60);
 
 /// The public service and what lives with it for the session, in memory only.
 pub(super) struct PublicService {
@@ -132,8 +135,10 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         let Some(frame) = frame else {
             return;
         };
-        // No public room yet (task 13): every room link is refused, once proven.
-        let step = auth.on_frame(&self.local.profile.identity, &frame, |_, _| false);
+        // No public room yet (task 13): every room opening is refused, before
+        // anything is sent.
+        let me = &self.local.profile.identity;
+        let step = auth.on_frame(me, &frame, |_| false, |_, _| false);
         match step {
             Ok(PublicAuthStep { send, link: opened }) => {
                 if !send.is_none_or(|frame| link.send(frame)) {
@@ -158,14 +163,14 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
             return;
         }
         debug!(connection = id, link = ?public_link, "public link up");
-        self.keep(id, link, None, Stage::PublicLinked(Box::new(public_link)));
+        let idle = Some(self.now() + PUBLIC_IDLE);
+        self.keep(id, link, idle, Stage::PublicLinked(Box::new(public_link)));
     }
 
     pub(super) fn on_public_frame(
         &mut self,
         id: u64,
         link: Link,
-        deadline: Option<Duration>,
         mut public_link: Box<PublicLink>,
         frame: Option<Vec<u8>>,
     ) {
@@ -174,7 +179,8 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         };
         match public_link.open(self.now(), &frame) {
             Ok(body) => {
-                self.keep(id, link, deadline, Stage::PublicLinked(public_link));
+                let idle = Some(self.now() + PUBLIC_IDLE);
+                self.keep(id, link, idle, Stage::PublicLinked(public_link));
                 self.on_public_body(id, body);
             }
             Err(reason) => debug!(?reason, "public link cut"),
