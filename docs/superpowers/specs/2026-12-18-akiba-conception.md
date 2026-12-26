@@ -2,6 +2,7 @@
 
 - **Date** : 18/12/2026
 - **Statut** : validée par le porteur du projet le 18/12/2026. Décisions reportées dans les ADR 0001 à 0012.
+- **Mise à jour du 26/12/2026** : règles des espaces, durées des messages, paliers contre le spam et contacts autorisés ([ADR 0016](../../decisions/0016-regles-des-espaces-et-anti-spam.md)), reportées dans les sections 5.1 à 5.8 et 5.11.
 - **Base** : [cadrage](../../cadrage.md) (version 2), [sécurité](../../securite.md), ADR 0001 à 0006. Ce document tranche les 12 points ouverts du cadrage. Là où il diverge du cadrage, il l'emporte (section 9).
 - **Maquettes** : `docs/maquettes/` (copies versionnées ; les brouillons restent dans `.superpowers/brainstorm/maquettes/`). La maquette 2 montre l'invitation par phrase et l'annuaire, la maquette 4 la fenêtre adaptative.
 
@@ -13,7 +14,7 @@ Les décisions du porteur sont signalées comme telles. Les autres choix sont le
 
 Akiba est une messagerie façon IRC moderne, sans serveur central, dont les pairs ne communiquent que par Tor. C'est un projet personnel, mais destiné à des utilisateurs au-delà de l'entourage du porteur : le lobby et les salons publics sont ouverts à des inconnus.
 
-On s'y croise dans des salons publics, on devient contacts avec consentement, et les échanges privés sont chiffrés de bout en bout en hybride post-quantique. Chaque message est éphémère (12 h) ou permanent, au choix de son auteur.
+On s'y croise dans des salons publics, on devient contacts avec consentement, et les échanges privés sont chiffrés de bout en bout en hybride post-quantique. Chaque message est éphémère (1 h à 24 h) ou permanent, au choix de son auteur.
 
 ## 2. Objectifs, non-objectifs, anti-objectifs
 
@@ -90,14 +91,15 @@ Iced reste le plan B si Slint bloque au spike.
 
 | Espace | Qui le voit | Qui y entre | Chiffrement de bout en bout | Messages |
 |---|---|---|---|---|
-| **Lobby** | Tout le monde | Tout le monde, automatiquement au lancement. On peut le quitter avec `/part` | Non, messages signés | Éphémères uniquement |
-| **Salon public** | Tout le monde, via l'annuaire | Tout le monde, avec `/join` | Non, messages signés | Au choix de l'auteur, sauf si le owner impose l'éphémère |
+| **Lobby** | Tout le monde | Tout le monde, automatiquement au lancement. On peut le quitter avec `/part` | Non, messages signés | Éphémères uniquement (8 h), texte seul, 300 caractères |
+| **Salon public** | Tout le monde, via l'annuaire | Tout le monde, avec `/join`, si son owner ou un modérateur est en ligne | Non, messages signés | Au choix de l'auteur, sauf si le owner impose l'éphémère. Texte seul, 300 caractères |
 | **Salon privé** | Ses membres seulement | Sur invitation ou avec une phrase | Oui, MLS hybride | Au choix de l'auteur, sauf si le owner impose l'éphémère |
 | **Conversation privée** | Les deux contacts | Deux contacts | Oui, MLS hybride (groupe de 2) | Au choix de chacun |
 
-- **Le lobby est un salon public comme les autres**, avec deux particularités : on y entre au lancement, et le réglage « éphémère uniquement » y est activé d'office et verrouillé.
+- **Le lobby est un salon public comme les autres**, avec trois particularités : on y entre au lancement, le réglage « éphémère uniquement » y est activé d'office et verrouillé (8 h), et il reste ouvert sans modérateur en ligne (ADR 0016).
+- **Le owner et les modérateurs portent leur salon** (décision du porteur, ADR 0016) : un salon public n'est ouvert que si l'un d'eux est en ligne. Sinon, personne n'y entre ni n'y écrit, et l'annuaire l'affiche « offline ». Dans un salon privé, c'est un réglage du owner (« Moderator required »), désactivé par défaut.
 - **Owner du lobby** : le créateur du projet, au moyen d'une clé dédiée. Sa clé publique est intégrée à l'app, sa clé privée est gardée hors ligne, séparée de son profil habituel (mon choix, section 6.6).
-- **Pas de chiffrement de bout en bout dans les salons publics** (mon choix) : n'importe qui peut y entrer, il ne protégerait donc rien. On y entre sans attendre qu'un modérateur en ligne nous admette. Les messages sont signés, donc personne ne peut se faire passer pour un autre, et Tor cache les adresses IP. L'interface présente le lobby et les salons publics comme non confidentiels.
+- **Pas de chiffrement de bout en bout dans les salons publics** (mon choix) : n'importe qui peut y entrer, il ne protégerait donc rien. On y entre sans attendre qu'un modérateur en ligne nous admette. Les messages sont signés, donc personne ne peut se faire passer pour un autre, et Tor cache les adresses IP. L'interface présente le lobby et les salons publics comme non confidentiels (« Not private »), et n'écrit « post-quantum encrypted » que pour les salons privés, les conversations privées et les demandes de contact. Les circuits Tor restent en cryptographie classique (ADR 0016).
 - **Un salon privé n'existe pas pour les non-membres** : ni dans l'annuaire, ni dans le lobby, ni dans le trafic qu'ils relaient. Ses messages ne circulent qu'entre ses membres.
 
 ### 5.2 Rôles et sanctions
@@ -110,6 +112,7 @@ Valable pour tous les salons, lobby compris.
 | Inviter dans un salon privé (`/invite`) | Oui | Oui | Non |
 | Exclure (`/kick`) : sort, peut revenir | Oui | Oui | Non |
 | Bannir (`/ban`) : sort, ne peut plus revenir avant un `/unban` | Oui | Oui | Non |
+| Réduire au silence 12 h (`/mute`), ADR 0016 | Oui | Oui | Non |
 | Changer le sujet (`/topic`), mon choix | Oui | Oui | Non |
 | Modifier les réglages du salon | Oui | Non | Non |
 | Transmettre le salon (`/owner pseudo`) | Oui | Non | Non |
@@ -118,7 +121,8 @@ Valable pour tous les salons, lobby compris.
 - **Cible des exclusions et bannissements** : n'importe qui sauf le owner, **y compris un modérateur** (décision du porteur). Un modérateur banni perd son rôle.
 - **Annuaire** : le owner et les modérateurs du lobby peuvent retirer un salon public de l'annuaire, par exemple en cas de spam.
 - **Changements simultanés** (mon choix) : celui du owner passe en premier, puis celui du modérateur nommé le plus tôt. L'autre changement est refait ensuite s'il est encore valide.
-- **Owner absent** : le salon fonctionne normalement. Seule la nomination de modérateurs attend son retour.
+- **Owner absent** : le salon fonctionne normalement tant qu'un modérateur est en ligne. Seule la nomination de modérateurs attend son retour. Sans owner ni modérateur en ligne, un salon public est fermé, et un salon privé aussi si son owner a activé « Moderator required » (ADR 0016).
+- **Silence** (`/mute`, ADR 0016) : owner et modérateurs peuvent réduire quelqu'un au silence pendant 12 h, sauf le owner. Sanction signée, appliquée par tous les nœuds.
 - **Owner qui part** : `/owner pseudo` transmet le salon. Sinon, le modérateur nommé le plus tôt devient owner. S'il n'y a aucun modérateur, l'app prévient avant `/part` que le salon restera sans owner : plus personne ne pourra inviter, exclure ni bannir (dans un salon public, on peut toujours y entrer).
 - **Profil perdu** (PC volé ou réinstallé) : traité comme une longue absence. Pas de reprise automatique après un délai, pour qu'un modérateur ne puisse pas s'emparer d'un salon en attendant.
 
@@ -141,27 +145,30 @@ Une phrase déjà utilisée, expirée ou annulée est refusée. Si les codes ne 
 - **Par demande**, depuis le lobby ou un salon public : la demande est chiffrée vers la clé de la personne et accompagnée d'une preuve de travail. La personne accepte ou refuse.
 - **Par phrase de contact** : même mécanisme que la phrase de salon (6 mots, usage unique, une heure, code de vérification), sans entrée dans un salon.
 - **En entrant dans un salon privé avec une phrase** (5.3).
-- **Ignorer quelqu'un** : `/ignore pseudo` masque ses messages pour soi seulement (mon choix de nom de commande, repris d'IRC).
+- **Autoriser pour la session** (décision du porteur, ADR 0016) : à une demande de contact, on peut répondre « Allow for this session », ou taper `/allow pseudo`. La conversation directe dure jusqu'à ce que l'un des deux ferme l'app ou tape `/disallow pseudo`. Messages éphémères seulement, rien sur le disque, pas même le contact. Un contact ajouté, lui, est permanent et reconnu par l'empreinte de sa clé.
+- **Ignorer quelqu'un** : `/ignore pseudo` masque ses messages chez soi (mon choix de nom de commande, repris d'IRC). Dans le lobby et les salons publics, on ne relaie plus non plus ses messages. Dans un salon privé, on continue de les relayer, et les messages MLS ne sont jamais retenus (ADR 0016).
 
 ### 5.5 Messages
 
 - **Deux modes**, choisis par l'auteur pour chaque message :
-  - **éphémère** : en mémoire seulement, effacé 12 h après l'envoi, jamais écrit sur le disque ;
+  - **éphémère** : en mémoire seulement, effacé à la fin de la durée choisie, jamais écrit sur le disque. Durées : 1 h, 4 h, 8 h, 12 h ou 24 h (décision du porteur, ADR 0016). La durée fait partie du message signé ;
   - **permanent** : stocké chiffré dans la base locale.
-- **Par défaut : éphémère.** Le mode choisi reste actif dans la conversation jusqu'à ce qu'on le change (`/eph`, `/perm` ou le bouton de la zone de saisie), qui l'affiche toujours en toutes lettres.
-- **Réglages du owner**, pour chaque salon, tous deux désactivés par défaut :
-  - **« Ephemeral only »** : seuls les messages éphémères sont acceptés. L'activer n'efface pas les messages permanents déjà écrits (mon choix) ;
-  - **« History for new members »** : un nouveau membre reçoit l'historique permanent écrit avant son arrivée. Désactivé, il ne voit que ce qui est écrit après.
+- **Par défaut : éphémère 12 h.** Le mode et la durée choisis restent actifs dans la conversation jusqu'à ce qu'on les change (`/eph [durée]`, `/perm` ou le bouton de la zone de saisie), qui les affiche toujours en toutes lettres.
+- **Réglages du owner**, pour chaque salon :
+  - **« Ephemeral only »** (désactivé par défaut) : seuls les messages éphémères sont acceptés. L'activer n'efface pas les messages permanents déjà écrits (mon choix) ;
+  - **« History for new members »** (désactivé par défaut) : un nouveau membre reçoit l'historique permanent écrit avant son arrivée. Désactivé, il ne voit que ce qui est écrit après ;
+  - **durée éphémère maximale** (24 h par défaut) : une durée plus longue est ramenée à cette limite par chaque nœud ;
+  - **« Moderator required »** (salons privés, désactivé par défaut) : le salon est fermé si ni le owner ni un modérateur n'est en ligne. Toujours actif dans les salons publics, jamais dans le lobby.
 - **Suppression pour tous** : par l'auteur, ou par le owner et les modérateurs dans leur salon. Les applications non modifiées l'appliquent. L'interface dit honnêtement qu'une application trafiquée peut garder le message.
-- **Retour après une absence** : on récupère auprès des autres membres les messages éphémères de moins de 12 h et les messages permanents manqués.
-- **Limite des conversations privées** (pas de serveur) : un message n'arrive que si les deux contacts sont en ligne en même temps. Un message éphémère non livré en 12 h est perdu. Un message éphémère en attente est aussi perdu si l'expéditeur ferme l'app, puisqu'il n'est jamais écrit sur le disque. Dans un salon, n'importe quel membre en ligne relaie.
-- **Taille** : 4 Ko de texte au plus par message.
+- **Retour après une absence** : on récupère auprès des autres membres les messages éphémères encore en vie (24 h au plus) et les messages permanents manqués.
+- **On n'écrit qu'à qui est en ligne** (décision du porteur, ADR 0016). Dans une conversation privée, la zone de saisie est grisée tant que le contact est hors ligne, et il n'y a pas de file d'attente. Dans un salon, le message atteint les membres en ligne, et n'importe quel membre en ligne le donne par rattrapage à ceux qui reviennent avant la fin de sa durée.
+- **Taille** : 300 caractères au plus dans le lobby et les salons publics (décision du porteur), 4 Ko de texte au plus dans les salons privés et les conversations privées. 4 Ko reste partout la borne stricte du format.
 
 ### 5.6 Salons publics et annuaire
 
 - **Création libre**, publique ou privée, depuis le bouton « Join or create a room » ou par commande (section 5.11).
 - **Annonce** : chaque salon public s'annonce dans le lobby. L'annonce est signée par le owner et peut être relayée par les membres, pour que le salon reste visible quand le owner est hors ligne (mon choix).
-- **`/list`** affiche les salons publics : nom, nombre de présents, sujet, owner (pseudo et empreinte courte de sa clé, 8 caractères hexadécimaux).
+- **`/list`** affiche les salons publics : nom, nombre de présents, sujet, owner (pseudo et empreinte courte de sa clé, 8 caractères hexadécimaux), et « offline » quand ni le owner ni un modérateur n'est en ligne.
 - **Noms en double** : deux salons peuvent porter le même nom, on les distingue par leur owner. `/join #nom` rejoint le salon s'il est unique, sinon l'app demande lequel (`/join #nom a3f9`).
 - **Les salons privés n'apparaissent jamais dans l'annuaire.**
 
@@ -174,14 +181,19 @@ Une phrase déjà utilisée, expirée ou annulée est refusée. Si les codes ne 
   - pour chaque demande de contact ;
   - pour chaque annonce de salon dans l'annuaire (mon choix) ;
   - à la création d'un profil, plus coûteuse, pour freiner les faux comptes.
-- **Limites de débit** par membre, appliquées par chaque relais.
+- **Quatre paliers** dans le lobby et les salons publics (décision du porteur, ordre et ban humain de mon choix, ADR 0016) :
+  1. **mode lent** : même limite de débit par auteur chez chaque relais, et refus d'un texte identique au précédent pendant 1 minute. L'app de l'auteur impose un délai avant le message suivant ;
+  2. **avertissement** : notification chez l'auteur dès qu'il atteint la limite ;
+  3. **silence de 12 h** s'il récidive : décidé par chaque nœud chez lui, ou signé par un modérateur (`/mute`) pour que tous l'appliquent ;
+  4. **ban à vie** (`/ban`), toujours décidé par le owner ou un modérateur. L'app le suggère après un silence suivi d'une récidive, sans jamais le prononcer seule.
 - **Bannissements** appliqués par chaque relais : il ignore les messages des bannis.
-- **`/ignore`** pour masquer quelqu'un chez soi.
-- Un banni peut revenir avec un nouveau profil. Le coût de création d'un profil le freine sans l'empêcher : limite assumée.
+- **`/ignore`** pour masquer quelqu'un chez soi, et dans les espaces publics ne plus relayer ses messages (5.4).
+- **Pas de fichier ni d'image** dans le lobby et les salons publics, et 300 caractères par message.
+- Un banni peut revenir avec un nouveau profil, en recréant une identité (par exemple une autre copie de l'app dans un autre dossier). Le coût de création d'un profil le freine sans l'empêcher : limite assumée.
 
 ### 5.8 Images
 
-Inchangé par rapport à l'ADR 0006 : ré-encodage, JPEG, PNG et WebP seulement, 5 Mo et 20 mégapixels au plus, annonce dans le salon puis téléchargement à la demande auprès de l'expéditeur ou des membres qui l'ont déjà. Valable aussi dans les salons publics, où l'image n'est pas chiffrée de bout en bout mais son empreinte est signée.
+ADR 0006 : ré-encodage, JPEG, PNG et WebP seulement, 5 Mo et 20 mégapixels au plus, annonce dans le salon puis téléchargement à la demande auprès de l'expéditeur ou des membres qui l'ont déjà. **Seulement dans les salons privés et les conversations privées**, où l'image est chiffrée : le lobby et les salons publics n'acceptent que du texte (ADR 0016). Une image éphémère disparaît avec son annonce, à la fin de la durée choisie.
 
 ### 5.9 Interface
 
@@ -233,10 +245,12 @@ Il n'y a pas d'annuaire central : deux personnes peuvent avoir le même pseudo, 
 | `/invite [pseudo]` | Inviter un contact, ou générer une phrase |
 | `/op`, `/deop pseudo` | Nommer ou retirer un modérateur |
 | `/kick`, `/ban`, `/unban pseudo` | Exclure, bannir, débannir |
+| `/mute pseudo` | Réduire au silence pendant 12 h (ADR 0016) |
 | `/topic texte` | Changer le sujet |
 | `/owner pseudo` | Transmettre le salon |
-| `/eph`, `/perm` | Choisir le mode des messages suivants |
-| `/ignore`, `/unignore pseudo` | Masquer quelqu'un chez soi |
+| `/eph [1h\|4h\|8h\|12h\|24h]`, `/perm` | Choisir le mode et la durée des messages suivants |
+| `/ignore`, `/unignore pseudo` | Masquer quelqu'un chez soi (et, dans les espaces publics, ne plus relayer ses messages) |
+| `/allow`, `/disallow pseudo` | Autoriser ou non une conversation directe pour la session (ADR 0016) |
 
 ---
 
@@ -288,7 +302,7 @@ Il n'y a pas d'annuaire central : deux personnes peuvent avoir le même pseudo, 
 - **Qui modifie le groupe MLS** (mon choix). MLS distingue celui qui propose un changement et celui qui le valide :
   - seuls le owner et les modérateurs peuvent **proposer** d'ajouter ou de retirer quelqu'un d'autre. La règle d'accès de la section 5.2 reste donc entière ;
   - **n'importe quel membre peut valider** une proposition déjà autorisée, le départ de quelqu'un qui a fait `/part`, ou le renouvellement de ses propres clés. Ainsi, un départ prend effet et les clés tournent même quand ni le owner ni un modérateur n'est en ligne ;
-  - chaque membre renouvelle ses clés régulièrement. La fréquence est laissée au constructeur, mais elle doit permettre que les clés d'un message éphémère disparaissent dans les 12 h ;
+  - chaque membre renouvelle ses clés régulièrement. La fréquence est laissée au constructeur, mais elle doit permettre que les clés d'un message éphémère disparaissent dans les 12 h (à revoir au plan 5 avec les durées de 1 h à 24 h, ADR 0016) ;
   - dans une conversation privée, les deux contacts ont les mêmes droits.
 - **Ordre des changements MLS** : si deux validations arrivent pour la même époque, tous les nœuds gardent celle du owner, puis celle du modérateur nommé le plus tôt, puis, entre simples membres, celle dont l'empreinte est la plus petite. L'auteur de la validation écartée la propose à nouveau.
 - **État des salons publics** (description, modérateurs, bannis, réglages) : une suite d'opérations signées, vérifiées selon les droits de la section 5.2 et ordonnées par la même règle.
