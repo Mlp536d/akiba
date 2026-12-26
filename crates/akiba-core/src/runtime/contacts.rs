@@ -346,7 +346,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         let sent_at = local.clock.wall();
         let message = SignedMessage::sign(&local.profile.identity, room, sent_at, mode, body)?;
         let view = view(&message, MessageState::Pending);
-        if mode == MessageMode::Ephemeral {
+        if mode.is_ephemeral() {
             local.ephemeral.insert(message.clone())?;
         }
         local
@@ -370,7 +370,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
     }
 
     pub(super) fn show_message(&mut self, message: MessageView) {
-        if message.mode == MessageMode::Ephemeral {
+        if message.mode.is_ephemeral() {
             self.shown.insert(message.key);
         }
         self.out.push_back(Event::Message(message));

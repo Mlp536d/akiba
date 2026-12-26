@@ -12,7 +12,7 @@ use akiba_core::phrase::VerificationCode;
 use akiba_core::rooms::RoomStatus;
 use akiba_messages::clock::{Clock, ManualClock};
 use akiba_proto::identity::{Identity, Nick, PublicIdentity};
-use akiba_proto::message::{Body, MessageId, MessageKey, MessageMode, RoomId, Timestamp};
+use akiba_proto::message::{Body, Lifetime, MessageId, MessageKey, MessageMode, RoomId, Timestamp};
 use akiba_proto::phrase::AbortReason;
 use akiba_proto::room::{Ban, OpRecord, Role, RoomName, RoomOp, RoomSettings, Topic};
 use akiba_proto::session::RoomInviteId;
@@ -921,7 +921,12 @@ impl Main {
 
     fn received(&self, from: usize, text: &str) -> MessageKey {
         let body = Body::Text(text.into());
-        self.message(from, MessageMode::Ephemeral, MessageState::Received, body)
+        self.message(
+            from,
+            MessageMode::Ephemeral(Lifetime::DEFAULT),
+            MessageState::Received,
+            body,
+        )
     }
 
     /// Where the messages are written.
@@ -1143,7 +1148,10 @@ fn eph_and_perm_margins_differ_without_color() {
         main.event(Event::Expired(key));
         drawn
     };
-    let eph = margin(MessageMode::Ephemeral, "ephemeral, 11h59 left: nice");
+    let eph = margin(
+        MessageMode::Ephemeral(Lifetime::DEFAULT),
+        "ephemeral, 11h59 left: nice",
+    );
     let perm = margin(MessageMode::Permanent, "permanent: nice");
     // Black and white: PERM is in a frame, EPH is not.
     let framed = |drawn: &[Vec<bool>]| {
@@ -1169,13 +1177,18 @@ fn pending_message_explains_the_delivery_limit() {
     match main.commands().as_slice() {
         [Command::Send { to, mode, body }] => {
             assert_eq!(*to, Target::Contact(main.people[0].id));
-            assert_eq!(*mode, MessageMode::Ephemeral);
+            assert_eq!(*mode, MessageMode::Ephemeral(Lifetime::DEFAULT));
             assert_eq!(*body, Body::Text("are you there?".into()));
         }
         other => panic!("{other:?}"),
     }
     let body = Body::Text("are you there?".into());
-    let key = main.message(0, MessageMode::Ephemeral, MessageState::Pending, body);
+    let key = main.message(
+        0,
+        MessageMode::Ephemeral(Lifetime::DEFAULT),
+        MessageState::Pending,
+        body,
+    );
     main.shows(&["are you there?, pending", LIMIT]);
     main.event(Event::Delivered(key));
     main.hides("pending");
@@ -1187,7 +1200,12 @@ fn a_message_the_contact_did_not_take_is_marked() {
     let main = Main::with(&["lina"]);
     main.app.click("lina, contact, offline");
     let body = Body::Text("are you there?".into());
-    let key = main.message(0, MessageMode::Ephemeral, MessageState::Pending, body);
+    let key = main.message(
+        0,
+        MessageMode::Ephemeral(Lifetime::DEFAULT),
+        MessageState::Pending,
+        body,
+    );
     main.event(Event::Refused(key));
     main.shows(&["are you there?, not delivered"]);
     main.hides("pending");
@@ -1237,7 +1255,7 @@ fn commands_are_parsed() {
         ("/me waves", Action("waves".into())),
         ("/me", Action("".into())),
         ("/ME waves", Action("waves".into())),
-        ("/eph", SetMode(MessageMode::Ephemeral)),
+        ("/eph", SetMode(MessageMode::Ephemeral(Lifetime::DEFAULT))),
         ("/perm", SetMode(MessageMode::Permanent)),
         ("/clear", Clear),
         ("/CLEAR", Clear),
@@ -1644,7 +1662,7 @@ fn only_what_comes_after_the_history_is_new() {
         room: start.people[0].room,
         author: key.author,
         sent_at: start.app.clock.wall(),
-        mode: MessageMode::Ephemeral,
+        mode: MessageMode::Ephemeral(Lifetime::DEFAULT),
         body: Body::Text("fresh".into()),
         state: MessageState::Received,
     }));
@@ -1714,7 +1732,12 @@ fn received_text_is_shown_as_it_is() {
     main.received(0, text);
     main.shows(&[text]);
     let body = Body::Action("*waves* _now_".into());
-    main.message(0, MessageMode::Ephemeral, MessageState::Received, body);
+    main.message(
+        0,
+        MessageMode::Ephemeral(Lifetime::DEFAULT),
+        MessageState::Received,
+        body,
+    );
     main.shows(&["* lina *waves* _now_"]);
 }
 
@@ -2075,13 +2098,18 @@ fn a_shown_message_never_changes_its_text() {
     main.hides("other words");
     // Only the state follows, for its own messages.
     let body = Body::Text("mine".into());
-    let mine = main.message(0, MessageMode::Ephemeral, MessageState::Pending, body);
+    let mine = main.message(
+        0,
+        MessageMode::Ephemeral(Lifetime::DEFAULT),
+        MessageState::Pending,
+        body,
+    );
     main.event(Event::Message(MessageView {
         key: mine,
         room: person.room,
         author: main.me,
         sent_at: main.app.clock.wall(),
-        mode: MessageMode::Ephemeral,
+        mode: MessageMode::Ephemeral(Lifetime::DEFAULT),
         body: Body::Text("not mine".into()),
         state: MessageState::Refused,
     }));
@@ -2167,7 +2195,7 @@ fn erase_and_delete_ask_first_and_say_what_stays() {
     main.received(0, "theirs");
     main.message(
         0,
-        MessageMode::Ephemeral,
+        MessageMode::Ephemeral(Lifetime::DEFAULT),
         MessageState::Delivered,
         text("brief"),
     );
@@ -2339,7 +2367,7 @@ impl Main {
             room,
             author,
             sent_at: self.app.clock.wall(),
-            mode: MessageMode::Ephemeral,
+            mode: MessageMode::Ephemeral(Lifetime::DEFAULT),
             body: Body::Text(text.into()),
             state,
         }));
@@ -2406,7 +2434,7 @@ fn rooms_are_listed_with_their_unread_count() {
     match main.commands().as_slice() {
         [Command::Send { to, mode, .. }] => {
             assert_eq!(*to, Target::Room(family));
-            assert_eq!(*mode, MessageMode::Ephemeral);
+            assert_eq!(*mode, MessageMode::Ephemeral(Lifetime::DEFAULT));
         }
         other => panic!("{other:?}"),
     }
@@ -2734,7 +2762,9 @@ fn an_ephemeral_only_room_locks_the_mode_button() {
     );
     main.say("hi");
     match main.commands().as_slice() {
-        [Command::Send { mode, .. }] => assert_eq!(*mode, MessageMode::Ephemeral),
+        [Command::Send { mode, .. }] => {
+            assert_eq!(*mode, MessageMode::Ephemeral(Lifetime::DEFAULT))
+        }
         other => panic!("{other:?}"),
     }
 }

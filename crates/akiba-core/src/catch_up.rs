@@ -161,7 +161,7 @@ pub(crate) fn items_for<C: Clock + Clone>(
     for key in keys.iter().take(MAX_BATCH) {
         let item = match env.ephemeral.get(key) {
             Some(m) if m.message.room == *room => since
-                .admits(MessageMode::Ephemeral, m.message.sent_at)
+                .admits(m.message.mode, m.message.sent_at)
                 .then(|| RoomItem::Message(m.clone())),
             _ => match log.get(room, key)? {
                 Some(StoredEntry::Message { message, .. }) => since
@@ -397,7 +397,7 @@ impl CatchUp {
     /// Something taken here could be taken later: its period is listed again.
     pub(crate) fn again(&mut self, entry: &KeyEntry) {
         let mode = match entry.held {
-            Held::Ephemeral => MessageMode::Ephemeral,
+            Held::Ephemeral => MessageMode::default(),
             Held::Permanent | Held::Deleted => MessageMode::Permanent,
         };
         self.explored.remove(&Bucket::of(mode, entry.at));

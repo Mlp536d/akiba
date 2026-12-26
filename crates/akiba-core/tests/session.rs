@@ -15,7 +15,9 @@ use akiba_messages::permanent::{PermanentLog, Quota, StoredEntry};
 use akiba_mls::dm::DmGroup;
 use akiba_proto::deletion::SignedDeletion;
 use akiba_proto::identity::{Identity, Nick, PublicIdentity};
-use akiba_proto::message::{Body, MessageKey, MessageMode, RoomId, SignedMessage, Timestamp};
+use akiba_proto::message::{
+    Body, Lifetime, MessageKey, MessageMode, RoomId, SignedMessage, Timestamp,
+};
 use akiba_proto::room::RoomName;
 use akiba_proto::session::{
     DmPayload, MAX_WELCOME_PIECE_BYTES, RoomInviteId, SessionBody, SessionFrame, encode_payload,
@@ -451,7 +453,11 @@ fn duplicate_sessions_keep_the_same_one_on_both_sides() {
 fn ephemeral_goes_to_memory_permanent_to_the_log() {
     let (mut kenji, mut lina, _) = pair();
     let (kenji_id, lina_id) = (kenji.id.public(), lina.id.public());
-    kenji.queue(&lina_id, MessageMode::Ephemeral, "marqueur-ephemere");
+    kenji.queue(
+        &lina_id,
+        MessageMode::Ephemeral(Lifetime::DEFAULT),
+        "marqueur-ephemere",
+    );
     kenji.queue(&lina_id, MessageMode::Permanent, "marqueur-permanent");
     let mut link = Link::open(&mut kenji, &mut lina);
     link.settle(&mut [&mut kenji, &mut lina]);
@@ -540,7 +546,7 @@ fn a_refused_ephemeral_message_stops_waiting_and_its_author_knows() {
     let kenji_id = kenji.id.public();
     // More than 5 min ahead.
     lina.clock = ManualClock::new(Timestamp(1_800_000_000_000 + 6 * 60_000));
-    let key = lina.queue(&kenji_id, MessageMode::Ephemeral, "lost");
+    let key = lina.queue(&kenji_id, MessageMode::Ephemeral(Lifetime::DEFAULT), "lost");
     let mut link = Link::open(&mut kenji, &mut lina);
     link.settle(&mut [&mut kenji, &mut lina]);
     assert!(link.texts(0).is_empty() && link.delivered(1).is_empty());
@@ -628,7 +634,11 @@ fn room_invitation_payloads_pass_through_the_conversation() {
     assert_eq!(rooms_told(&link, 1).len(), 2 + 2 * ROOM_PAYLOAD_LIMIT);
 
     // Only what belongs to an invitation.
-    let message = kenji.message(&lina.id.public(), MessageMode::Ephemeral, "x");
+    let message = kenji.message(
+        &lina.id.public(),
+        MessageMode::Ephemeral(Lifetime::DEFAULT),
+        "x",
+    );
     assert!(matches!(
         link.sessions[0].send_room(&mut kenji.env(), DmPayload::Message(message)),
         Err(SessionError::NotRoomPayload)
@@ -660,7 +670,7 @@ fn pending_messages_are_delivered_when_the_session_opens() {
     let (mut kenji, mut lina, _) = pair();
     let lina_id = lina.id.public();
     let first = kenji.queue(&lina_id, MessageMode::Permanent, "un");
-    let second = kenji.queue(&lina_id, MessageMode::Ephemeral, "deux");
+    let second = kenji.queue(&lina_id, MessageMode::Ephemeral(Lifetime::DEFAULT), "deux");
     let mut link = Link::open(&mut kenji, &mut lina);
     // Nothing leaves before the two states were compared.
     for wire in &link.wires {
@@ -676,7 +686,7 @@ fn pending_messages_are_delivered_when_the_session_opens() {
     assert_eq!(delivered, [first, second]);
 
     // While it is open, a new message leaves at once.
-    kenji.queue(&lina_id, MessageMode::Ephemeral, "trois");
+    kenji.queue(&lina_id, MessageMode::Ephemeral(Lifetime::DEFAULT), "trois");
     let out = link.sessions[0].flush(&mut kenji.env()).unwrap();
     link.push(0, out);
     link.settle(&mut [&mut kenji, &mut lina]);
@@ -688,7 +698,7 @@ fn delivered_ack_clears_the_outbox() {
     let (mut kenji, mut lina, _) = pair();
     let lina_id = lina.id.public();
     kenji.queue(&lina_id, MessageMode::Permanent, "un");
-    kenji.queue(&lina_id, MessageMode::Ephemeral, "deux");
+    kenji.queue(&lina_id, MessageMode::Ephemeral(Lifetime::DEFAULT), "deux");
     assert!(!kenji.outbox.is_empty(&kenji.store, &lina_id).unwrap());
 
     // The connection drops after lina received them, before her answer arrives.
@@ -726,7 +736,7 @@ fn permanent_outbox_survives_restart() {
 fn ephemeral_outbox_is_lost_on_restart_and_after_12h() {
     let (mut kenji, mut lina, clock) = pair();
     let lina_id = lina.id.public();
-    kenji.queue(&lina_id, MessageMode::Ephemeral, "un");
+    kenji.queue(&lina_id, MessageMode::Ephemeral(Lifetime::DEFAULT), "un");
     clock.advance(s(12 * 3600));
     let mut link = Link::open(&mut kenji, &mut lina);
     link.settle(&mut [&mut kenji, &mut lina]);
@@ -735,7 +745,7 @@ fn ephemeral_outbox_is_lost_on_restart_and_after_12h() {
     drop(link);
 
     // Setting the clock back does not extend it either.
-    kenji.queue(&lina_id, MessageMode::Ephemeral, "deux");
+    kenji.queue(&lina_id, MessageMode::Ephemeral(Lifetime::DEFAULT), "deux");
     clock.shift_wall(-3_600_000);
     clock.advance(s(12 * 3600));
     let mut link = Link::open(&mut kenji, &mut lina);
@@ -743,7 +753,7 @@ fn ephemeral_outbox_is_lost_on_restart_and_after_12h() {
     assert!(link.texts(1).is_empty());
     drop(link);
 
-    kenji.queue(&lina_id, MessageMode::Ephemeral, "trois");
+    kenji.queue(&lina_id, MessageMode::Ephemeral(Lifetime::DEFAULT), "trois");
     let kenji = kenji.restart();
     assert!(kenji.outbox.is_empty(&kenji.store, &lina_id).unwrap());
 }
@@ -757,7 +767,11 @@ fn flood_closes_the_session() {
     link.settle(&mut [&mut kenji, &mut lina]);
     for i in 0..=RATE_LIMIT {
         assert_eq!(link.closed(1), None, "message {i}");
-        let message = kenji.message(&lina.id.public(), MessageMode::Ephemeral, "x");
+        let message = kenji.message(
+            &lina.id.public(),
+            MessageMode::Ephemeral(Lifetime::DEFAULT),
+            "x",
+        );
         let mls = group
             .seal(&kenji.id, &encode_payload(&DmPayload::Message(message)))
             .unwrap();
@@ -782,7 +796,11 @@ fn a_long_queue_is_paced_below_the_flood_limit() {
     let (mut kenji, mut lina, clock) = pair();
     let lina_id = lina.id.public();
     for i in 0..70 {
-        kenji.queue(&lina_id, MessageMode::Ephemeral, &format!("m{i}"));
+        kenji.queue(
+            &lina_id,
+            MessageMode::Ephemeral(Lifetime::DEFAULT),
+            &format!("m{i}"),
+        );
     }
     let mut link = Link::open(&mut kenji, &mut lina);
     let people = &mut [&mut kenji, &mut lina];
@@ -812,8 +830,16 @@ fn key_renewal_during_a_session_converges() {
     clock.advance(s(6 * 3600));
     // Both are due at once. Messages keep flowing, also while frames cross.
     for i in 0..30 {
-        kenji.queue(&lina_id, MessageMode::Ephemeral, &format!("k{i}"));
-        lina.queue(&kenji_id, MessageMode::Ephemeral, &format!("l{i}"));
+        kenji.queue(
+            &lina_id,
+            MessageMode::Ephemeral(Lifetime::DEFAULT),
+            &format!("k{i}"),
+        );
+        lina.queue(
+            &kenji_id,
+            MessageMode::Ephemeral(Lifetime::DEFAULT),
+            &format!("l{i}"),
+        );
         clock.advance(s(1));
         for side in 0..2 {
             let people = [&mut kenji, &mut lina];
@@ -927,7 +953,7 @@ fn diverged_group_is_recreated_and_the_room_is_unchanged() {
     kenji.store.update(|txn| other.save(txn)).unwrap();
     drop(other);
     kenji.queue(&lina_id, MessageMode::Permanent, "un");
-    lina.queue(&kenji_id, MessageMode::Ephemeral, "deux");
+    lina.queue(&kenji_id, MessageMode::Ephemeral(Lifetime::DEFAULT), "deux");
     let mut link = Link::open(&mut kenji, &mut lina);
     link.settle(&mut [&mut kenji, &mut lina]);
     assert!(link.recreated(0) && link.recreated(1));
@@ -1044,7 +1070,7 @@ fn an_open_session_cannot_undo_a_new_exchange() {
             .group_id()
     };
     let expected = new(&kenji);
-    kenji.queue(&lina_id, MessageMode::Ephemeral, "un");
+    kenji.queue(&lina_id, MessageMode::Ephemeral(Lifetime::DEFAULT), "un");
     assert!(matches!(
         old.flush(&mut kenji.env()),
         Err(SessionError::ContactGone)
@@ -1163,7 +1189,10 @@ fn a_contact_committing_too_often_is_cut() {
 fn outbox_is_empty_right_after_the_last_acknowledgement() {
     let (mut kenji, lina, _) = pair();
     let lina_id = lina.id.public();
-    for mode in [MessageMode::Ephemeral, MessageMode::Permanent] {
+    for mode in [
+        MessageMode::Ephemeral(Lifetime::DEFAULT),
+        MessageMode::Permanent,
+    ] {
         let key = kenji.queue(&lina_id, mode, "un");
         assert!(!kenji.outbox.is_empty(&kenji.store, &lina_id).unwrap());
         assert!(

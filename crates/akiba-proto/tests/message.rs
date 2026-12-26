@@ -1,7 +1,7 @@
 use akiba_proto::identity::Identity;
 use akiba_proto::message::{
-    Body, MAX_TEXT_BYTES, MessageError, MessageId, MessageKey, MessageMode, RoomId, SignedMessage,
-    Timestamp,
+    Body, Lifetime, MAX_TEXT_BYTES, MessageError, MessageId, MessageKey, MessageMode, RoomId,
+    SignedMessage, Timestamp,
 };
 use akiba_proto::wire::{self, MAX_ENVELOPE_BYTES, WireError};
 use akiba_proto::{PROTOCOL_VERSION, SUPPORTED_VERSIONS};
@@ -22,12 +22,15 @@ fn text(mode: MessageMode, s: &str) -> Result<SignedMessage, MessageError> {
 
 #[test]
 fn default_mode_is_ephemeral() {
-    assert_eq!(MessageMode::default(), MessageMode::Ephemeral);
+    assert_eq!(
+        MessageMode::default(),
+        MessageMode::Ephemeral(Lifetime::DEFAULT)
+    );
 }
 
 #[test]
 fn signed_message_verifies() {
-    let m = text(MessageMode::Ephemeral, "hello").unwrap();
+    let m = text(MessageMode::Ephemeral(Lifetime::DEFAULT), "hello").unwrap();
     assert!(m.verify().is_ok());
     assert_eq!(m.message.author, kenji().public());
     assert_eq!(m.message.version, PROTOCOL_VERSION);
@@ -36,20 +39,20 @@ fn signed_message_verifies() {
 #[test]
 fn text_limit_counts_utf8_bytes() {
     assert_eq!(MAX_TEXT_BYTES, 4096);
-    assert!(text(MessageMode::Ephemeral, &"a".repeat(4096)).is_ok());
+    assert!(text(MessageMode::Ephemeral(Lifetime::DEFAULT), &"a".repeat(4096)).is_ok());
     assert!(matches!(
-        text(MessageMode::Ephemeral, &"a".repeat(4097)),
+        text(MessageMode::Ephemeral(Lifetime::DEFAULT), &"a".repeat(4097)),
         Err(MessageError::BodyTooLarge)
     ));
     assert!(matches!(
-        text(MessageMode::Ephemeral, &"€".repeat(1366)),
+        text(MessageMode::Ephemeral(Lifetime::DEFAULT), &"€".repeat(1366)),
         Err(MessageError::BodyTooLarge)
     ));
 }
 
 #[test]
 fn relay_cannot_alter_signed_fields() {
-    let m = text(MessageMode::Ephemeral, "hi").unwrap();
+    let m = text(MessageMode::Ephemeral(Lifetime::DEFAULT), "hi").unwrap();
     let mut f = m.clone();
     f.message.mode = MessageMode::Permanent;
     assert!(matches!(f.verify(), Err(MessageError::BadSignature)));
@@ -87,17 +90,17 @@ fn wire_roundtrip_and_limits() {
 
 #[test]
 fn unknown_version_is_rejected_on_decode() {
-    let mut m = text(MessageMode::Ephemeral, "hi").unwrap();
-    m.message.version = 4;
+    let mut m = text(MessageMode::Ephemeral(Lifetime::DEFAULT), "hi").unwrap();
+    m.message.version = 5;
     assert!(matches!(
         wire::decode(&wire::encode(&m)),
-        Err(WireError::UnsupportedVersion(4))
+        Err(WireError::UnsupportedVersion(5))
     ));
 }
 
 #[test]
 fn debug_hides_message_text() {
-    let m = text(MessageMode::Ephemeral, "secret-text-42").unwrap();
+    let m = text(MessageMode::Ephemeral(Lifetime::DEFAULT), "secret-text-42").unwrap();
     assert!(!format!("{m:?}").contains("secret-text-42"));
 }
 
@@ -115,8 +118,8 @@ fn supported_versions_contain_the_written_version() {
 
 #[test]
 fn peek_version_reads_the_leading_varint() {
-    let m = text(MessageMode::Ephemeral, "hi").unwrap();
-    assert_eq!(wire::peek_version(&wire::encode(&m)), Ok(3));
+    let m = text(MessageMode::Ephemeral(Lifetime::DEFAULT), "hi").unwrap();
+    assert_eq!(wire::peek_version(&wire::encode(&m)), Ok(4));
     assert_eq!(wire::peek_version(&[0x02, 0xFF]), Ok(2));
     assert_eq!(wire::peek_version(&[]), Err(WireError::Malformed));
     // Larger than u16::MAX.
@@ -128,14 +131,14 @@ fn peek_version_reads_the_leading_varint() {
 
 #[test]
 fn future_version_is_refused_before_full_parse() {
-    let mut bytes = vec![0x04];
+    let mut bytes = vec![0x05];
     bytes.extend([0xFF; 40]);
-    assert_eq!(wire::decode(&bytes), Err(WireError::UnsupportedVersion(4)));
+    assert_eq!(wire::decode(&bytes), Err(WireError::UnsupportedVersion(5)));
 }
 
 #[test]
 fn verify_refuses_versions_outside_the_range() {
-    let mut m = text(MessageMode::Ephemeral, "hi").unwrap();
+    let mut m = text(MessageMode::Ephemeral(Lifetime::DEFAULT), "hi").unwrap();
     m.message.version = *SUPPORTED_VERSIONS.end() + 1;
     assert_eq!(
         m.verify(),
@@ -147,7 +150,9 @@ fn verify_refuses_versions_outside_the_range() {
 
 #[test]
 fn content_hash_changes_with_every_signed_field() {
-    let base = text(MessageMode::Ephemeral, "x").unwrap().message;
+    let base = text(MessageMode::Ephemeral(Lifetime::DEFAULT), "x")
+        .unwrap()
+        .message;
     let h = base.content_hash();
     assert_eq!(h, <[u8; 32]>::from(Sha256::digest(base.signing_bytes())));
 
@@ -167,13 +172,16 @@ fn content_hash_changes_with_every_signed_field() {
     m.mode = MessageMode::Permanent;
     assert_ne!(m.content_hash(), h);
     let mut m = base.clone();
+    m.mode = MessageMode::Ephemeral(Lifetime::H24);
+    assert_ne!(m.content_hash(), h);
+    let mut m = base.clone();
     m.body = Body::Action("x".into());
     assert_ne!(m.content_hash(), h);
 }
 
 #[test]
 fn message_key_is_author_and_id() {
-    let m = text(MessageMode::Ephemeral, "hi").unwrap();
+    let m = text(MessageMode::Ephemeral(Lifetime::DEFAULT), "hi").unwrap();
     assert_eq!(
         m.key(),
         MessageKey {

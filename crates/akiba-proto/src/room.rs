@@ -528,7 +528,12 @@ impl RoomState {
 
     /// Version, then the state. Does not check the state: see [`RoomState::decode`].
     pub fn encode(&self) -> Vec<u8> {
-        postcard::to_allocvec(&(PROTOCOL_VERSION, self)).expect("room state encoding cannot fail")
+        self.encode_in(PROTOCOL_VERSION)
+    }
+
+    /// The state as `version` encodes it: what a cert of that version hashes.
+    pub(crate) fn encode_in(&self, version: u16) -> Vec<u8> {
+        postcard::to_allocvec(&(version, self)).expect("room state encoding cannot fail")
     }
 
     /// Strict parse: bounded size, known version read first, no trailing bytes,

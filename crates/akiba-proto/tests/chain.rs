@@ -1,3 +1,4 @@
+use akiba_proto::PROTOCOL_VERSION;
 use akiba_proto::chain::{
     CertError, CertFields, CommitCert, JOIN_CERTS, JoinInfo, LeaveNote, MAX_CERT_BYTES,
     MAX_JOIN_INFO_BYTES, state_digest,
@@ -65,20 +66,61 @@ fn a_leave_note_is_bound_to_its_room_epoch_and_leaver() {
     assert_eq!(CommitCert::decode(&bytes), Ok(c));
 }
 
+/// A departure cert kept on disk from before version 4 is still replayed:
+/// its note, signed under the version of then, still verifies.
+#[test]
+fn a_leave_note_of_an_earlier_version_still_verifies() {
+    let lina = Identity::from_secret_bytes(&[2u8; 32]);
+    let signed_in = |version: u16| {
+        let bytes =
+            postcard::to_allocvec(&(version, ROOM, 7u64, lina.public().to_bytes())).unwrap();
+        LeaveNote(lina.sign(b"akiba/room/leave/v1", &bytes))
+    };
+    assert_eq!(
+        signed_in(akiba_proto::PROTOCOL_VERSION),
+        LeaveNote::sign(&lina, ROOM, 7)
+    );
+    for version in [2, 3, 4] {
+        assert!(
+            signed_in(version).verify(&lina.public(), ROOM, 7),
+            "v{version}"
+        );
+        assert!(
+            !signed_in(version).verify(&lina.public(), ROOM, 8),
+            "v{version}"
+        );
+    }
+    for version in [1, 5] {
+        assert!(
+            !signed_in(version).verify(&lina.public(), ROOM, 7),
+            "v{version}"
+        );
+    }
+}
+
 #[test]
 fn the_state_digest_follows_every_field_of_the_state() {
     let name = RoomName::parse("tea").unwrap();
     let a = RoomState::create(name.clone(), kenji().public(), Timestamp(1));
     let mut b = a.clone();
-    assert_eq!(state_digest(&a), state_digest(&b));
+    assert_eq!(
+        state_digest(PROTOCOL_VERSION, &a),
+        state_digest(PROTOCOL_VERSION, &b)
+    );
     b.rev += 1;
-    assert_ne!(state_digest(&a), state_digest(&b));
+    assert_ne!(
+        state_digest(PROTOCOL_VERSION, &a),
+        state_digest(PROTOCOL_VERSION, &b)
+    );
     let c = RoomState::create(
         name,
         Identity::from_secret_bytes(&[2u8; 32]).public(),
         Timestamp(1),
     );
-    assert_ne!(state_digest(&a), state_digest(&c));
+    assert_ne!(
+        state_digest(PROTOCOL_VERSION, &a),
+        state_digest(PROTOCOL_VERSION, &c)
+    );
 }
 
 #[test]

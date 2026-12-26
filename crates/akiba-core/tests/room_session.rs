@@ -18,7 +18,7 @@ use akiba_mls::room::RoomGroup;
 use akiba_proto::chain::{CertFields, CommitCert, LeaveNote};
 use akiba_proto::identity::{Identity, Nick, PublicIdentity};
 use akiba_proto::message::{
-    Body, MessageId, MessageKey, MessageMode, RoomId, SignedMessage, Timestamp,
+    Body, Lifetime, MessageId, MessageKey, MessageMode, RoomId, SignedMessage, Timestamp,
 };
 use akiba_proto::room::{Rank, RoomName, RoomOp, Topic};
 use akiba_proto::room_link::{Parts, RoomBody};
@@ -544,7 +544,7 @@ impl Bench {
     fn assert_all_talk(&mut self, members: &[usize]) {
         for &from in members {
             let line = format!("{} at {:?}", self.nodes[from].nick, self.clock.mono());
-            self.say(from, MessageMode::Ephemeral, &line);
+            self.say(from, MessageMode::Ephemeral(Lifetime::DEFAULT), &line);
             // Within the pace of a link.
             self.pass(secs(11));
             for &to in members.iter().filter(|to| **to != from) {
@@ -568,7 +568,7 @@ fn four_members_see_each_others_messages() {
     for &i in &all {
         let text = format!("hello from {}", bench.nodes[i].nick);
         let mode = if i % 2 == 0 {
-            MessageMode::Ephemeral
+            MessageMode::Ephemeral(Lifetime::DEFAULT)
         } else {
             MessageMode::Permanent
         };
@@ -879,7 +879,7 @@ fn a_member_who_leaves_is_committed_by_another() {
     assert!(matches!(
         bench.try_call(sam, |hub, env| hub.send(
             env,
-            MessageMode::Ephemeral,
+            MessageMode::Ephemeral(Lifetime::DEFAULT),
             Body::Text("still there?".into())
         )),
         Err(RoomError::NotMember)
@@ -1063,7 +1063,7 @@ fn a_departure_with_a_bad_note_blocks_nobody() {
     let note = LeaveNote::sign(&node.id, RoomId([7; 32]), epoch);
     let proposal = request.proposal;
     bench.inject(mallory, 0, RoomBody::Leave { proposal, note });
-    bench.say(0, MessageMode::Ephemeral, "still here");
+    bench.say(0, MessageMode::Ephemeral(Lifetime::DEFAULT), "still here");
     bench.deliver();
     assert_eq!(bench.heard(1), ["still here"]);
 }
@@ -1368,7 +1368,11 @@ fn a_message_sent_while_leaving_is_still_delivered() {
     let mut bench = Bench::with(&["lina", "sam"]);
     let (lina, sam) = (1, 2);
     bench.call(sam, |hub, env| hub.leave(env));
-    bench.say(lina, MessageMode::Ephemeral, "before you go");
+    bench.say(
+        lina,
+        MessageMode::Ephemeral(Lifetime::DEFAULT),
+        "before you go",
+    );
     bench.deliver();
     assert_eq!(bench.room(sam).status, RoomStatus::Leaving);
     assert_eq!(bench.heard(sam), ["before you go"]);
@@ -1484,7 +1488,11 @@ fn a_new_message_goes_on_to_the_other_neighbours_only() {
     bench.cut(kenji, noor);
     bench.cut(kenji, sam);
     let start = bench.sent.len();
-    let key = bench.say(kenji, MessageMode::Ephemeral, "tea at five");
+    let key = bench.say(
+        kenji,
+        MessageMode::Ephemeral(Lifetime::DEFAULT),
+        "tea at five",
+    );
     bench.deliver();
     for to in [lina, noor, sam] {
         assert!(
@@ -1529,7 +1537,7 @@ fn a_new_message_goes_on_to_the_other_neighbours_only() {
     let message = bench.signed(
         mallory,
         bench.clock.wall(),
-        MessageMode::Ephemeral,
+        MessageMode::Ephemeral(Lifetime::DEFAULT),
         "through kenji",
     );
     let live = bench.live(mallory, &message);
@@ -1571,7 +1579,11 @@ fn a_false_live_sent_first_does_not_block_the_real_one() {
     let (kenji, lina) = (0, 1);
     bench.cut(kenji, lina);
     let first = bench.say(lina, MessageMode::Permanent, "the real one");
-    let second = bench.say(lina, MessageMode::Ephemeral, "the second");
+    let second = bench.say(
+        lina,
+        MessageMode::Ephemeral(Lifetime::DEFAULT),
+        "the second",
+    );
 
     // Before them, mallory sends bytes that cannot be read under the key of
     // the first...
@@ -1588,7 +1600,7 @@ fn a_false_live_sent_first_does_not_block_the_real_one() {
     let own = bench.signed(
         mallory,
         bench.clock.wall(),
-        MessageMode::Ephemeral,
+        MessageMode::Ephemeral(Lifetime::DEFAULT),
         "not the second",
     );
     let fake = bench.live_as(mallory, second, &own);
@@ -1606,6 +1618,58 @@ fn a_false_live_sent_first_does_not_block_the_real_one() {
     assert!(bench.heard_once(kenji, "not the second"));
 }
 
+/// On the live path a relay cannot change a message: it carries the bytes the
+/// author sealed, and one it seals again has a sender other than the author,
+/// so it is dropped. What this shows is that the copy with another lifetime
+/// is neither shown nor relayed nor stored, and that the real one still passes.
+/// That the signature itself breaks on the way is shown on the catch-up path,
+/// where a relay hands over a `SignedMessage`
+/// (`a_lifetime_changed_in_catch_up_is_refused_and_the_real_one_passes` in
+/// `catch_up.rs`); the case of public rooms, signed without MLS, comes in part B.
+#[test]
+fn a_relayed_message_with_another_lifetime_is_refused_and_the_real_one_passes() {
+    let mut bench = Bench::with(&["lina"]);
+    let (kenji, lina) = (0, 1);
+    let sam = bench.add_raw(kenji, "sam");
+    let mika = bench.add_raw(kenji, "mika");
+    // sam writes for an hour; mika, a member on the way, makes it last a day
+    // and seals it again, as the bytes sam sealed cannot be changed.
+    let real = bench.signed(
+        sam,
+        bench.clock.wall(),
+        MessageMode::Ephemeral(Lifetime::H1),
+        "for an hour",
+    );
+    let mut longer = real.clone();
+    longer.message.mode = MessageMode::Ephemeral(Lifetime::H24);
+    assert!(longer.verify().is_err());
+    let forged = bench.live(mika, &longer);
+    bench.inject(mika, kenji, forged);
+    bench.deliver();
+    assert!(!bench.heard_once(kenji, "for an hour"));
+    assert!(!bench.heard_once(lina, "for an hour"));
+    assert_eq!(bench.lives(kenji, lina, &real.key()), 0, "not relayed");
+    assert!(bench.nodes[kenji].ephemeral.get(&real.key()).is_none());
+
+    // The real one, from another neighbour, passes and keeps its hour.
+    let live = bench.live(sam, &real);
+    bench.inject(sam, kenji, live);
+    bench.deliver();
+    assert!(bench.heard_once(kenji, "for an hour"));
+    assert!(bench.heard_once(lina, "for an hour"));
+    for i in [kenji, lina] {
+        let kept = bench.nodes[i].ephemeral.get(&real.key()).unwrap();
+        assert_eq!(kept.message.mode, MessageMode::Ephemeral(Lifetime::H1));
+        assert_eq!(
+            bench.nodes[i].ephemeral.remaining(&real.key()),
+            Some(secs(3600))
+        );
+    }
+    assert_eq!(bench.hung_up(kenji, sam), None);
+    bench.pass(secs(3600));
+    assert!(bench.nodes[kenji].ephemeral.get(&real.key()).is_none());
+}
+
 #[test]
 fn a_key_that_does_not_match_the_message_cuts_the_link() {
     let mut bench = Bench::with(&["lina"]);
@@ -1617,7 +1681,7 @@ fn a_key_that_does_not_match_the_message_cuts_the_link() {
         let message = bench.signed(
             mallory,
             bench.clock.wall(),
-            MessageMode::Ephemeral,
+            MessageMode::Ephemeral(Lifetime::DEFAULT),
             &format!("named wrong {n}"),
         );
         let named = message.key();
@@ -1654,7 +1718,7 @@ fn a_message_with_a_false_signature_cuts_the_link() {
     let message = bench.signed(
         mallory,
         bench.clock.wall(),
-        MessageMode::Ephemeral,
+        MessageMode::Ephemeral(Lifetime::DEFAULT),
         "signed by another",
     );
     let other = Identity::generate();
@@ -1733,7 +1797,11 @@ fn nothing_is_relayed_to_a_former_member_link() {
     bench.settle();
     assert!(!bench.is_in(lina, orin));
     assert!(bench.links.contains(&pair(lina, orin)), "still linked");
-    let key = bench.say(kenji, MessageMode::Ephemeral, "after the kick");
+    let key = bench.say(
+        kenji,
+        MessageMode::Ephemeral(Lifetime::DEFAULT),
+        "after the kick",
+    );
     bench.deliver();
     assert!(bench.heard_once(lina, "after the kick"));
     assert_eq!(bench.lives(lina, orin, &key), 0);
@@ -1750,7 +1818,7 @@ fn an_author_past_its_limit_is_stored_but_not_relayed() {
         let message = bench.signed(
             mallory,
             bench.clock.wall(),
-            MessageMode::Ephemeral,
+            MessageMode::Ephemeral(Lifetime::DEFAULT),
             &format!("line {n}"),
         );
         keys.push(message.key());
@@ -1765,7 +1833,12 @@ fn an_author_past_its_limit_is_stored_but_not_relayed() {
     assert_eq!(relayed[30], 0);
     // The next period, relayed again.
     bench.clock.advance(secs(10));
-    let message = bench.signed(mallory, bench.clock.wall(), MessageMode::Ephemeral, "later");
+    let message = bench.signed(
+        mallory,
+        bench.clock.wall(),
+        MessageMode::Ephemeral(Lifetime::DEFAULT),
+        "later",
+    );
     let live = bench.live(mallory, &message);
     bench.inject(mallory, kenji, live);
     assert_eq!(bench.lives(kenji, lina, &message.key()), 1);
@@ -1779,7 +1852,7 @@ fn a_link_past_300_messages_in_10s_is_cut() {
         let message = bench.signed(
             mallory,
             bench.clock.wall(),
-            MessageMode::Ephemeral,
+            MessageMode::Ephemeral(Lifetime::DEFAULT),
             &format!("{n}"),
         );
         let live = bench.live(mallory, &message);
@@ -1800,7 +1873,11 @@ fn a_message_opened_late_is_relayed_when_opened() {
     bench.call(kenji, |hub, env| hub.request(env, topic("later"), None));
     bench.settle();
     bench.cut(kenji, sam);
-    let key = bench.say(sam, MessageMode::Ephemeral, "from the next epoch");
+    let key = bench.say(
+        sam,
+        MessageMode::Ephemeral(Lifetime::DEFAULT),
+        "from the next epoch",
+    );
 
     // lina reads the message before the commit it was sealed after.
     bench.link(lina, noor);
@@ -1824,7 +1901,12 @@ fn a_message_from_before_a_newcomer_came_is_not_relayed_to_it() {
     bench.cut(noor, mallory);
     // A message dated before noor came, sealed now: as one written alone and
     // sent once the author is back.
-    let message = bench.signed(mallory, before, MessageMode::Ephemeral, "old news");
+    let message = bench.signed(
+        mallory,
+        before,
+        MessageMode::Ephemeral(Lifetime::DEFAULT),
+        "old news",
+    );
     let live = bench.live(mallory, &message);
     bench.inject(mallory, lina, live);
     bench.deliver();

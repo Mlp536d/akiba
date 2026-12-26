@@ -13,7 +13,7 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::chain::{CommitCert, LeaveNote};
 use crate::deletion::SignedDeletion;
 use crate::identity::PublicIdentity;
-use crate::message::{MessageKey, MessageMode, SignedMessage, Timestamp, sig_bytes};
+use crate::message::{Lifetime, MessageKey, MessageMode, SignedMessage, Timestamp, sig_bytes};
 use crate::room::RoomState;
 use crate::wire::{WireError, peek_version};
 use crate::{PROTOCOL_VERSION, SESSION_VERSIONS};
@@ -75,15 +75,16 @@ impl Bucket {
     /// The period of a message of `mode` dated `at`.
     pub fn of(mode: MessageMode, at: Timestamp) -> Bucket {
         match mode {
-            MessageMode::Ephemeral => Bucket::Hour(at.0 / HOUR_MS),
+            MessageMode::Ephemeral(_) => Bucket::Hour(at.0 / HOUR_MS),
             MessageMode::Permanent => Bucket::Day(at.0 / DAY_MS),
         }
     }
 
-    /// The mode of the messages counted in it.
+    /// The mode of the messages counted in it: ephemeral ones of any
+    /// lifetime are counted by the hour, so the one given here says nothing.
     pub fn mode(&self) -> MessageMode {
         match self {
-            Bucket::Hour(_) => MessageMode::Ephemeral,
+            Bucket::Hour(_) => MessageMode::Ephemeral(Lifetime::DEFAULT),
             Bucket::Day(_) => MessageMode::Permanent,
         }
     }

@@ -6,15 +6,12 @@ use std::collections::HashMap;
 use akiba_core::events::{ContactView, MessageState, MessageView, RoomView};
 use akiba_core::rooms::RoomStatus;
 use akiba_proto::identity::{Nick, PublicIdentity};
-use akiba_proto::message::{Body, MessageKey, MessageMode, RoomId, Timestamp};
+use akiba_proto::message::{Body, Lifetime, MessageKey, MessageMode, RoomId, Timestamp};
 use akiba_proto::room::{OpRecord, Role};
 use slint::SharedString;
 use time::{OffsetDateTime, UtcOffset};
 
 use crate::{ContactRow, MessageRow};
-
-/// Life of an ephemeral message, in minutes.
-const EPHEMERAL_MINUTES: u64 = 12 * 60;
 
 /// A conversation on screen: a contact's or a room's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -388,7 +385,9 @@ impl Conversations {
                     MessageRow {
                         day,
                         left: match message.mode {
-                            MessageMode::Ephemeral => time_left(message.sent_at, now),
+                            MessageMode::Ephemeral(lifetime) => {
+                                time_left(message.sent_at, lifetime, now)
+                            }
                             MessageMode::Permanent => SharedString::default(),
                         },
                         permanent: message.mode == MessageMode::Permanent,
@@ -445,9 +444,9 @@ fn with_key(contact: &ContactView) -> String {
 }
 
 /// `11h59`
-fn time_left(sent_at: Timestamp, now: Timestamp) -> SharedString {
+fn time_left(sent_at: Timestamp, lifetime: Lifetime, now: Timestamp) -> SharedString {
     let passed = now.0.saturating_sub(sent_at.0).div_ceil(60_000);
-    let left = EPHEMERAL_MINUTES.saturating_sub(passed);
+    let left = (lifetime.duration().as_secs() / 60).saturating_sub(passed);
     slint::format!("{}h{:02}", left / 60, left % 60)
 }
 

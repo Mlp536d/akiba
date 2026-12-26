@@ -50,12 +50,14 @@ pub enum CertError {
     BadSignature,
 }
 
-/// SHA-256("akiba/room/state/v1" || encoded state): what a cert says the
-/// room state is after its commit.
-pub fn state_digest(state: &RoomState) -> [u8; 32] {
+/// SHA-256("akiba/room/state/v1" || state encoded in `version`): what a cert
+/// of `version` says the room state is after its commit. A new cert uses
+/// [`PROTOCOL_VERSION`]; one received or kept is checked by
+/// [`CommitCert::names_state`], under its own version.
+pub fn state_digest(version: u16, state: &RoomState) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(STATE_DOMAIN);
-    hasher.update(state.encode());
+    hasher.update(state.encode_in(version));
     hasher.finalize().into()
 }
 
@@ -69,22 +71,25 @@ impl LeaveNote {
     pub fn sign(by: &Identity, room: RoomId, epoch: u64) -> LeaveNote {
         LeaveNote(by.sign(
             LEAVE_DOMAIN,
-            &Self::signing_bytes(room, epoch, &by.public()),
+            &Self::signing_bytes(PROTOCOL_VERSION, room, epoch, &by.public()),
         ))
     }
 
-    /// Signed by `who`, to leave `room` in `epoch`.
+    /// Signed by `who`, to leave `room` in `epoch`, under any version a cert
+    /// may have: a cert kept from an earlier version is still replayed.
     pub fn verify(&self, who: &PublicIdentity, room: RoomId, epoch: u64) -> bool {
-        who.verify(
-            LEAVE_DOMAIN,
-            &Self::signing_bytes(room, epoch, who),
-            &self.0,
-        )
-        .is_ok()
+        CHAIN_VERSIONS.rev().any(|version| {
+            who.verify(
+                LEAVE_DOMAIN,
+                &Self::signing_bytes(version, room, epoch, who),
+                &self.0,
+            )
+            .is_ok()
+        })
     }
 
-    fn signing_bytes(room: RoomId, epoch: u64, who: &PublicIdentity) -> Vec<u8> {
-        postcard::to_allocvec(&(PROTOCOL_VERSION, room, epoch, who.to_bytes()))
+    fn signing_bytes(version: u16, room: RoomId, epoch: u64, who: &PublicIdentity) -> Vec<u8> {
+        postcard::to_allocvec(&(version, room, epoch, who.to_bytes()))
             .expect("tuple encoding cannot fail")
     }
 }
@@ -140,8 +145,14 @@ impl CommitCert {
     }
 
     pub fn sign(by: &Identity, fields: CertFields) -> CommitCert {
+        Self::sign_as(PROTOCOL_VERSION, by, fields)
+    }
+
+    /// A cert as `version` signed it: one kept from an earlier version, for
+    /// tests. Its `state` must be [`state_digest`] in that version.
+    pub fn sign_as(version: u16, by: &Identity, fields: CertFields) -> CommitCert {
         let mut cert = CommitCert {
-            version: PROTOCOL_VERSION,
+            version,
             room: fields.room,
             epoch: fields.epoch,
             parent: fields.parent,
@@ -156,6 +167,13 @@ impl CommitCert {
         };
         cert.signature = by.sign(CERT_DOMAIN, &cert.signing_bytes());
         cert
+    }
+
+    /// Whether this cert says `state` is the room's after its commit: its
+    /// digest taken under the version signed with the cert, one this build
+    /// reads. A cert kept from an earlier version stays checkable.
+    pub fn names_state(&self, state: &RoomState) -> bool {
+        CHAIN_VERSIONS.contains(&self.version) && self.state == state_digest(self.version, state)
     }
 
     /// Postcard of every field but the signature.

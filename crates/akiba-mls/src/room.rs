@@ -10,6 +10,7 @@
 
 use std::fmt;
 
+use akiba_proto::PROTOCOL_VERSION;
 use akiba_proto::chain::{CertFields, CommitCert, LeaveNote, state_digest};
 use akiba_proto::identity::{Identity, PublicIdentity};
 use akiba_proto::message::{RoomId, Timestamp};
@@ -272,7 +273,7 @@ impl IncomingRoomCommit {
         let fits = cert.verify().is_ok()
             && leave
             && cert.room == room
-            && cert.state == state_digest(&self.state)
+            && cert.names_state(&self.state)
             && cert.epoch == self.epoch
             && cert.parent == *parent
             && cert.hash == self.hash
@@ -655,9 +656,10 @@ impl RoomGroup {
             let hash = sha256(&bytes);
             let staged = g.group.pending_commit().ok_or(MlsError::NoPendingCommit)?;
             let context = context_hash_of(staged.group_context());
-            let state = state_digest(&room_checks::check_context(
-                staged.group_context().extensions(),
-            )?);
+            let state = state_digest(
+                PROTOCOL_VERSION,
+                &room_checks::check_context(staged.group_context().extensions())?,
+            );
             Ok(OwnRoomCommit {
                 epoch,
                 bytes,
@@ -1136,7 +1138,7 @@ impl RoomGroup {
                 hash,
                 welcome: None,
                 context: room.context_hash(),
-                state: state_digest(&room.state),
+                state: state_digest(PROTOCOL_VERSION, &room.state),
                 leave: None,
                 external: true,
                 rank: Rank::Member,

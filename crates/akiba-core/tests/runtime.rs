@@ -21,7 +21,9 @@ use akiba_messages::clock::{Clock, ManualClock};
 use akiba_messages::permanent::{PermanentLog, Quota};
 use akiba_mls::dm::DmGroup;
 use akiba_proto::identity::{Identity, Nick, PublicIdentity};
-use akiba_proto::message::{Body, MessageKey, MessageMode, RoomId, SignedMessage, Timestamp};
+use akiba_proto::message::{
+    Body, Lifetime, MessageKey, MessageMode, RoomId, SignedMessage, Timestamp,
+};
 use akiba_proto::phrase::{AbortReason, PhraseMsg};
 use akiba_proto::session::{SessionBody, SessionFrame, decode_frame, encode_frame};
 use akiba_store::kdf::KdfParams;
@@ -345,7 +347,11 @@ async fn two_people_become_contacts_by_phrase_without_lobby() {
 
 async fn one_message_each_way<T: Transport + Clone>(kenji: &mut Node<T>, lina: &mut Node<T>) {
     let hello = kenji
-        .say(lina.me(), MessageMode::Ephemeral, "hello lina")
+        .say(
+            lina.me(),
+            MessageMode::Ephemeral(Lifetime::DEFAULT),
+            "hello lina",
+        )
         .await;
     let got = lina.message("hello lina").await;
     assert_eq!(got.key, hello);
@@ -373,7 +379,9 @@ async fn ephemeral_and_permanent_messages_reach_the_contact() {
 async fn permanent_survives_restart_ephemeral_does_not_and_never_hits_disk() {
     let (_net, mut kenji, mut lina) = friends().await;
     let (eph, perm) = ("ephemeral-marker-7319", "permanent-marker-7319");
-    let key = kenji.say(lina.me(), MessageMode::Ephemeral, eph).await;
+    let key = kenji
+        .say(lina.me(), MessageMode::Ephemeral(Lifetime::DEFAULT), eph)
+        .await;
     kenji.delivered(key).await;
     let key = kenji.say(lina.me(), MessageMode::Permanent, perm).await;
     kenji.delivered(key).await;
@@ -408,7 +416,11 @@ async fn purge_timer_expires_ephemeral_after_12h() {
     let mut lina = Home::new(net.transport(), "lina").start(clock.clone());
     befriend(&mut kenji, &mut lina).await;
     let key = kenji
-        .say(lina.me(), MessageMode::Ephemeral, "for a while")
+        .say(
+            lina.me(),
+            MessageMode::Ephemeral(Lifetime::DEFAULT),
+            "for a while",
+        )
         .await;
     kenji.delivered(key).await;
     lina.message("for a while").await;
@@ -428,7 +440,11 @@ async fn message_to_offline_contact_is_delivered_when_both_are_online() {
     let lina = lina.quit().await;
     kenji.online(lina_id, false).await;
     let eph = kenji
-        .say(lina_id, MessageMode::Ephemeral, "are you there")
+        .say(
+            lina_id,
+            MessageMode::Ephemeral(Lifetime::DEFAULT),
+            "are you there",
+        )
         .await;
     let perm = kenji
         .say(lina_id, MessageMode::Permanent, "read later")
@@ -869,7 +885,7 @@ async fn a_removed_contact_is_cut_off() {
     kenji
         .send(Command::Send {
             to: Target::Contact(lina.me()),
-            mode: MessageMode::Ephemeral,
+            mode: MessageMode::Ephemeral(Lifetime::DEFAULT),
             body: Body::Text("nobody".into()),
         })
         .await;
@@ -885,7 +901,7 @@ async fn what_waits_for_a_removed_contact_leaves_once_they_are_back() {
     let mut waiting = Vec::new();
     for (mode, text) in [
         (MessageMode::Permanent, "kept"),
-        (MessageMode::Ephemeral, "brief"),
+        (MessageMode::Ephemeral(Lifetime::DEFAULT), "brief"),
     ] {
         waiting.push((kenji.say(lina_id, mode, text).await, text));
     }
@@ -930,13 +946,23 @@ async fn messages_lost_to_a_wrong_clock_are_told_once_to_both() {
         node.seen.clear();
     }
     let refused = |key| move |e: &Event| matches!(e, Event::Refused(k) if *k == key).then_some(());
-    let lost = lina.say(kenji.me(), MessageMode::Ephemeral, "lost").await;
+    let lost = lina
+        .say(
+            kenji.me(),
+            MessageMode::Ephemeral(Lifetime::DEFAULT),
+            "lost",
+        )
+        .await;
     lina.wait("refused", refused(lost)).await;
     let differs = |name| UserError::ClockDiffers { name: nick(name) };
     assert_eq!(kenji.error().await, differs("lina"));
     assert_eq!(lina.error().await, differs("kenji"));
     let lost = lina
-        .say(kenji.me(), MessageMode::Ephemeral, "lost too")
+        .say(
+            kenji.me(),
+            MessageMode::Ephemeral(Lifetime::DEFAULT),
+            "lost too",
+        )
         .await;
     lina.wait("refused", refused(lost)).await;
     // Not said again, and the session does not close and open for these messages.
@@ -1028,7 +1054,9 @@ async fn a_contact_comes_with_the_room_of_its_messages() {
         .send(Command::RenameContact(lina.me(), nick("lina2")))
         .await;
     let room = kenji.contacts(1).await[0].room;
-    let key = kenji.say(lina.me(), MessageMode::Ephemeral, "hi").await;
+    let key = kenji
+        .say(lina.me(), MessageMode::Ephemeral(Lifetime::DEFAULT), "hi")
+        .await;
     assert_eq!(key.author, kenji.me());
     assert_eq!(room, RoomId::direct(&kenji.me(), &lina.me()));
 }
@@ -1374,7 +1402,11 @@ async fn a_contact_that_stops_answering_is_called_again() {
     let start = Instant::now();
     let mut service = transport.launch(&noor.onion, Some(&[seen.reach])).unwrap();
     kenji
-        .say(noor.id.public(), MessageMode::Ephemeral, "anyone?")
+        .say(
+            noor.id.public(),
+            MessageMode::Ephemeral(Lifetime::DEFAULT),
+            "anyone?",
+        )
         .await;
     kenji.online(noor.id.public(), false).await;
     assert!((s(85)..s(100)).contains(&start.elapsed()));
@@ -1967,7 +1999,13 @@ async fn ephemeral_messages_still_pass_when_the_quota_is_full() {
     let room = RoomId::direct(&kenji.me(), &lina.me());
     kenji.say(lina.me(), MessageMode::Permanent, "text-2").await;
     kenji.full(room, true).await;
-    let brief = kenji.say(lina.me(), MessageMode::Ephemeral, "brief").await;
+    let brief = kenji
+        .say(
+            lina.me(),
+            MessageMode::Ephemeral(Lifetime::DEFAULT),
+            "brief",
+        )
+        .await;
     lina.message("brief").await;
     kenji.delivered(brief).await;
     // And lina's own permanent messages still reach kenji.
@@ -2054,7 +2092,13 @@ async fn only_my_own_messages_can_be_deleted_here() {
     let theirs = lina.say(kenji.me(), MessageMode::Permanent, "lina's").await;
     kenji.message("lina's").await;
     lina.delivered(theirs).await;
-    let brief = kenji.say(lina.me(), MessageMode::Ephemeral, "brief").await;
+    let brief = kenji
+        .say(
+            lina.me(),
+            MessageMode::Ephemeral(Lifetime::DEFAULT),
+            "brief",
+        )
+        .await;
     for key in [theirs, brief] {
         kenji.send(Command::DeleteMessage { room, key }).await;
         assert_eq!(kenji.error().await, UserError::CannotDelete);
@@ -2088,7 +2132,13 @@ async fn older_messages_come_by_pages_of_200() {
 #[tokio::test(start_paused = true)]
 async fn removing_a_contact_forgets_its_ephemeral_messages() {
     let (_net, mut kenji, mut lina) = friends().await;
-    let key = lina.say(kenji.me(), MessageMode::Ephemeral, "brief").await;
+    let key = lina
+        .say(
+            kenji.me(),
+            MessageMode::Ephemeral(Lifetime::DEFAULT),
+            "brief",
+        )
+        .await;
     kenji.message("brief").await;
     lina.delivered(key).await;
     kenji

@@ -215,8 +215,8 @@ impl MainScreen {
         {
             let mode = &mut self.talk.chat(room).mode;
             *mode = match mode {
-                MessageMode::Ephemeral => MessageMode::Permanent,
-                MessageMode::Permanent => MessageMode::Ephemeral,
+                MessageMode::Ephemeral(_) => MessageMode::Permanent,
+                MessageMode::Permanent => MessageMode::default(),
             };
         }
     }
@@ -386,9 +386,10 @@ impl MainScreen {
             Talk::Room(room) if self.talk.room_writable(&room) => Target::Room(room),
             Talk::Room(_) => return Err("You are not in this room any more.".into()),
         };
-        let mode = match self.talk.ephemeral_only(&chat) {
-            true => MessageMode::Ephemeral,
-            false => self.talk.chat(chat).mode,
+        let chosen = self.talk.chat(chat).mode;
+        let mode = match chosen {
+            MessageMode::Permanent if self.talk.ephemeral_only(&chat) => MessageMode::default(),
+            mode => mode,
         };
         self.command([Command::Send { to, mode, body }]);
         Ok(())

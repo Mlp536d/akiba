@@ -945,7 +945,7 @@ impl DmSession {
             return Ok(());
         }
         let new = match message.message.mode {
-            MessageMode::Ephemeral => match env.ephemeral.insert(message.clone()) {
+            MessageMode::Ephemeral(_) => match env.ephemeral.insert(message.clone()) {
                 Ok(outcome) => outcome == InsertOutcome::Inserted,
                 // Dated too far ahead, expired, contradictory, or no room left.
                 Err(e) => {

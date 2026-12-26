@@ -6,7 +6,7 @@ use akiba_messages::permanent::{
 use akiba_proto::deletion::SignedDeletion;
 use akiba_proto::identity::Identity;
 use akiba_proto::message::{
-    Body, MessageId, MessageKey, MessageMode, RoomId, SignedMessage, Timestamp,
+    Body, Lifetime, MessageId, MessageKey, MessageMode, RoomId, SignedMessage, Timestamp,
 };
 use akiba_store::kdf::KdfParams;
 use akiba_store::record::{Table, pad};
@@ -57,7 +57,12 @@ fn refuses_ephemeral_and_forged_messages() {
     let store = EncryptedStore::create(dir.path(), b"correct horse", FAST).unwrap();
     let log = PermanentLog::new(&store);
     assert!(matches!(
-        log.append(&say(1, ROOM, MessageMode::Ephemeral, "x")),
+        log.append(&say(
+            1,
+            ROOM,
+            MessageMode::Ephemeral(Lifetime::DEFAULT),
+            "x"
+        )),
         Err(PermanentError::NotPermanent)
     ));
     let mut forged = say(1, ROOM, MessageMode::Permanent, "x");
@@ -118,7 +123,7 @@ fn ephemeral_text_never_reaches_disk() {
     eph.insert(say(
         1,
         ROOM,
-        MessageMode::Ephemeral,
+        MessageMode::Ephemeral(Lifetime::DEFAULT),
         "EPHEMERAL-MARKER-7f3a",
     ))
     .unwrap();
@@ -808,4 +813,32 @@ fn a_deletion_kept_ahead_takes_space_and_can_be_refused() {
     assert_eq!(log.usage(&ROOM, &author(2)).unwrap(), one);
     log.erase(&ROOM, LATER).unwrap();
     assert_eq!(log.usage(&ROOM, &author(2)).unwrap(), 0);
+}
+
+/// A permanent message written by version 3 (no lifetime in its bytes) still
+/// loads, verifies and is served as it was signed.
+#[test]
+fn a_v3_permanent_message_still_loads() {
+    let dir = tempfile::tempdir().unwrap();
+    let kenji = Identity::from_secret_bytes(&[1; 32]);
+    let mut message = say(1, ROOM, MessageMode::Permanent, "kept from before").message;
+    message.version = 3;
+    let signature = kenji.sign(b"akiba/msg/v1", &message.signing_bytes());
+    let old = SignedMessage { message, signature };
+    assert_eq!(old.verify(), Ok(()));
+    {
+        let store = EncryptedStore::create(dir.path(), b"correct horse", FAST).unwrap();
+        PermanentLog::new(&store).append(&old).unwrap();
+    }
+    let store = reopen(&dir);
+    let log = PermanentLog::new(&store);
+    match log.get(&ROOM, &old.key()).unwrap() {
+        Some(StoredEntry::Message { message, .. }) => {
+            assert_eq!(message, old);
+            assert_eq!(message.message.version, 3);
+            assert_eq!(message.verify(), Ok(()));
+            assert_eq!(message.expires_at(), None);
+        }
+        other => panic!("{other:?}"),
+    }
 }

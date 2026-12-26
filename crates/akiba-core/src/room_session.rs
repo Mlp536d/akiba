@@ -30,7 +30,7 @@ use std::time::Duration;
 
 use akiba_messages::clock::Clock;
 use akiba_messages::digest::{MemberView, Since};
-use akiba_messages::ephemeral::{EPHEMERAL_TTL, EphemeralError, InsertOutcome, MAX_FUTURE_SKEW};
+use akiba_messages::ephemeral::{EphemeralError, InsertOutcome, MAX_FUTURE_SKEW, MAX_LIFETIME};
 use akiba_messages::permanent::{
     AppendOutcome, PermanentError, PermanentLog, Quota, StoredEntry, append_in, delete_in,
 };
@@ -44,7 +44,7 @@ use akiba_mls::room::{
 use akiba_mls::room_epoch::{
     Candidate, IDLE_EPOCH, OwnKind, ROOM_WINDOW, RoomAction, RoomEpochs, leave_delay, renewal_due,
 };
-use akiba_proto::chain::{CommitCert, JoinInfo, LeaveNote, state_digest};
+use akiba_proto::chain::{CommitCert, JoinInfo, LeaveNote};
 use akiba_proto::deletion::SignedDeletion;
 use akiba_proto::identity::{Nick, PublicIdentity};
 use akiba_proto::message::{Body, MessageKey, MessageMode, SignedMessage, Timestamp};
@@ -575,7 +575,7 @@ impl RoomHub {
                 return Err(RoomError::EphemeralOnly);
             }
             let message = SignedMessage::sign(env.me, hub.room.id, wall, mode, body)?;
-            if mode == MessageMode::Ephemeral {
+            if mode.is_ephemeral() {
                 env.ephemeral.insert(message.clone())?;
             }
             env.outbox
@@ -708,14 +708,13 @@ impl RoomHub {
             self.switch_from = now + left;
         }
         let me = self.me();
-        let unchanged = state_digest(self.state());
         if let Some(pending) = self.room.pending() {
             // An Add is made again if it loses; what any other change was is
             // not known any more, and it is not.
             let kind = if let Some(add) = &pending.add {
                 self.own = Some((add.op.clone(), Some(add.key_package.clone())));
                 OwnKind::Change(Box::new(add.op.clone()))
-            } else if pending.cert.state == unchanged {
+            } else if pending.cert.names_state(self.state()) {
                 OwnKind::Renewal
             } else {
                 OwnKind::Change(Box::new(RoomOp::Abandon))
@@ -1507,10 +1506,9 @@ impl RoomHub {
         if cert.epoch != self.room.group.epoch() {
             return false;
         }
-        let unchanged = state_digest(self.state());
         let pending = self.room.pending().map(|p| &p.cert);
         let held = self.held.iter().map(|h| &h.cert);
-        held.chain(pending.filter(|c| c.state != unchanged))
+        held.chain(pending.filter(|c| !c.names_state(self.state())))
             .any(|c| (c.rank, c.hash) < (cert.rank, cert.hash))
     }
 
@@ -2271,7 +2269,7 @@ impl RoomHub {
             return Ok(None);
         }
         let new = match message.message.mode {
-            MessageMode::Ephemeral => match env.ephemeral.insert(message.clone()) {
+            MessageMode::Ephemeral(_) => match env.ephemeral.insert(message.clone()) {
                 Ok(outcome) => outcome == InsertOutcome::Inserted,
                 Err(EphemeralError::TooFarInFuture) => {
                     out.push(RoomOut::ClockDiffers { who: sender });
@@ -2612,12 +2610,12 @@ impl RoomHub {
         let (wall, skew, ttl) = (
             env.clock.wall().0,
             u64::try_from(MAX_FUTURE_SKEW.as_millis()).unwrap_or(0),
-            u64::try_from(EPHEMERAL_TTL.as_millis()).unwrap_or(0),
+            u64::try_from(MAX_LIFETIME.as_millis()).unwrap_or(0),
         );
         let mut wanted = Vec::new();
         for entry in entries {
             let mode = match entry.held {
-                Holding::Ephemeral => MessageMode::Ephemeral,
+                Holding::Ephemeral => MessageMode::default(),
                 Holding::Permanent | Holding::Deleted => MessageMode::Permanent,
             };
             let author = entry.key.author;
@@ -2632,6 +2630,7 @@ impl RoomHub {
                 _ => log.get(&self.room.id, &entry.key)?,
             };
             let want = match entry.held {
+                // Within the longest lifetime: its own is known when it comes.
                 Holding::Ephemeral => {
                     !env.ephemeral.knows(&entry.key)
                         && entry.at.0.saturating_add(ttl) > wall
@@ -2700,7 +2699,7 @@ impl RoomHub {
                 RoomItem::Message(message) => match self.judge(own).message(&message) {
                     catch_up::Verdict::Take => match message.message.mode {
                         MessageMode::Permanent => permanents.push(message),
-                        MessageMode::Ephemeral => match env.ephemeral.insert(message.clone()) {
+                        MessageMode::Ephemeral(_) => match env.ephemeral.insert(message.clone()) {
                             Ok(InsertOutcome::Inserted) => out.push(RoomOut::Deliver(message)),
                             Ok(InsertOutcome::Duplicate) => {}
                             Err(EphemeralError::Invalid(_) | EphemeralError::NotEphemeral) => {

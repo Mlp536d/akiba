@@ -7,7 +7,6 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use akiba_messages::clock::Clock;
-use akiba_messages::ephemeral::EPHEMERAL_TTL;
 use akiba_messages::permanent::{PermanentError, PermanentLog, Quota, StoredEntry, append_in};
 use akiba_proto::deletion::SignedDeletion;
 use akiba_proto::identity::PublicIdentity;
@@ -112,8 +111,8 @@ impl Outbox {
         message: SignedMessage,
     ) -> Result<(), PermanentError> {
         match message.message.mode {
-            MessageMode::Ephemeral => {
-                let ttl = u64::try_from(EPHEMERAL_TTL.as_millis()).unwrap_or(0);
+            MessageMode::Ephemeral(lifetime) => {
+                let ttl = u64::try_from(lifetime.duration().as_millis()).unwrap_or(0);
                 let wall = message.message.sent_at.0.saturating_add(ttl);
                 // Never longer than the lifetime, even if the date is ahead.
                 let left = wall.saturating_sub(clock.wall().0).min(ttl);

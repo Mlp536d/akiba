@@ -18,7 +18,7 @@ use akiba_messages::clock::Clock;
 use akiba_mls::room::RoomGroup;
 use akiba_proto::identity::{Identity, Nick, PublicIdentity};
 use akiba_proto::message::SignedMessage;
-use akiba_proto::message::{Body, MessageKey, MessageMode, RoomId, Timestamp};
+use akiba_proto::message::{Body, Lifetime, MessageKey, MessageMode, RoomId, Timestamp};
 use akiba_proto::room::{Role, RoomName, RoomOp};
 use akiba_proto::room_link::RoomBody;
 use akiba_proto::session::RoomInviteId;
@@ -393,7 +393,7 @@ async fn talk_and_wait(
     words: &str,
     within: Duration,
 ) {
-    let mode = MessageMode::Ephemeral;
+    let mode = MessageMode::Ephemeral(Lifetime::DEFAULT);
     nodes[from].say_in(room, mode, words).await;
     let deadline = Instant::now() + within;
     for (i, node) in nodes.iter_mut().enumerate().filter(|(i, _)| *i != from) {
@@ -627,7 +627,11 @@ async fn back_after_a_day_with_old_neighbours_away_finds_new_ones() {
     tokio::time::advance(s(23 * 3600)).await;
     tokio::time::sleep(s(5)).await;
     online[0]
-        .say_in(room, MessageMode::Ephemeral, "an hour before")
+        .say_in(
+            room,
+            MessageMode::Ephemeral(Lifetime::DEFAULT),
+            "an hour before",
+        )
         .await;
     tokio::time::advance(s(3600)).await;
     tokio::time::sleep(s(5)).await;
@@ -787,7 +791,11 @@ async fn an_absent_member_catches_up_from_neighbours_never_linked_to_the_author(
     net.set_apart(&sam.transport, &nodes[1].home.transport, true);
     let lina = nodes[1].me();
     nodes[1]
-        .say_in(room, MessageMode::Ephemeral, "too old for sam")
+        .say_in(
+            room,
+            MessageMode::Ephemeral(Lifetime::DEFAULT),
+            "too old for sam",
+        )
         .await;
     tokio::time::advance(s(13 * 3600)).await;
     tokio::time::sleep(s(5)).await;
@@ -795,7 +803,11 @@ async fn an_absent_member_catches_up_from_neighbours_never_linked_to_the_author(
         .say_in(room, MessageMode::Permanent, "kept for sam")
         .await;
     nodes[1]
-        .say_in(room, MessageMode::Ephemeral, "still fresh for sam")
+        .say_in(
+            room,
+            MessageMode::Ephemeral(Lifetime::DEFAULT),
+            "still fresh for sam",
+        )
         .await;
     tokio::time::sleep(s(60)).await;
     tokio::time::advance(s(3600)).await;
@@ -834,7 +846,11 @@ async fn history_for_a_newcomer_comes_through_the_mesh_and_only_if_allowed() {
         .say_in(room, MessageMode::Permanent, "written before them")
         .await;
     nodes[1]
-        .say_in(room, MessageMode::Ephemeral, "said before them")
+        .say_in(
+            room,
+            MessageMode::Ephemeral(Lifetime::DEFAULT),
+            "said before them",
+        )
         .await;
     tokio::time::sleep(s(60)).await;
     // ash comes in without the history, pia with it.
@@ -1016,7 +1032,13 @@ async fn flood(
         .map(|i| {
             let body = Body::Text(format!("flood {} {}", i % links, i / links));
             let at = home.clock.wall();
-            let message = SignedMessage::sign(me, room, at, MessageMode::Ephemeral, body);
+            let message = SignedMessage::sign(
+                me,
+                room,
+                at,
+                MessageMode::Ephemeral(Lifetime::DEFAULT),
+                body,
+            );
             let message = message.unwrap();
             let bytes = den.group.seal(me, &wire::encode(&message)).unwrap();
             RoomBody::Live {

@@ -86,7 +86,7 @@ pub fn parse(input: &str) -> ParsedInput {
             }
         }
         "/nick" => ParsedInput::Nick(rest),
-        "/eph" => ParsedInput::SetMode(MessageMode::Ephemeral),
+        "/eph" => ParsedInput::SetMode(MessageMode::default()),
         "/perm" => ParsedInput::SetMode(MessageMode::Permanent),
         "/clear" => ParsedInput::Clear,
         "/create" => {

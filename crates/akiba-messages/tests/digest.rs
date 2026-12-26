@@ -8,7 +8,7 @@ use akiba_messages::permanent::{PermanentError, PermanentLog, Quota, append_in};
 use akiba_proto::deletion::SignedDeletion;
 use akiba_proto::identity::Identity;
 use akiba_proto::message::{
-    Body, MessageId, MessageKey, MessageMode, RoomId, SignedMessage, Timestamp,
+    Body, Lifetime, MessageId, MessageKey, MessageMode, RoomId, SignedMessage, Timestamp,
 };
 use akiba_proto::room_link::{Bucket, BucketSum, Held, KeyEntry};
 use akiba_store::kdf::KdfParams;
@@ -202,7 +202,7 @@ fn a_view_counts_only_what_it_may_receive() {
     assert!(without.admits(MessageMode::Permanent, joined));
     assert!(!without.admits(MessageMode::Permanent, at(HOUR - 1)));
     assert!(with.admits(MessageMode::Permanent, at(0)));
-    assert!(!with.admits(MessageMode::Ephemeral, at(0)));
+    assert!(!with.admits(MessageMode::Ephemeral(Lifetime::DEFAULT), at(0)));
     assert!(!without.admits_bucket(Bucket::Day(TODAY - 1)));
     assert!(without.admits_bucket(Bucket::Day(TODAY)));
     assert!(!without.admits_bucket(Bucket::Hour(T.0 / HOUR)));
@@ -319,9 +319,27 @@ fn the_same_messages_give_the_same_digest_in_any_order() {
 fn ephemeral_digests_count_live_messages_by_hour() {
     let clock = ManualClock::new(at(2 * HOUR));
     let mut store = EphemeralStore::new(clock.clone());
-    let early = say(1, ROOM, MessageMode::Ephemeral, at(0), "early");
-    let late = say(2, ROOM, MessageMode::Ephemeral, at(2 * HOUR), "late");
-    let elsewhere = say(1, OTHER, MessageMode::Ephemeral, at(0), "elsewhere");
+    let early = say(
+        1,
+        ROOM,
+        MessageMode::Ephemeral(Lifetime::DEFAULT),
+        at(0),
+        "early",
+    );
+    let late = say(
+        2,
+        ROOM,
+        MessageMode::Ephemeral(Lifetime::DEFAULT),
+        at(2 * HOUR),
+        "late",
+    );
+    let elsewhere = say(
+        1,
+        OTHER,
+        MessageMode::Ephemeral(Lifetime::DEFAULT),
+        at(0),
+        "elsewhere",
+    );
     for m in [&early, &late, &elsewhere] {
         store.insert(m.clone()).unwrap();
     }

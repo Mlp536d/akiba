@@ -1,7 +1,9 @@
-use akiba_messages::clock::ManualClock;
+use akiba_messages::clock::{Clock, ManualClock};
 use akiba_messages::ephemeral::{EphemeralError, EphemeralLimits, EphemeralStore, InsertOutcome};
 use akiba_proto::identity::Identity;
-use akiba_proto::message::{Body, MessageId, MessageMode, RoomId, SignedMessage, Timestamp};
+use akiba_proto::message::{
+    Body, Lifetime, MessageId, MessageMode, RoomId, SignedMessage, Timestamp,
+};
 use akiba_proto::wire;
 use std::time::Duration;
 
@@ -29,7 +31,8 @@ fn setup() -> (ManualClock, EphemeralStore<ManualClock>) {
 #[test]
 fn purged_12h_after_sending() {
     let (clock, mut s) = setup();
-    s.insert(msg(MessageMode::Ephemeral, T)).unwrap();
+    s.insert(msg(MessageMode::Ephemeral(Lifetime::DEFAULT), T))
+        .unwrap();
     clock.advance(11 * H + 59 * MIN);
     assert_eq!(s.messages(&ROOM).len(), 1);
     clock.advance(MIN);
@@ -39,7 +42,10 @@ fn purged_12h_after_sending() {
 #[test]
 fn late_arrival_keeps_the_original_deadline() {
     let (clock, mut s) = setup();
-    let m = msg(MessageMode::Ephemeral, Timestamp(T.0 - 6 * H_MS));
+    let m = msg(
+        MessageMode::Ephemeral(Lifetime::DEFAULT),
+        Timestamp(T.0 - 6 * H_MS),
+    );
     let key = m.key();
     s.insert(m).unwrap();
     assert_eq!(s.remaining(&key), Some(6 * H));
@@ -51,15 +57,24 @@ fn late_arrival_keeps_the_original_deadline() {
 fn timestamps_outside_the_window_are_refused() {
     let (_clock, mut s) = setup();
     assert!(
-        s.insert(msg(MessageMode::Ephemeral, Timestamp(T.0 + 5 * 60_000)))
-            .is_ok()
+        s.insert(msg(
+            MessageMode::Ephemeral(Lifetime::DEFAULT),
+            Timestamp(T.0 + 5 * 60_000)
+        ))
+        .is_ok()
     );
     assert!(matches!(
-        s.insert(msg(MessageMode::Ephemeral, Timestamp(T.0 + 5 * 60_000 + 1))),
+        s.insert(msg(
+            MessageMode::Ephemeral(Lifetime::DEFAULT),
+            Timestamp(T.0 + 5 * 60_000 + 1)
+        )),
         Err(EphemeralError::TooFarInFuture)
     ));
     assert!(matches!(
-        s.insert(msg(MessageMode::Ephemeral, Timestamp(T.0 - 12 * H_MS))),
+        s.insert(msg(
+            MessageMode::Ephemeral(Lifetime::DEFAULT),
+            Timestamp(T.0 - 12 * H_MS)
+        )),
         Err(EphemeralError::Expired)
     ));
 }
@@ -71,7 +86,7 @@ fn permanent_and_duplicate_messages() {
         s.insert(msg(MessageMode::Permanent, T)),
         Err(EphemeralError::NotEphemeral)
     ));
-    let m = msg(MessageMode::Ephemeral, T);
+    let m = msg(MessageMode::Ephemeral(Lifetime::DEFAULT), T);
     assert_eq!(s.insert(m.clone()).unwrap(), InsertOutcome::Inserted);
     assert_eq!(s.insert(m).unwrap(), InsertOutcome::Duplicate);
     assert_eq!(s.len(), 1);
@@ -80,7 +95,7 @@ fn permanent_and_duplicate_messages() {
 #[test]
 fn forged_message_is_refused() {
     let (_clock, mut s) = setup();
-    let mut m = msg(MessageMode::Ephemeral, T);
+    let mut m = msg(MessageMode::Ephemeral(Lifetime::DEFAULT), T);
     m.message.body = Body::Text("forged".into());
     assert!(matches!(s.insert(m), Err(EphemeralError::Invalid(_))));
 }
@@ -88,7 +103,8 @@ fn forged_message_is_refused() {
 #[test]
 fn wall_clock_moved_back_does_not_extend_lifetime() {
     let (clock, mut s) = setup();
-    s.insert(msg(MessageMode::Ephemeral, T)).unwrap();
+    s.insert(msg(MessageMode::Ephemeral(Lifetime::DEFAULT), T))
+        .unwrap();
     clock.shift_wall(-24 * H_MS as i64);
     clock.advance(12 * H);
     assert_eq!(s.messages(&ROOM).len(), 0);
@@ -99,7 +115,7 @@ fn wall_clock_moved_forward_purges_early() {
     // A suspend on Linux/macOS looks like a forward wall jump with no
     // monotonic progress: the message must still be gone after 12 h.
     let (clock, mut s) = setup();
-    let m = msg(MessageMode::Ephemeral, T);
+    let m = msg(MessageMode::Ephemeral(Lifetime::DEFAULT), T);
     let key = m.key();
     s.insert(m).unwrap();
     clock.shift_wall(12 * H_MS as i64);
@@ -114,7 +130,7 @@ fn signed(seed: u8, room: RoomId, id: [u8; 16], text: &str) -> SignedMessage {
         &identity,
         room,
         T,
-        MessageMode::Ephemeral,
+        MessageMode::Ephemeral(Lifetime::DEFAULT),
         Body::Text(text.into()),
     )
     .unwrap();
@@ -135,7 +151,7 @@ fn defaults_bound_the_store() {
 #[test]
 fn purged_message_cannot_be_replayed_after_wall_clock_moves_back() {
     let (clock, mut s) = setup();
-    let m = msg(MessageMode::Ephemeral, T);
+    let m = msg(MessageMode::Ephemeral(Lifetime::DEFAULT), T);
     s.insert(m.clone()).unwrap();
     clock.shift_wall(-3_600_000);
     clock.advance(12 * H);
@@ -202,8 +218,11 @@ fn store_refuses_beyond_limits() {
     clock.advance(12 * H);
     assert_eq!(s.purge_expired(), 3);
     assert_eq!(
-        s.insert(msg(MessageMode::Ephemeral, Timestamp(T.0 + 12 * H_MS)))
-            .unwrap(),
+        s.insert(msg(
+            MessageMode::Ephemeral(Lifetime::DEFAULT),
+            Timestamp(T.0 + 12 * H_MS)
+        ))
+        .unwrap(),
         InsertOutcome::Inserted
     );
 }
@@ -232,8 +251,11 @@ fn one_author_cannot_fill_a_room() {
     clock.advance(12 * H);
     s.purge_expired();
     assert_eq!(
-        s.insert(msg(MessageMode::Ephemeral, Timestamp(T.0 + 12 * H_MS)))
-            .unwrap(),
+        s.insert(msg(
+            MessageMode::Ephemeral(Lifetime::DEFAULT),
+            Timestamp(T.0 + 12 * H_MS)
+        ))
+        .unwrap(),
         InsertOutcome::Inserted
     );
 }
@@ -277,7 +299,7 @@ fn overlong_sent_at(m: &SignedMessage) -> Vec<u8> {
 #[test]
 fn noncanonical_reencoding_is_never_a_new_message() {
     let (_clock, mut s) = setup();
-    let m = msg(MessageMode::Ephemeral, T);
+    let m = msg(MessageMode::Ephemeral(Lifetime::DEFAULT), T);
     s.insert(m.clone()).unwrap();
     match wire::decode(&overlong_sent_at(&m)) {
         Err(e) => assert_eq!(e, wire::WireError::Malformed),
@@ -292,13 +314,13 @@ fn noncanonical_reencoding_is_never_a_new_message() {
 #[test]
 fn remove_room_forgets_only_that_room() {
     let (_clock, mut s) = setup();
-    let here = msg(MessageMode::Ephemeral, T);
+    let here = msg(MessageMode::Ephemeral(Lifetime::DEFAULT), T);
     s.insert(here.clone()).unwrap();
     let other = SignedMessage::sign(
         &Identity::from_secret_bytes(&[2u8; 32]),
         RoomId([7u8; 32]),
         T,
-        MessageMode::Ephemeral,
+        MessageMode::Ephemeral(Lifetime::DEFAULT),
         Body::Text("there".into()),
     )
     .unwrap();
@@ -310,4 +332,85 @@ fn remove_room_forgets_only_that_room() {
     // Still known: a replay is not shown again.
     assert_eq!(s.insert(here).unwrap(), InsertOutcome::Duplicate);
     assert!(s.messages(&ROOM).is_empty());
+}
+
+fn lasting(lifetime: Lifetime, sent_at: Timestamp, text: &str) -> SignedMessage {
+    SignedMessage::sign(
+        &Identity::from_secret_bytes(&[1u8; 32]),
+        ROOM,
+        sent_at,
+        MessageMode::Ephemeral(lifetime),
+        Body::Text(text.into()),
+    )
+    .unwrap()
+}
+
+#[test]
+fn each_message_expires_at_its_own_time() {
+    let (clock, mut s) = setup();
+    let hour = lasting(Lifetime::H1, T, "an hour");
+    let day = lasting(Lifetime::H24, T, "a day");
+    let (hour_key, day_key) = (hour.key(), day.key());
+    s.insert(hour).unwrap();
+    s.insert(day).unwrap();
+    assert_eq!(s.remaining(&hour_key), Some(H));
+    assert_eq!(s.remaining(&day_key), Some(24 * H));
+
+    clock.advance(H - MIN);
+    assert_eq!(s.messages(&ROOM).len(), 2);
+    clock.advance(MIN);
+    let left: Vec<_> = s.messages(&ROOM).iter().map(|m| m.key()).collect();
+    assert_eq!(left, [day_key], "H1 gone at 1 h, H24 still there");
+    assert_eq!(s.remaining(&day_key), Some(23 * H));
+    clock.advance(23 * H - MIN);
+    assert_eq!(s.messages(&ROOM).len(), 1);
+    clock.advance(MIN);
+    assert!(s.messages(&ROOM).is_empty());
+
+    // One that came late keeps the expiry its date gives it.
+    let late = lasting(Lifetime::H4, Timestamp(clock.wall().0 - 3 * H_MS), "late");
+    let key = late.key();
+    s.insert(late).unwrap();
+    assert_eq!(s.remaining(&key), Some(H));
+    let gone = lasting(Lifetime::H1, Timestamp(clock.wall().0 - H_MS), "gone");
+    assert!(matches!(s.insert(gone), Err(EphemeralError::Expired)));
+}
+
+#[test]
+fn a_lifetime_above_the_room_limit_is_brought_down() {
+    let (clock, mut s) = setup();
+    let day = lasting(Lifetime::H24, T, "a day");
+    let short = lasting(Lifetime::H1, T, "an hour");
+    let (key, short_key) = (day.key(), short.key());
+    let bytes = wire::encode(&day);
+    assert_eq!(
+        s.insert_within(day.clone(), Lifetime::H4),
+        Ok(InsertOutcome::Inserted)
+    );
+    s.insert_within(short, Lifetime::H4).unwrap();
+    assert_eq!(s.remaining(&key), Some(4 * H));
+    assert_eq!(s.remaining(&short_key), Some(H), "a shorter one is kept");
+    // Only the local expiry changed: the message is as its author signed it.
+    let kept = s.get(&key).unwrap();
+    assert_eq!(kept.message.mode, MessageMode::Ephemeral(Lifetime::H24));
+    assert_eq!(wire::encode(kept), bytes);
+    assert_eq!(kept.verify(), Ok(()));
+
+    clock.advance(4 * H - MIN);
+    assert!(s.get(&key).is_some());
+    clock.advance(MIN);
+    assert!(s.get(&key).is_none(), "expires at 4 h");
+    assert!(s.messages(&ROOM).is_empty());
+
+    // An H24 message older than 4 h is already over for this room.
+    let old = lasting(Lifetime::H24, Timestamp(clock.wall().0 - 5 * H_MS), "old");
+    assert!(matches!(
+        s.insert_within(old, Lifetime::H4),
+        Err(EphemeralError::Expired)
+    ));
+    // Within the largest lifetime, nothing changes.
+    let day = lasting(Lifetime::H24, clock.wall(), "another day");
+    let key = day.key();
+    s.insert_within(day, Lifetime::H24).unwrap();
+    assert_eq!(s.remaining(&key), Some(24 * H));
 }
