@@ -62,7 +62,7 @@ Le reste est noté dans la [feuille de route](superpowers/plans/2026-12-18-akiba
 - [x] Reprise d'un salon scindé, rattrapage par résumés entre deux membres
 - [x] CI de `main` et `tor.yml` sur les 3 OS (25/12/2026)
 - [ ] **Essai réel du porteur** : trois profils dans la vraie application, puis à plusieurs PC
-  - Commencé le 26/12/2026 (trois profils sur le même PC, exécutable de la phase 3) : création, invitation d'un contact, phrase, messages éphémères et `/part` vus à l'écran. Corrigé : la ligne « Joining #salon... » restait affichée après l'entrée dans le salon, car le cœur ne prévenait pas sa propre fenêtre (`RoomInviteOver`). À revoir : dans un salon tout juste rejoint, les deux membres se voyaient hors ligne et les messages restaient « pending », peut-être le temps de publier le service onion du salon
+  - Commencé le 26/12/2026 (trois profils sur le même PC, exécutable de la phase 3) : création, invitation d'un contact, phrase, messages éphémères et `/part` vus à l'écran. Corrigé : la ligne « Joining #salon... » restait affichée après l'entrée dans le salon, car le cœur ne prévenait pas sa propre fenêtre (`RoomInviteOver`). Dans un salon tout juste rejoint, les membres se voient hors ligne et les messages restent « pending » pendant 2 à 4 min, puis arrivent : c'est le temps de publier le service onion du salon (même ordre que `three_runtimes_in_a_room_over_real_tor`). Pas un bug, mais l'écran pourrait dire que le salon se connecte au lieu de montrer les membres hors ligne
 
 Le reste est noté dans la [feuille de route](superpowers/plans/2026-12-18-akiba-feuille-de-route.md) (« Contraintes reportées du plan 3 »).
 
