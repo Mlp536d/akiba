@@ -158,7 +158,7 @@ Les limites acceptées sont dans l'[ADR 0015](../../decisions/0015-mesh-des-salo
 
 ### À finir pour clore la phase 4
 
-- **CI** sur la branche et `tor.yml` sur les 3 OS (accord du porteur pour pousser) : seuls les résultats Windows existent, délai d'un saut compris. Surveiller la durée de `mesh_bench` (17 à 22 s ici).
+- **CI** sur la branche et `tor.yml` sur les 3 OS : fait le 26/12/2026 (PR 8), délai d'un saut 0,22 à 0,73 s. Surveiller la durée de `mesh_bench` (14 à 23 s sur la CI).
 - **Essai réel du porteur** à 8 personnes ou plus, sur plusieurs PC.
 
 ### Plan 5 (lobby et salons publics)

@@ -75,7 +75,7 @@ Exécutée le 25/12/2026 sur la branche `plan-4-mesh` ([ADR 0015](decisions/0015
 - [x] Rattrapage à l'échelle du mesh : `an_absent_member_catches_up_from_neighbours_never_linked_to_the_author`, `back_after_a_day_with_old_neighbours_away_finds_new_ones`
 - [x] Banc simulé à 20, 200 et 2 000 nœuds, salon privé invisible : `twenty_members_p95_under_5s` (P95 2,17 s), `two_hundred_nodes_in_overlapping_rooms`, `two_thousand_nodes` (P95 4,05 s), `an_outsider_never_sees_the_room`
 - [x] Délai d'un saut sur le vrai réseau Tor : 0,12 à 0,37 s, Windows seulement ([spike Tor](spikes/tor.md))
-- [ ] CI et `tor.yml` sur les 3 OS (accord du porteur pour pousser) : seuls les résultats Windows existent
+- [x] CI de la branche et `tor.yml` sur les 3 OS (26/12/2026, PR 8) : délai d'un saut de 0,22 à 0,31 s sous macOS, 0,24 à 0,34 s sous Linux, 0,27 à 0,73 s sous Windows (runners GitHub, liaisons neuves) ; `mesh_bench` en 14 à 23 s
 - [ ] **Essai réel du porteur** à 8 personnes ou plus, sur plusieurs PC
 
 Le reste est noté dans la [feuille de route](superpowers/plans/2026-12-18-akiba-feuille-de-route.md) (« Contraintes reportées du plan 4 »).

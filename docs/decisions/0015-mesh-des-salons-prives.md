@@ -1,7 +1,7 @@
 # 0015 - Mesh des salons privés
 
 - **Date** : 25/12/2026 (plan 4, tâche 10)
-- **Statut** : acceptée (décisions du plan 4 validées par le porteur le 25/12/2026). Mesurée sur le banc simulé et, pour le délai d'un saut, sur le vrai réseau Tor sous Windows seulement.
+- **Statut** : acceptée (décisions du plan 4 validées par le porteur le 25/12/2026). Mesurée sur le banc simulé et, pour le délai d'un saut, sur le vrai réseau Tor (Windows, puis les 3 OS par `tor.yml`).
 - **Précise** : l'[ADR 0010](0010-mesh-gossip-maison.md), dont elle fixe les paramètres pour les salons privés. Le lobby et les salons publics (sujet opaque, preuve de travail) viennent au plan 5.
 
 ## Contexte
@@ -21,7 +21,7 @@ Au plan 3, un message d'un salon n'allait qu'aux membres liés à son auteur ; l
 
 ## Mesures
 
-**Délai d'un saut, vrai réseau Tor** (Windows 11, un seul PC, liaisons déjà établies, 12 sauts) : de 0,12 à 0,37 s, médiane 0,18 s ([spike Tor](../spikes/tor.md)). Linux et macOS non mesurés : la branche n'est pas encore poussée, `tor.yml` n'a pas tourné.
+**Délai d'un saut, vrai réseau Tor** (Windows 11, un seul PC, liaisons déjà établies, 12 sauts) : de 0,12 à 0,37 s, médiane 0,18 s ([spike Tor](../spikes/tor.md)). Sur les runners GitHub (`tor.yml`, 26/12/2026, trois profils, 6 sauts par OS) : 0,22 à 0,31 s sous macOS, 0,24 à 0,34 s sous Linux, 0,27 à 0,73 s sous Windows.
 
 **Banc simulé** (`crates/akiba-core/tests/mesh_bench.rs`), délai par saut tiré entre 0,1 et 2,5 s (pessimiste : 1,3 s en moyenne contre 0,2 s mesuré). Partout, tout est livré (1,0) et aucun nœud hors du salon n'est atteint.
 
