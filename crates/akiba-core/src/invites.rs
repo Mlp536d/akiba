@@ -702,7 +702,11 @@ impl Invites {
             }
             self.save(txn)
         })?;
-        Ok(vec![send(received.from, DmPayload::RoomEntered { id })])
+        // `Over` too: the window drops its "Joining" line.
+        Ok(vec![
+            send(received.from, DmPayload::RoomEntered { id }),
+            InviteOut::Over(id),
+        ])
     }
 
     fn finish(&mut self, received: &Received, done: Done, now: Timestamp) {
