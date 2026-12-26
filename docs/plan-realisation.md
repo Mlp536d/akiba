@@ -67,7 +67,7 @@ Le reste est noté dans la [feuille de route](superpowers/plans/2026-12-18-akiba
 
 ## Phase 4 - Mesh
 
-Exécutée le 25/12/2026 sur la branche `plan-4-mesh` ([ADR 0015](decisions/0015-mesh-des-salons-prives.md)).
+[Plan 4](superpowers/plans/2026-12-25-akiba-plan-4-mesh.md), exécuté le 25/12/2026 sur la branche `plan-4-mesh` et fusionné dans `main` le 26/12/2026 (PR 8), CI verte sur les 3 OS ([ADR 0015](decisions/0015-mesh-des-salons-prives.md)). Pas encore essayé dans la vraie application.
 
 - [x] Gossip à 6 voisins par salon, 12 au plus, rotation au quart d'heure : `a_message_reaches_all_twelve_through_relays`, `seven_members_are_all_linked_and_the_eighth_loses_nothing`, `a_full_member_answers_busy_and_the_caller_finds_another`
 - [x] Déduplication avant l'ouverture : `a_seen_key_is_not_opened_again`, `a_false_live_sent_first_does_not_block_the_real_one`, `a_key_that_does_not_match_the_message_cuts_the_link`
