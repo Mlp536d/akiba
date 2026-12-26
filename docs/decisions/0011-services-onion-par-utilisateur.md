@@ -2,6 +2,7 @@
 
 - **Date** : 18/12/2026, mise à jour le 19/12/2026 après le spike Tor, le 22/12/2026 (plan 2 : comptage des clés et sonde) et le 24/12/2026 (plan 3 : un service privé par salon)
 - **Statut** : acceptée (conception validée le 18/12/2026). Limite de clés autorisées mesurée au spike Tor ([rapport](../spikes/tor.md)), sous Windows.
+- **Précisée** par l'[ADR 0017](0017-lobby-liste-des-salons.md) (26/12/2026) : le service public porte la liste des salons, les salons publics et les demandes d'entrée et de contact.
 
 ## Contexte
 

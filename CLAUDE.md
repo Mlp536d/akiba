@@ -10,8 +10,8 @@
 
 - Cadrage : `docs/cadrage.md`, `docs/securite.md`.
 - **Conception validée** le 18/12/2026 : `docs/superpowers/specs/2026-12-18-akiba-conception.md`. Elle l'emporte sur le cadrage en cas d'écart.
-- Décisions : ADR 0001 à 0016 dans `docs/decisions/` (0016 : règles des espaces, durées des messages, paliers contre le spam, contacts autorisés, à intégrer au plan 5).
-- **Code en cours** : phases 0 (spikes) et 1 (socle) terminées. Phase 2 (contacts et conversations privées) fusionnée dans `main` le 23/12/2026, sauf la capture réseau des ponts (tâche 19, amorçage vérifié le 24/12/2026). Phase 3 (salons privés) exécutée le 24/12/2026 et fusionnée dans `main` le 25/12/2026, CI et `tor.yml` verts sur les 3 OS le 25/12/2026, en attente de l'essai réel du porteur. Phase 4 (mesh des salons privés) exécutée le 25/12/2026 sur la branche `plan-4-mesh`, PR 8 fusionnée dans `main` le 26/12/2026, CI et `tor.yml` verts sur les 3 OS, en attente de l'essai réel du porteur. Suite : plan 5 (lobby et salons publics).
+- Décisions : ADR 0001 à 0017 dans `docs/decisions/` (0016 : règles des espaces, durées des messages, paliers contre le spam, contacts autorisés ; 0017 : le lobby devient la liste des salons, trois sortes de salon, plus de clé du owner du lobby ni de nœud d'amorçage dédié). Les deux sont intégrées au plan 5.
+- **Code en cours** : phases 0 (spikes) et 1 (socle) terminées. Phase 2 (contacts et conversations privées) fusionnée dans `main` le 23/12/2026, sauf la capture réseau des ponts (tâche 19, amorçage vérifié le 24/12/2026). Phase 3 (salons privés) exécutée le 24/12/2026 et fusionnée dans `main` le 25/12/2026, CI et `tor.yml` verts sur les 3 OS le 25/12/2026, en attente de l'essai réel du porteur. Phase 4 (mesh des salons privés) exécutée le 25/12/2026 sur la branche `plan-4-mesh`, PR 8 fusionnée dans `main` le 26/12/2026, CI et `tor.yml` verts sur les 3 OS, en attente de l'essai réel du porteur. Plan 5 (lobby : liste des salons, salons publics, demandes d'entrée et de contact) rédigé le 26/12/2026 sur la branche `plan-5-lobby`, en trois parties et trois PR, à exécuter en multi-agent.
 - Plans d'implémentation : `docs/superpowers/plans/` (feuille de route, puis un plan par phase).
 - Tâche exacte où reprendre : `git log --oneline -10` et le journal local `.superpowers/sdd/<plan>/progress.md` (non versionné : tâches finies, tâches reportées, décisions, points à reprendre). Les cases du plan ne sont pas cochées, ne pas s'y fier.
 - Avancement par phase : `docs/plan-realisation.md`.
@@ -78,11 +78,11 @@ But : garder un contexte court, car tout l'historique est relu à chaque appel.
    - un message éphémère n'est jamais écrit sur disque ;
    - les messages permanents, les contacts, les clés et l'état des groupes ne sont écrits que chiffrés avec la clé du profil (ADR 0004, 0009) ;
    - `zeroize` sur les secrets, aucun contenu de message dans les logs.
-4. **Accès** (ADR 0003, 0005) :
+4. **Accès** (ADR 0003, 0005, 0017) :
    - seuls le owner et les modérateurs proposent d'ajouter, d'exclure ou de bannir quelqu'un. Personne ne peut exclure ni bannir le owner ;
    - n'importe quel membre peut valider une proposition autorisée, un départ (`/part`) ou le renouvellement de ses propres clés ;
    - seul le owner nomme et retire les modérateurs ;
-   - un salon privé n'est jamais annoncé, listé ni relayé hors de ses membres ;
+   - un salon privé invisible n'est jamais annoncé, listé ni relayé hors de ses membres. Un salon privé visible n'est listé que par son owner, avec son nom, son sujet et son owner, jamais ses membres ; ses messages ne sont relayés que par ses membres (ADR 0017) ;
    - pas de contact sans consentement ou phrase code.
 5. **Interface** (Slint, ADR 0007) : rien n'est chargé depuis le réseau, polices embarquées, texte des messages toujours affiché brut, images affichées uniquement après ré-encodage par le cœur.
 6. **Données reçues** : toutes non fiables. Tailles bornées, parsing strict, fuzzing des parseurs. Signature, preuve de travail, limite de débit et liste des bannis vérifiées avant tout relais.

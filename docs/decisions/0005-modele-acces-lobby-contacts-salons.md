@@ -2,6 +2,7 @@
 
 - **Date** : 18/12/2026
 - **Statut** : acceptée (décisions du porteur de projet, précisées en conception le 18/12/2026 ; confirmation par les deux personnes le 23/12/2026). Détail complet : [conception](../superpowers/specs/2026-12-18-akiba-conception.md), sections 5.1 à 5.7 et 5.10.
+- **Remplacée en partie** par l'[ADR 0017](0017-lobby-liste-des-salons.md) (26/12/2026) : lobby, annonce dans le lobby, invisibilité de tous les salons privés, retrait de l'annuaire par les modérateurs du lobby, amorçage.
 
 ## Contexte
 

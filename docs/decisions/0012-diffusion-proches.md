@@ -2,6 +2,7 @@
 
 - **Date** : 18/12/2026
 - **Statut** : acceptée (décision du porteur de projet).
+- **Remplacée en partie** par l'[ADR 0017](0017-lobby-liste-des-salons.md) (26/12/2026) : plus de clé du owner du lobby, donc plus d'annonce de version signée dans l'app.
 
 ## Contexte
 
