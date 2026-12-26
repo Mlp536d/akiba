@@ -40,6 +40,8 @@ pub enum ParsedInput {
     Ban(String),
     Unban(String),
     Owner(String),
+    /// `/mute sam`: for 12 h.
+    Mute(String),
     /// Empty: no topic any more.
     Topic(String),
     /// A command of the public rooms or of `/ignore`, still to come.
@@ -69,6 +71,7 @@ impl fmt::Debug for ParsedInput {
             ParsedInput::Ban(_) => f.write_str("Ban(..)"),
             ParsedInput::Unban(_) => f.write_str("Unban(..)"),
             ParsedInput::Owner(_) => f.write_str("Owner(..)"),
+            ParsedInput::Mute(_) => f.write_str("Mute(..)"),
             ParsedInput::Topic(_) => f.write_str("Topic(..)"),
             ParsedInput::NotAvailableYet(name) => write!(f, "NotAvailableYet({name})"),
             ParsedInput::Unknown(_) => f.write_str("Unknown(..)"),
@@ -121,6 +124,7 @@ pub fn parse(input: &str) -> ParsedInput {
         "/ban" => ParsedInput::Ban(rest),
         "/unban" => ParsedInput::Unban(rest),
         "/owner" => ParsedInput::Owner(rest),
+        "/mute" => ParsedInput::Mute(rest),
         "/topic" => ParsedInput::Topic(rest),
         later @ ("/list" | "/join" | "/ignore" | "/unignore") => {
             ParsedInput::NotAvailableYet(later.to_owned())
@@ -187,6 +191,9 @@ mod tests {
             ("/topic spike results", Topic("spike results".into())),
             ("/topic", Topic("".into())),
             ("/owner lina", Owner("lina".into())),
+            ("/mute sam", Mute("sam".into())),
+            ("/MUTE sam#a3f9", Mute("sam#a3f9".into())),
+            ("/mute", Mute("".into())),
             ("/clear", Clear),
             ("/list", NotAvailableYet("/list".into())),
             ("/join #x", NotAvailableYet("/join".into())),
@@ -229,6 +236,8 @@ mod tests {
         let shown = format!("{:?}", parse("/topic secret plans"));
         assert!(!shown.contains("secret"), "{shown}");
         let shown = format!("{:?}", parse("/kick secretnick"));
+        assert!(!shown.contains("secretnick"), "{shown}");
+        let shown = format!("{:?}", parse("/mute secretnick"));
         assert!(!shown.contains("secretnick"), "{shown}");
     }
 }

@@ -1,8 +1,9 @@
 use akiba_proto::identity::{Identity, Nick, PublicIdentity};
 use akiba_proto::message::{Lifetime, RoomId, Timestamp};
 use akiba_proto::room::{
-    Ban, MAX_BANS, MAX_FORMER, MAX_MEMBERS, MAX_MODERATORS, MAX_STATE_BYTES, MemberEntry,
-    OpRefusal, Rank, Role, RoomName, RoomNameError, RoomOp, RoomState, Topic, TopicError,
+    Ban, MAX_BANS, MAX_FORMER, MAX_MEMBERS, MAX_MODERATORS, MAX_STATE_BYTES, MUTE_DURATION,
+    MemberEntry, Mute, OpRefusal, Rank, Role, RoomName, RoomNameError, RoomOp, RoomState, Topic,
+    TopicError, mute_until,
 };
 use akiba_proto::wire::WireError;
 use proptest::prelude::*;
@@ -89,6 +90,8 @@ fn allowed(role: Role, op: &RoomOp) -> bool {
         RoomOp::History(_) => owner,
         RoomOp::Leave(_) => true,
         RoomOp::MaxLifetime(_) => owner,
+        RoomOp::ModeratorRequired(_) => owner,
+        RoomOp::Mute { .. } => staff,
     }
 }
 
@@ -119,6 +122,11 @@ fn rights_match_the_table_of_the_design() {
             RoomOp::History(true),
             RoomOp::Leave(author),
             RoomOp::MaxLifetime(Lifetime::H4),
+            RoomOp::ModeratorRequired(true),
+            RoomOp::Mute {
+                who: yuki(),
+                until: mute_until(T),
+            },
         ];
         for op in ops {
             let got = s.apply(author, &op);
@@ -454,7 +462,15 @@ fn a_full_room_fits_in_its_bound() {
     s.members = members;
     s.former = (0..MAX_FORMER).map(|i| id(i, 3)).collect();
     s.bans = bans;
+    s.mutes = s.members[1..]
+        .iter()
+        .map(|m| Mute {
+            who: m.who,
+            until: Timestamp(u64::MAX),
+        })
+        .collect();
     s.settings.ephemeral_since = Some(Timestamp(u64::MAX));
+    s.settings.moderator_required = true;
     s.rev = u64::MAX;
     s.last = Some(akiba_proto::room::OpRecord {
         author: id(0, 1),
@@ -624,6 +640,9 @@ enum Pick {
     History(bool),
     Leave(usize),
     MaxLifetime(usize),
+    ModeratorRequired(bool),
+    /// Who, and how many hours after `T`.
+    Mute(usize, u8),
 }
 
 const POOL: usize = 7;
@@ -651,6 +670,8 @@ fn pick() -> impl Strategy<Value = (usize, Pick)> {
         any::<bool>().prop_map(Pick::History),
         who.clone().prop_map(Pick::Leave),
         (0..LIFETIMES.len()).prop_map(Pick::MaxLifetime),
+        any::<bool>().prop_map(Pick::ModeratorRequired),
+        (who.clone(), 0..48u8).prop_map(|(w, h)| Pick::Mute(w, h)),
     ];
     (who, op)
 }
@@ -677,6 +698,11 @@ fn op_of(p: &Pick, people: &[PublicIdentity]) -> RoomOp {
         Pick::History(on) => RoomOp::History(on),
         Pick::Leave(w) => RoomOp::Leave(people[w]),
         Pick::MaxLifetime(i) => RoomOp::MaxLifetime(LIFETIMES[i]),
+        Pick::ModeratorRequired(on) => RoomOp::ModeratorRequired(on),
+        Pick::Mute(w, hours) => RoomOp::Mute {
+            who: people[w],
+            until: mute_until(Timestamp(T.0 + u64::from(hours) * 3_600_000)),
+        },
     }
 }
 
@@ -702,6 +728,7 @@ proptest! {
             }
             prop_assert!(s.moderators.iter().all(is_member));
             prop_assert!(s.bans.iter().all(|b| !is_member(&b.who)));
+            prop_assert!(s.mutes.iter().all(|m| is_member(&m.who) && Some(m.who) != s.owner));
         }
     }
 
@@ -859,4 +886,204 @@ fn a_state_of_plan_4_cannot_carry_a_longest_lifetime() {
     );
     back.last = None;
     assert_eq!(RoomState::decode(&plan_four_bytes(3, &back)), Ok(back));
+}
+
+#[test]
+fn only_the_owner_sets_moderator_required() {
+    let mut s = busy_room();
+    assert!(!s.settings.moderator_required, "off by default");
+    let on = RoomOp::ModeratorRequired(true);
+    for author in [lina(), sam(), noor()] {
+        assert_eq!(s.apply(author, &on).map(|_| ()), Err(OpRefusal::NotAllowed));
+    }
+    s = ok(&s, kenji(), on.clone());
+    assert!(s.settings.moderator_required);
+    assert_eq!(
+        s.apply(kenji(), &on).map(|_| ()),
+        Err(OpRefusal::NothingToDo)
+    );
+    assert_eq!(RoomState::decode(&s.encode()), Ok(s.clone()));
+    s = ok(&s, kenji(), RoomOp::ModeratorRequired(false));
+    assert!(!s.settings.moderator_required);
+}
+
+fn mute(who: PublicIdentity, at: Timestamp) -> RoomOp {
+    RoomOp::Mute {
+        who,
+        until: mute_until(at),
+    }
+}
+
+#[test]
+fn a_mute_lasts_12_h_from_its_date_and_never_touches_the_owner() {
+    assert_eq!(MUTE_DURATION, std::time::Duration::from_secs(12 * 3600));
+    assert_eq!(mute_until(T), Timestamp(T.0 + 12 * 3_600_000));
+    let s = busy_room();
+    for author in [kenji(), lina()] {
+        assert_eq!(
+            s.apply(author, &mute(kenji(), T)).map(|_| ()),
+            Err(OpRefusal::OwnerIsProtected)
+        );
+    }
+    // A member cannot, nobody outside is muted, nor oneself.
+    assert_eq!(
+        s.apply(sam(), &mute(yuki(), T)).map(|_| ()),
+        Err(OpRefusal::NotAllowed)
+    );
+    assert_eq!(
+        s.apply(kenji(), &mute(noor(), T)).map(|_| ()),
+        Err(OpRefusal::NotAMember)
+    );
+    assert_eq!(
+        s.apply(lina(), &mute(lina(), T)).map(|_| ()),
+        Err(OpRefusal::NotAllowed)
+    );
+    // No date before the epoch: an end earlier than 12 h is refused.
+    let early = RoomOp::Mute {
+        who: sam(),
+        until: Timestamp(12 * 3_600_000 - 1),
+    };
+    assert_eq!(
+        s.apply(kenji(), &early).map(|_| ()),
+        Err(OpRefusal::NotAllowed)
+    );
+
+    // A moderator mutes a moderator too, as it may kick one.
+    let s2 = ok(&s, kenji(), RoomOp::Op(sam()));
+    let muted = ok(&s2, lina(), mute(sam(), T));
+    assert_eq!(muted.mute_of(&sam()), Some(mute_until(T)));
+    assert_eq!(muted.mute_of(&yuki()), None);
+    assert_eq!(RoomState::decode(&muted.encode()), Ok(muted.clone()));
+
+    // Longer only: the same end or an earlier one is nothing to do.
+    assert_eq!(
+        muted.apply(kenji(), &mute(sam(), T)).map(|_| ()),
+        Err(OpRefusal::NothingToDo)
+    );
+    assert_eq!(
+        muted
+            .apply(kenji(), &mute(sam(), Timestamp(T.0 - 1)))
+            .map(|_| ()),
+        Err(OpRefusal::NothingToDo)
+    );
+    let later = ok(&muted, kenji(), mute(sam(), Timestamp(T.0 + 60_000)));
+    assert_eq!(
+        later.mute_of(&sam()),
+        Some(mute_until(Timestamp(T.0 + 60_000)))
+    );
+    assert_eq!(later.mutes.len(), 1);
+
+    // Handed the room, a muted moderator is muted no more.
+    let owner = ok(&later, kenji(), RoomOp::Transfer(sam()));
+    assert_eq!(owner.mute_of(&sam()), None);
+    // Out of the room, the mute goes too.
+    let kicked = ok(&later, kenji(), RoomOp::Kick(sam()));
+    assert!(kicked.mutes.is_empty());
+    let banned = ok(
+        &later,
+        kenji(),
+        RoomOp::Ban {
+            who: sam(),
+            nick: nick("sam"),
+        },
+    );
+    assert!(banned.mutes.is_empty());
+    let left = ok(&later, sam(), RoomOp::Leave(sam()));
+    assert!(left.mutes.is_empty());
+}
+
+#[test]
+fn a_far_future_mute_lifts_no_other_mute() {
+    let mut s = busy_room();
+    s = ok(&s, kenji(), mute(sam(), T));
+    let hour = 3_600_000;
+    // Still on 11 h later.
+    s = ok(&s, kenji(), mute(yuki(), Timestamp(T.0 + 11 * hour)));
+    assert_eq!(s.mutes.len(), 2);
+    // Over 12 h later, yet no other mute takes it away: only its member does.
+    s = ok(&s, lina(), mute(yuki(), Timestamp(T.0 + 12 * hour)));
+    assert_eq!(s.mute_of(&sam()), Some(mute_until(T)));
+    assert_eq!(s.mutes.len(), 2);
+
+    // A mute dated far ahead, by a wrong clock or a modified client, of yuki:
+    // sam's mute stays as it was.
+    for far in [Timestamp(T.0 + 48 * hour), Timestamp(u64::MAX)] {
+        let s = ok(&s, lina(), mute(yuki(), far));
+        assert_eq!(s.mute_of(&sam()), Some(mute_until(T)), "{far:?}");
+        assert_eq!(s.mutes.len(), 2);
+    }
+    // And of sam: then an honest mute of sam comes in, and holds from now.
+    let s = ok(&s, lina(), mute(sam(), Timestamp(u64::MAX)));
+    let now = Timestamp(T.0 + 13 * hour);
+    let s = ok(&s, kenji(), mute(sam(), now));
+    assert_eq!(s.mute_of(&sam()), Some(mute_until(now)));
+    assert_eq!(
+        s.mute_of(&yuki()),
+        Some(mute_until(Timestamp(T.0 + 12 * hour)))
+    );
+    // A running mute is never shortened, even by one that overlaps it.
+    assert_eq!(
+        s.apply(kenji(), &mute(sam(), Timestamp(now.0 - hour))),
+        Err(OpRefusal::NothingToDo)
+    );
+    assert_eq!(
+        s.apply(kenji(), &mute(sam(), Timestamp(now.0 - 12 * hour))),
+        Err(OpRefusal::NothingToDo)
+    );
+    let s = ok(&s, kenji(), mute(sam(), Timestamp(now.0 + hour)));
+    assert_eq!(s.mute_of(&sam()), Some(mute_until(Timestamp(now.0 + hour))));
+    // Gone with its member.
+    let s = ok(&s, kenji(), RoomOp::Kick(sam()));
+    assert_eq!(s.mute_of(&sam()), None);
+    assert_eq!(s.mutes.len(), 1);
+}
+
+#[test]
+fn mutes_are_kept_sorted_and_checked_on_decode() {
+    let hour = 3_600_000;
+    let mut s = busy_room();
+    s = ok(&s, kenji(), mute(sam(), T));
+    s = ok(&s, kenji(), mute(yuki(), Timestamp(T.0 + 11 * hour)));
+    s = ok(&s, lina(), mute(yuki(), Timestamp(T.0 + 12 * hour)));
+    assert_eq!(s.mutes.len(), 2);
+    // Sorted, unique, members, never the owner: decode checks it.
+    let mut bad = s.clone();
+    bad.mutes.push(bad.mutes[0].clone());
+    assert_eq!(RoomState::decode(&bad.encode()), Err(WireError::Malformed));
+    let mut bad = s.clone();
+    bad.mutes = vec![Mute {
+        who: kenji(),
+        until: mute_until(T),
+    }];
+    assert_eq!(RoomState::decode(&bad.encode()), Err(WireError::Malformed));
+    let mut bad = s.clone();
+    bad.mutes = vec![Mute {
+        who: noor(),
+        until: mute_until(T),
+    }];
+    assert_eq!(RoomState::decode(&bad.encode()), Err(WireError::Malformed));
+    let mut bad = ok(&s, kenji(), mute(sam(), Timestamp(T.0 + 12 * hour)));
+    bad.mutes.reverse();
+    assert_eq!(RoomState::decode(&bad.encode()), Err(WireError::Malformed));
+}
+
+#[test]
+fn a_state_of_plan_4_carries_neither_a_mute_nor_moderator_required() {
+    for (op, mut s) in [
+        (RoomOp::ModeratorRequired(true), busy_room()),
+        (mute(sam(), T), busy_room()),
+    ] {
+        s = ok(&s, kenji(), op);
+        // Its change last, or only what the change left.
+        assert_eq!(
+            RoomState::decode(&plan_four_bytes(3, &s)),
+            Err(WireError::Malformed)
+        );
+        // Without the change, the old layout reads, but has lost it.
+        s.last = None;
+        let read = RoomState::decode(&plan_four_bytes(3, &s)).unwrap();
+        assert!(!read.settings.moderator_required && read.mutes.is_empty());
+        assert_ne!(read, s);
+        assert_eq!(RoomState::decode(&s.encode()), Ok(s));
+    }
 }

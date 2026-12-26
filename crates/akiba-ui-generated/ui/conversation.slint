@@ -98,8 +98,10 @@ export global TalkView {
     // Why nothing can be written here any more; empty otherwise.
     in property <string> ended;
     in property <bool> writable: true;
-    // False while the contact is offline: the composer is greyed.
+    // False while the contact is offline, or the room closed or the person muted in
+    // it: the composer is greyed, and says why.
     in property <bool> can-write: true;
+    in property <string> blocked: "Offline: messages can't be delivered";
     in property <bool> forgettable;
     in property <string> forget-question;
     in property <string> leave-question;
@@ -1090,7 +1092,7 @@ export component ConversationScreen inherits VerticalLayout {
             bare: true;
             label: "Message " + TalkView.label;
             enabled: TalkView.can-write;
-            placeholder: !TalkView.can-write ? "Offline: messages can't be delivered" : "Message " + TalkView.label + " · Enter to send" + (TalkView.mode-locked ? " · /eph 1h for an hour" : TalkView.permanent ? " · /eph for ephemeral" : " · /perm to keep");
+            placeholder: !TalkView.can-write ? TalkView.blocked : "Message " + TalkView.label + " · Enter to send" + (TalkView.mode-locked ? " · /eph 1h for an hour" : TalkView.permanent ? " · /eph for ephemeral" : " · /perm to keep");
             text <=> TalkView.draft;
             accepted => { TalkView.submit(self.text); }
             property <int> asked: root.write-asked;

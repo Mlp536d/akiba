@@ -108,6 +108,12 @@ pub enum Command {
         room: RoomId,
         op: RoomOp,
     },
+    /// Mutes a member of the room for 12 h from now, as the owner or a
+    /// moderator: its messages are neither shown nor relayed meanwhile.
+    Mute {
+        room: RoomId,
+        who: PublicIdentity,
+    },
     /// Asks to leave; another member commits it.
     LeaveRoom(RoomId),
     /// Erases a room this profile is no longer in, its messages included.
@@ -185,6 +191,11 @@ pub struct RoomView {
     /// who leaves.
     pub moderators: Vec<PublicIdentity>,
     pub bans: Vec<Ban>,
+    /// It takes messages: false while it needs its owner or a moderator online
+    /// and none is ([`UserError::RoomClosed`]).
+    pub open: bool,
+    /// This member is muted here until then, if it is.
+    pub muted_until: Option<Timestamp>,
 }
 
 /// Sizes only: neither the name, the topic nor a nick.
@@ -443,6 +454,14 @@ pub enum UserError {
     OnionService,
     #[error("internal error")]
     Internal,
+    /// The room needs its owner or a moderator online, and none is: nothing
+    /// was sent.
+    #[error("Closed: no owner or moderator online")]
+    RoomClosed,
+    /// Muted in this room by its owner or a moderator: nothing was sent. The
+    /// interface says until when, by its own clock.
+    #[error("you are muted in this room")]
+    Muted { until: Timestamp },
 }
 
 impl From<StoreError> for UserError {
@@ -578,6 +597,8 @@ impl From<RoomError> for UserError {
             RoomError::Mls(MlsError::Refused(Refusal::Op(e))) => e.into(),
             RoomError::Mls(e) => e.into(),
             RoomError::Store(e) => e.into(),
+            RoomError::RoomClosed => UserError::RoomClosed,
+            RoomError::Muted { until } => UserError::Muted { until },
             RoomError::Unstaged | RoomError::TooFast | RoomError::Broken | RoomError::Chain(_) => {
                 UserError::Internal
             }

@@ -6,7 +6,7 @@
 
 use akiba_proto::identity::Nick;
 use akiba_proto::message::Timestamp;
-use akiba_proto::room::{RoomOp, RoomState, Topic};
+use akiba_proto::room::{RoomOp, RoomState, Topic, mute_until};
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
@@ -27,7 +27,7 @@ fuzz_target!(|data: &[u8]| {
     }
     let author = people[usize::from(pick & 0x0f) % people.len()];
     let who = people[usize::from(pick >> 4) % people.len()];
-    let op = match kind % 12 {
+    let op = match kind % 14 {
         0 => RoomOp::Add {
             who,
             at: Timestamp(u64::from(kind)),
@@ -46,6 +46,16 @@ fuzz_target!(|data: &[u8]| {
         8 => RoomOp::Topic(Topic::parse("tea").expect("valid topic")),
         9 => RoomOp::EphemeralOnly((kind & 0x80 != 0).then_some(Timestamp(1))),
         10 => RoomOp::History(kind & 0x80 != 0),
+        12 => RoomOp::ModeratorRequired(kind & 0x80 != 0),
+        // The date of the mute from the input: any value, the rules refuse
+        // what they must.
+        13 => RoomOp::Mute {
+            who,
+            until: match bytes.first_chunk::<8>() {
+                Some(at) if kind & 0x80 != 0 => Timestamp(u64::from_le_bytes(*at)),
+                _ => mute_until(Timestamp(u64::from(pick))),
+            },
+        },
         _ => RoomOp::Leave(who),
     };
     if let Ok(next) = state.apply(author, &op) {

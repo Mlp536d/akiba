@@ -336,3 +336,31 @@ fn a_version_3_cert_still_names_its_state() {
     assert!(!signed(3, &back).names_state(&back));
     assert!(signed(PROTOCOL_VERSION, &back).names_state(&back));
 }
+
+#[test]
+fn a_version_3_cert_names_no_state_with_a_mute_or_moderator_required() {
+    use akiba_proto::room::{RoomOp, mute_until};
+    let state = plan_four_room();
+    let lina = Identity::from_secret_bytes(&[2u8; 32]).public();
+    let signed = |version: u16, state: &RoomState| {
+        let fields = CertFields {
+            state: state_digest(version, state),
+            ..fields()
+        };
+        CommitCert::sign_as(version, &kenji(), fields)
+    };
+    for op in [
+        RoomOp::ModeratorRequired(true),
+        RoomOp::Mute {
+            who: lina,
+            until: mute_until(Timestamp(1_800_000_000_000)),
+        },
+    ] {
+        let mut next = state.apply(kenji().public(), &op).unwrap();
+        assert!(!signed(3, &next).names_state(&next), "{op:?}");
+        assert!(signed(PROTOCOL_VERSION, &next).names_state(&next), "{op:?}");
+        // What the change left, even once it is not the last one.
+        next.last = None;
+        assert!(!signed(3, &next).names_state(&next), "{op:?}");
+    }
+}

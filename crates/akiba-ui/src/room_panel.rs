@@ -23,6 +23,7 @@ use crate::{ActionRow, AppWindow, Asking, InvitationRow, RoomPanelView, TalkView
 pub enum MemberAction {
     MakeModerator,
     RemoveModerator,
+    Mute,
     Kick,
     Ban,
     MakeOwner,
@@ -33,6 +34,7 @@ impl MemberAction {
         match self {
             MemberAction::MakeModerator => "Make moderator",
             MemberAction::RemoveModerator => "Remove moderator",
+            MemberAction::Mute => "Mute for 12 h",
             MemberAction::Kick => "Kick",
             MemberAction::Ban => "Ban",
             MemberAction::MakeOwner => "Make owner",
@@ -43,6 +45,7 @@ impl MemberAction {
         match self {
             MemberAction::MakeModerator => format!("Make {name} a moderator"),
             MemberAction::RemoveModerator => format!("Remove {name} as moderator"),
+            MemberAction::Mute => format!("Mute {name} for 12 h"),
             MemberAction::Kick => format!("Kick {name}"),
             MemberAction::Ban => format!("Ban {name}"),
             MemberAction::MakeOwner => format!("Make {name} the owner"),
@@ -79,7 +82,7 @@ impl MemberAction {
                 format!("Make {name} the owner"),
                 "Stay the owner".into(),
             ),
-            MemberAction::MakeModerator | MemberAction::RemoveModerator => {
+            MemberAction::MakeModerator | MemberAction::RemoveModerator | MemberAction::Mute => {
                 (String::new(), String::new(), String::new())
             }
         }
@@ -102,10 +105,10 @@ impl Conversations {
     }
 
     /// What this person may do about `who`, as the rules of the room say: the owner names
-    /// and removes moderators and hands the room over; the owner and the moderators kick
-    /// and ban anyone but the owner, moderators included. Never about oneself.
+    /// and removes moderators and hands the room over; the owner and the moderators mute,
+    /// kick and ban anyone but the owner, moderators included. Never about oneself.
     pub fn member_actions(&self, id: &RoomId, who: &PublicIdentity) -> Vec<MemberAction> {
-        use MemberAction::{Ban, Kick, MakeModerator, MakeOwner, RemoveModerator};
+        use MemberAction::{Ban, Kick, MakeModerator, MakeOwner, Mute, RemoveModerator};
         let Some(room) = self.room_view(id) else {
             return Vec::new();
         };
@@ -118,9 +121,11 @@ impl Conversations {
         }
         match (room.my_role, target.role) {
             (_, Role::Owner) | (None | Some(Role::Member), _) => Vec::new(),
-            (Some(Role::Owner), Role::Member) => vec![MakeModerator, Kick, Ban, MakeOwner],
-            (Some(Role::Owner), Role::Moderator) => vec![RemoveModerator, Kick, Ban, MakeOwner],
-            (Some(Role::Moderator), _) => vec![Kick, Ban],
+            (Some(Role::Owner), Role::Member) => vec![MakeModerator, Mute, Kick, Ban, MakeOwner],
+            (Some(Role::Owner), Role::Moderator) => {
+                vec![RemoveModerator, Mute, Kick, Ban, MakeOwner]
+            }
+            (Some(Role::Moderator), _) => vec![Mute, Kick, Ban],
         }
     }
 
@@ -261,6 +266,13 @@ impl RoomPanel {
 
     pub fn toggle_history(&self, talk: &Conversations) -> Option<Command> {
         self.owner_change(talk, |_, on| RoomOp::History(!on))
+    }
+
+    pub fn toggle_moderator_required(&self, talk: &Conversations) -> Option<Command> {
+        let room = self.settings.filter(|room| talk.owns(room))?;
+        let on = talk.room_view(&room)?.settings.moderator_required;
+        let op = RoomOp::ModeratorRequired(!on);
+        Some(Command::ChangeRoom { room, op })
     }
 
     /// The longest lifetime at this place, from the shortest; by the owner only.
@@ -431,6 +443,7 @@ impl RoomPanel {
             }
             view.set_ephemeral_only(shown.settings.ephemeral_since.is_some());
             view.set_history(shown.settings.history);
+            view.set_moderator_required(shown.settings.moderator_required);
             let max = shown.settings.max_lifetime;
             view.set_max_lifetime(spell_lifetime(max).into());
             view.set_topic(shown.topic.as_str().into());
@@ -504,6 +517,8 @@ fn change(
     action: MemberAction,
 ) -> Option<Command> {
     let op = match action {
+        // Dated by the core, 12 h from when it is made.
+        MemberAction::Mute => return Some(Command::Mute { room, who }),
         MemberAction::MakeModerator => RoomOp::Op(who),
         MemberAction::RemoveModerator => RoomOp::Deop(who),
         MemberAction::Kick => RoomOp::Kick(who),

@@ -234,6 +234,7 @@ fn wire_main(app: &AppWindow, main: &Rc<RefCell<MainScreen>>) {
     room.on_close_settings(act(weak(), MainScreen::close_settings));
     room.on_toggle_ephemeral(act(weak(), MainScreen::toggle_ephemeral));
     room.on_toggle_history(act(weak(), MainScreen::toggle_history));
+    room.on_toggle_moderator_required(act(weak(), MainScreen::toggle_moderator_required));
     room.on_set_max_lifetime(at(weak(), MainScreen::set_max_lifetime));
     room.on_save_topic(take(weak(), MainScreen::save_topic));
     room.on_unban(at(weak(), MainScreen::unban_at));

@@ -9,7 +9,7 @@ use akiba_mls::branch::Chain;
 use akiba_mls::room::RoomGroup;
 use akiba_proto::chain::JoinInfo;
 use akiba_proto::phrase::PhraseRoom;
-use akiba_proto::room::{OpRefusal, Role, RoomName, RoomOp, RoomState};
+use akiba_proto::room::{OpRefusal, Role, RoomName, RoomOp, RoomState, mute_until};
 use akiba_proto::room_link::{RoomBody, claimed_opening_identity};
 use akiba_proto::session::{DmPayload, RoomInviteId};
 use akiba_tor::AuthorizedClients;
@@ -601,6 +601,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
                 RoomOut::Joined { who, info } => {
                     invites.extend(self.on_joined_room(room, who, &info));
                 }
+                RoomOut::OpenChanged(_) => changed = true,
                 RoomOut::MeRemoved { .. } | RoomOut::AccessChanged => {
                     changed = true;
                     access = true;
@@ -1282,6 +1283,16 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         self.with_hub(room, |hub, env| hub.request(env, op, None))
     }
 
+    /// For 12 h from now, by this clock.
+    pub(super) fn mute_in_room(
+        &mut self,
+        room: RoomId,
+        who: PublicIdentity,
+    ) -> Result<(), UserError> {
+        let until = mute_until(self.local.clock.wall());
+        self.change_room(room, RoomOp::Mute { who, until })
+    }
+
     /// Alone in the room, it is left at once: nobody else would commit it.
     pub(super) fn leave_room(&mut self, room: RoomId) -> Result<(), UserError> {
         let i = self.run_index(&room).ok_or(UserError::NotInRoom)?;
@@ -1517,6 +1528,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
                 by_phrase: m.by_phrase,
             })
             .collect();
+        let wall = self.local.clock.wall();
         RoomView {
             room: room.id,
             name: state.name.clone(),
@@ -1528,6 +1540,8 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
             members,
             moderators: state.moderators.clone(),
             bans: state.bans.clone(),
+            open: run.hub.is_open(wall),
+            muted_until: run.hub.muted_until(wall),
         }
     }
 
@@ -1582,5 +1596,7 @@ fn former_view(former: &FormerRoom, me: PublicIdentity) -> RoomView {
         members: Vec::new(),
         moderators: Vec::new(),
         bans: Vec::new(),
+        open: true,
+        muted_until: None,
     }
 }

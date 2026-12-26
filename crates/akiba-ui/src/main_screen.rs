@@ -336,6 +336,11 @@ impl MainScreen {
             ParsedInput::Owner(who) => {
                 self.change(in_room("/owner")?, typed("/owner", who)?, RoomOp::Transfer)?;
             }
+            ParsedInput::Mute(who) => {
+                let room = in_room("/mute")?;
+                let who = self.talk.find_member(&room, &typed("/mute", who)?)?;
+                self.command([Command::Mute { room, who }]);
+            }
             ParsedInput::Ban(who) => {
                 let room = in_room("/ban")?;
                 let who = self.talk.find_member(&room, &typed("/ban", who)?)?;
@@ -400,8 +405,11 @@ impl MainScreen {
                 return Err(UserError::ContactOffline.to_string());
             }
             Talk::Contact(id) => Target::Contact(id),
-            Talk::Room(room) if self.talk.room_writable(&room) => Target::Room(room),
-            Talk::Room(_) => return Err("You are not in this room any more.".into()),
+            Talk::Room(room) => match self.talk.room_blocked(&room, self.clock.wall()) {
+                Some(why) => return Err(why),
+                None if self.talk.room_writable(&room) => Target::Room(room),
+                None => return Err("You are not in this room any more.".into()),
+            },
         };
         let mode = self.talk.mode_of(chat);
         self.command([Command::Send { to, mode, body }]);
@@ -562,6 +570,11 @@ impl MainScreen {
         self.command(command);
     }
 
+    pub fn toggle_moderator_required(&mut self) {
+        let command = self.panel.toggle_moderator_required(&self.talk);
+        self.command(command);
+    }
+
     /// The lifetime at this place in the settings, from the shortest.
     pub fn set_max_lifetime(&mut self, index: i32) {
         let command = self.panel.set_max_lifetime(&self.talk, index);
@@ -652,6 +665,9 @@ impl MainScreen {
             ui.global::<PhraseView>().set_time_left(left);
         }
 
+        if let Some((Talk::Room(room), _)) = self.shown {
+            self.show_blocked(ui, room);
+        }
         let rows = match self.shown {
             Some((talk, _)) => self.talk.message_rows(talk, now, self.chosen),
             None => Vec::new(),
@@ -665,6 +681,15 @@ impl MainScreen {
         let waiting = rows.iter().any(|row| row.pending);
         ui.global::<TalkView>().set_waiting(waiting);
         update(&self.messages, rows);
+    }
+
+    /// The composer of a room, greyed with the reason while nothing can be
+    /// written in it: closed, or muted until a time that passes on its own.
+    fn show_blocked(&self, ui: &AppWindow, room: RoomId) {
+        let view = ui.global::<TalkView>();
+        let blocked = self.talk.room_blocked(&room, self.clock.wall());
+        view.set_can_write(blocked.is_none());
+        view.set_blocked(blocked.unwrap_or_default().into());
     }
 
     fn refresh_talk(&mut self, ui: &AppWindow) {
@@ -736,6 +761,7 @@ impl MainScreen {
                     view.set_key(slint::format!("{}", contact.fingerprint));
                     view.set_online(contact.online);
                     view.set_can_write(self.talk.can_write(&contact.identity));
+                    view.set_blocked(UserError::ContactOffline.to_string().into());
                 }
                 view.set_room(false);
                 view.set_ended(SharedString::default());
@@ -750,7 +776,7 @@ impl MainScreen {
                 view.set_room(true);
                 view.set_ended(self.talk.room_ended(&room).unwrap_or_default().into());
                 view.set_writable(self.talk.room_writable(&room));
-                view.set_can_write(true);
+                self.show_blocked(ui, room);
                 view.set_forgettable(self.talk.forgettable(&room));
                 view.set_forget_question(self.talk.forget_question(&room).into());
                 let leave = self.talk.leave_question(&room).unwrap_or_default();

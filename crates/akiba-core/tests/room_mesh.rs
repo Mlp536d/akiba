@@ -1103,3 +1103,66 @@ async fn a_flooding_member_does_not_delay_the_others() {
         task.abort();
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_mute_and_a_closed_room_reach_the_interface_and_nothing_is_sent() {
+    use akiba_core::events::UserError;
+    let (_net, mut nodes, room) = room_with(&["lina", "mika"], 3).await;
+    let (lina, mika) = (1, 2);
+    let mika_id = nodes[mika].me();
+    for i in [0, lina, mika] {
+        let view = nodes[i].room(room, "in", |r| in_room(r, 3)).await;
+        assert!(view.open && view.muted_until.is_none());
+    }
+    nodes[0].send(Command::Mute { room, who: mika_id }).await;
+    let view = nodes[mika]
+        .room(room, "muted", |r| r.muted_until.is_some())
+        .await;
+    let until = view.muted_until.unwrap();
+    let mode = MessageMode::Ephemeral(Lifetime::DEFAULT);
+    nodes[mika]
+        .send(Command::Send {
+            to: Target::Room(room),
+            mode,
+            body: Body::Text("buy now".into()),
+        })
+        .await;
+    let refused = nodes[mika]
+        .wait("refused", |e| match e {
+            Event::Error(e @ UserError::Muted { .. }) => Some(e.clone()),
+            _ => None,
+        })
+        .await;
+    assert_eq!(refused, UserError::Muted { until });
+    assert!(!reads_within(&mut nodes[lina], room, "buy now", s(30)).await);
+
+    // Moderator required, then the owner goes: closed for the others.
+    let on = Command::ChangeRoom {
+        room,
+        op: RoomOp::ModeratorRequired(true),
+    };
+    nodes[0].send(on).await;
+    let view = nodes[lina]
+        .room(room, "required", |r| r.settings.moderator_required)
+        .await;
+    assert!(view.open, "the owner is online");
+    let kenji = nodes.remove(0);
+    kenji.quit().await;
+    let lina = lina - 1;
+    let view = nodes[lina].room(room, "closed", |r| !r.open).await;
+    assert!(!view.open);
+    nodes[lina]
+        .send(Command::Send {
+            to: Target::Room(room),
+            mode,
+            body: Body::Text("anyone?".into()),
+        })
+        .await;
+    let refused = nodes[lina]
+        .wait("refused", |e| match e {
+            Event::Error(e @ UserError::RoomClosed) => Some(e.clone()),
+            _ => None,
+        })
+        .await;
+    assert_eq!(refused.to_string(), "Closed: no owner or moderator online");
+}

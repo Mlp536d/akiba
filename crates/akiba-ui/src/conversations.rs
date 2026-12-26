@@ -512,7 +512,7 @@ fn time_left(ends: Timestamp, now: Timestamp) -> SharedString {
 }
 
 /// On this computer's clock.
-fn day_and_time(at: Timestamp) -> (SharedString, SharedString) {
+pub(crate) fn day_and_time(at: Timestamp) -> (SharedString, SharedString) {
     let utc = i64::try_from(at.0 / 1000)
         .ok()
         .and_then(|seconds| OffsetDateTime::from_unix_timestamp(seconds).ok());

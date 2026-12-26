@@ -18,7 +18,13 @@
 //!   of [`crate::mesh`]: a key already seen is not opened again;
 //! - a departure is asked by the leaver and committed by another member;
 //! - what a member missed, and the history a newcomer may see, come by the
-//!   catch-up of [`crate::catch_up`], from any member linked.
+//!   catch-up of [`crate::catch_up`], from any member linked;
+//! - with "Moderator required", the owner and each moderator online sign a
+//!   presence every [`PRESENCE_PERIOD`], relayed like a message once checked;
+//!   without one for [`akiba_proto::presence::PRESENCE_TIMEOUT`], the others
+//!   write nothing ([`RoomError::RoomClosed`]);
+//! - the messages of a muted member are neither shown nor relayed; its
+//!   commits, proposals and departure always are.
 //!
 //! Someone removed or gone, still linked, only gets what leads to the commit
 //! that says so, and nothing from it is taken. The room is saved before any
@@ -50,7 +56,8 @@ use akiba_proto::identity::{Nick, PublicIdentity};
 use akiba_proto::message::{
     Body, Lifetime, MessageKey, MessageMode, SignedMessage, Timestamp, clamp,
 };
-use akiba_proto::room::{OpRecord, Role, RoomOp, RoomState};
+use akiba_proto::presence::{PRESENCE_PERIOD, SignedPresence};
+use akiba_proto::room::{OpRecord, OpRefusal, Role, RoomOp, RoomState, mute_until};
 use akiba_proto::room_link::{
     Bucket, Held as Holding, KeyEntry, MAX_CERTS, MAX_STATES, RoomBody, RoomDigest, RoomItem,
 };
@@ -61,7 +68,7 @@ use zeroize::Zeroizing;
 use crate::catch_up::{self, CatchUp, DIGEST_PERIOD, Judge};
 use crate::mesh::{AuthorRates, Seen};
 use crate::room_link::Access;
-use crate::rooms::{PendingAdd, Room, RoomBook, RoomError, RoomStatus};
+use crate::rooms::{self, PendingAdd, Room, RoomBook, RoomError, RoomKind, RoomStatus};
 use crate::session::{COMMIT_LIMIT, COMMIT_PERIOD, CloseReason, Env, Rate, SEND_LIMIT};
 
 /// Messages accepted on a link per [`crate::session::RATE_PERIOD`]: a
@@ -110,6 +117,10 @@ const REDO_DELAY: Duration = Duration::from_secs(ROOM_WINDOW.as_secs() + 5);
 const RENEWAL_RETRY: Duration = Duration::from_secs(60);
 /// A departure nobody commits keeps everyone from writing: a renewal ends it.
 const BLOCKED_TIMEOUT: Duration = Duration::from_secs(60);
+/// One presence per author is taken, and passed on, in this time at most.
+const PRESENCE_PACE: Duration = Duration::from_secs(PRESENCE_PERIOD.as_secs() / 2);
+/// The kind of every room so far: private, never listed.
+const KIND: RoomKind = RoomKind::Unlisted;
 
 /// What the caller must do or show.
 // Kept unboxed: handled one at a time.
@@ -160,6 +171,8 @@ pub enum RoomOut {
     ClockDiffers { who: PublicIdentity },
     /// `who`, called, has all the links it takes: call another member.
     Busy { who: PublicIdentity },
+    /// The room opened, or closed, for writing.
+    OpenChanged(bool),
 }
 
 pub type Outs = Vec<RoomOut>;
@@ -271,6 +284,12 @@ struct Held {
     commit: IncomingRoomCommit,
 }
 
+/// The last presence taken from the owner or a moderator, and when.
+struct Heard {
+    presence: SignedPresence,
+    since: Duration,
+}
+
 /// A departure asked in this epoch.
 struct Departure {
     proposal: Vec<u8>,
@@ -368,6 +387,15 @@ pub struct RoomHub {
     started: bool,
     /// The nickname this member's card must show, once a renewal carries it.
     nick: Option<Nick>,
+    /// The last presence of each owner or moderator: one each at most.
+    presences: HashMap<PublicIdentity, Heard>,
+    /// When this member last signed its own.
+    presence_sent: Option<Duration>,
+    /// When "Moderator required" came on here: by a commit of the owner, who
+    /// was online then, so it counts as a presence.
+    required_at: Option<Timestamp>,
+    /// Whether the room took messages at the end of the last call.
+    open: bool,
     /// The room changed since it was last saved.
     dirty: bool,
     broken: bool,
@@ -416,6 +444,10 @@ impl RoomHub {
             refused: HashSet::new(),
             started: false,
             nick: None,
+            presences: HashMap::new(),
+            presence_sent: None,
+            required_at: None,
+            open: true,
             dirty: false,
             broken: false,
             full: false,
@@ -469,6 +501,7 @@ impl RoomHub {
             hub.links.insert(key, Link::new(who, granted, now));
             hub.send_head(&key, now, out);
             if granted == Access::Member {
+                hub.share_presences(env, &key, out);
                 hub.send_digest(env, &key, out)?;
                 hub.send_candidates(&key, out);
                 if let Some((epoch, request)) = &hub.leaving
@@ -531,6 +564,14 @@ impl RoomHub {
         key_package: Option<Vec<u8>>,
     ) -> Result<Outs, RoomError> {
         self.ensure_in()?;
+        // A mute lasts 12 h from now, by this clock: no other end is made.
+        if let RoomOp::Mute { until, .. } = &op {
+            let due = mute_until(env.clock.wall()).0;
+            let skew = u64::try_from(MAX_FUTURE_SKEW.as_millis()).unwrap_or(0);
+            if until.0.abs_diff(due) > skew {
+                return Err(MlsError::Refused(Refusal::Op(OpRefusal::NotAllowed)).into());
+            }
+        }
         self.call(env, |hub, env, out| {
             hub.commit_op(env, op, key_package, out)
         })
@@ -574,6 +615,13 @@ impl RoomHub {
         self.ensure_in()?;
         self.call(env, |hub, env, out| {
             let wall = env.clock.wall();
+            // Refused here, with the reason: never sent to be dropped.
+            if let Some(until) = hub.muted_until(wall) {
+                return Err(RoomError::Muted { until });
+            }
+            if !hub.is_open(wall) {
+                return Err(RoomError::RoomClosed);
+            }
             if mode == MessageMode::Permanent && catch_up::ephemeral_only(hub.state(), wall) {
                 return Err(RoomError::EphemeralOnly);
             }
@@ -652,6 +700,37 @@ impl RoomHub {
         self.room.group.state()
     }
 
+    /// Whether the room takes messages at `now`: always for its owner and
+    /// moderators, who are online themselves; for the others, as
+    /// [`rooms::is_open`] says from the presences taken.
+    pub fn is_open(&self, now: Timestamp) -> bool {
+        let state = self.state();
+        if self.is_staff(&self.me()) {
+            return true;
+        }
+        let last = self
+            .presences
+            .iter()
+            .filter(|(who, _)| self.is_staff(who))
+            // Dated ahead by a clock that runs fast: counted from now.
+            .map(|(_, heard)| heard.presence.presence.at.min(now))
+            .chain(self.required_at)
+            .max();
+        rooms::is_open(state, KIND, last, now)
+    }
+
+    /// Until when this member is muted here, if it is at `now`.
+    pub fn muted_until(&self, now: Timestamp) -> Option<Timestamp> {
+        if !self.active() {
+            return None;
+        }
+        rooms::muted_until(self.state(), &self.me(), now)
+    }
+
+    fn is_staff(&self, who: &PublicIdentity) -> bool {
+        matches!(self.state().role(who), Some(Role::Owner | Role::Moderator))
+    }
+
     /// The longest an ephemeral message lives here, whatever its author chose.
     pub fn max_lifetime(&self) -> Lifetime {
         self.state().settings.max_lifetime
@@ -700,18 +779,28 @@ impl RoomHub {
             self.reach = reach;
             out.push(RoomOut::AccessChanged);
         }
+        let open = self.is_open(env.clock.wall());
+        if self.active() && open != self.open {
+            out.push(RoomOut::OpenChanged(open));
+        }
+        self.open = open;
         Ok(out)
     }
 
     /// Once: the commit left pending by the last run goes back into the window,
-    /// and the last change of branch still counts.
-    fn start<C: Clock + Clone>(&mut self, env: &Env<'_, C>) {
+    /// the last change of branch still counts, and the messages held follow the
+    /// room's longest lifetime (lowered while it was not open here: left and
+    /// joined again, for one).
+    fn start<C: Clock + Clone>(&mut self, env: &mut Env<'_, C>) {
         if std::mem::replace(&mut self.started, true) {
             return;
         }
         let (now, wall) = (env.clock.mono(), env.clock.wall());
         self.epoch_since = now;
         self.reach = self.reach_now(wall);
+        self.open = self.is_open(wall);
+        // Never lengthened: safe whatever was held.
+        env.ephemeral.shorten(&self.room.id, self.max_lifetime());
         // The last return, before the restart, counts. A clock set back since
         // waits the whole period.
         if let Some(at) = self.room.switched_at {
@@ -874,6 +963,7 @@ impl RoomHub {
             RoomBody::ItemsWanted(keys) => self.serve_items(env, &key, &keys, out)?,
             RoomBody::Items(items) => self.on_items(env, &key, items, out)?,
             RoomBody::Pong => {}
+            RoomBody::Presence(presence) => self.on_presence(env, &key, presence, out)?,
             // Put together by the link, never seen here.
             RoomBody::Part { .. } => return Err(BAD),
         }
@@ -1771,6 +1861,7 @@ impl RoomHub {
         let wall = env.clock.wall();
         let before = self.state();
         let rev = before.rev;
+        let required = before.settings.moderator_required;
         let members: HashSet<_> = before.members.iter().map(|m| m.who).collect();
         let (committer, change, welcome) = match which {
             Merging::Own => {
@@ -1801,6 +1892,9 @@ impl RoomHub {
         };
         self.dirty = true;
         self.new_epoch(env.clock.mono());
+        if !required && self.state().settings.moderator_required {
+            self.required_at = Some(wall);
+        }
         let me = self.me();
         if !self.room.group.is_member() {
             let left = matches!(&change, Some(r) if r.op == RoomOp::Leave(me));
@@ -2284,6 +2378,11 @@ impl RoomHub {
         if !theirs {
             return Ok(None);
         }
+        // Muted: neither shown, nor kept, nor relayed.
+        let sent_at = message.message.sent_at;
+        if rooms::silenced(self.state(), &sender, sent_at, env.clock.wall()) {
+            return Ok(None);
+        }
         let max = self.max_lifetime();
         let new = match message.message.mode {
             MessageMode::Ephemeral(_) => match env.ephemeral.insert_within(message.clone(), max) {
@@ -2445,6 +2544,95 @@ impl RoomHub {
             }
         }
         Ok(())
+    }
+
+    // Presence of the owner and the moderators.
+
+    /// A presence from the link `key`: taken and passed on only if it is of
+    /// this room, by its owner or a moderator, new enough, not dated too far
+    /// ahead, the first of its author for [`PRESENCE_PACE`], and signed by it.
+    /// Anything else is dropped without a word; a false signature closes the
+    /// link: honest relays pass on only what they checked.
+    fn on_presence<C: Clock + Clone>(
+        &mut self,
+        env: &mut Env<'_, C>,
+        key: &[u8; 32],
+        presence: SignedPresence,
+        out: &mut Outs,
+    ) -> Step {
+        let (now, wall) = (env.clock.mono(), env.clock.wall());
+        let by = presence.presence.by;
+        let wanted = presence.presence.room == self.room.id
+            && by != self.me()
+            && self.is_staff(&by)
+            && presence.is_current(wall, MAX_FUTURE_SKEW)
+            && self.presences.get(&by).is_none_or(|last| {
+                presence.presence.at > last.presence.presence.at
+                    && now >= last.since + PRESENCE_PACE
+            });
+        if !wanted {
+            return Ok(());
+        }
+        if presence.verify().is_err() {
+            return Err(BAD);
+        }
+        let except = [*key, by.to_bytes()];
+        self.broadcast(&RoomBody::Presence(presence.clone()), &except, out);
+        self.presences.insert(
+            by,
+            Heard {
+                presence,
+                since: now,
+            },
+        );
+        Ok(())
+    }
+
+    /// Where presences are needed: the own one every [`PRESENCE_PERIOD`], for
+    /// the owner or a moderator; those of others who are no longer either go.
+    fn tick_presence<C: Clock + Clone>(&mut self, env: &Env<'_, C>, out: &mut Outs) {
+        let staff: HashSet<PublicIdentity> = self
+            .state()
+            .moderators
+            .iter()
+            .copied()
+            .chain(self.state().owner)
+            .collect();
+        self.presences.retain(|who, _| staff.contains(who));
+        if !rooms::needs_presence(self.state(), KIND) || !staff.contains(&self.me()) {
+            return;
+        }
+        let now = env.clock.mono();
+        if self
+            .presence_sent
+            .is_some_and(|sent| now < sent + PRESENCE_PERIOD)
+        {
+            return;
+        }
+        self.presence_sent = Some(now);
+        let presence = SignedPresence::sign(env.me, self.room.id, env.clock.wall());
+        self.broadcast(&RoomBody::Presence(presence), &[], out);
+    }
+
+    /// To a member just linked, where presences are needed: the own one, as
+    /// the owner or a moderator, and those taken that still count.
+    fn share_presences<C: Clock + Clone>(&self, env: &Env<'_, C>, key: &[u8; 32], out: &mut Outs) {
+        let Some(peer) = self.links.get(key).map(|l| l.peer) else {
+            return;
+        };
+        if !rooms::needs_presence(self.state(), KIND) {
+            return;
+        }
+        let wall = env.clock.wall();
+        if self.is_staff(&self.me()) {
+            let own = SignedPresence::sign(env.me, self.room.id, wall);
+            out.push(send(peer, RoomBody::Presence(own)));
+        }
+        for (who, heard) in &self.presences {
+            if *who != peer && heard.presence.is_current(wall, MAX_FUTURE_SKEW) {
+                out.push(send(peer, RoomBody::Presence(heard.presence.clone())));
+            }
+        }
     }
 
     // Catch-up.
@@ -2638,7 +2826,8 @@ impl RoomHub {
             let author = entry.key.author;
             let worth = !self.refused.contains(&entry.key)
                 && own.admits(mode, entry.at)
-                && catch_up::known(self.state(), &author);
+                && catch_up::known(self.state(), &author)
+                && !rooms::silenced(self.state(), &author, entry.at, env.clock.wall());
             if !worth {
                 continue;
             }
@@ -2711,9 +2900,21 @@ impl RoomHub {
         let mut deletions = Vec::new();
         let mut again = Vec::new();
         let mut last = Vec::new();
+        let wall = env.clock.wall();
         for (item, entry) in taken {
             match item {
                 RoomItem::Message(message) => match self.judge(own).message(&message) {
+                    // Written while muted, or coming while it is: never taken.
+                    catch_up::Verdict::Take
+                        if rooms::silenced(
+                            self.state(),
+                            &message.message.author,
+                            message.message.sent_at,
+                            wall,
+                        ) =>
+                    {
+                        last.push(entry.key);
+                    }
                     catch_up::Verdict::Take => match message.message.mode {
                         MessageMode::Permanent => permanents.push(message),
                         MessageMode::Ephemeral(_) => match env
@@ -2854,6 +3055,7 @@ impl RoomHub {
             return Ok(());
         }
         self.tick_links(now, out);
+        self.tick_presence(env, out);
         self.tick_catch_up(env, out)?;
         self.commit_departure(env, out)?;
         self.ask_to_leave(env, out)?;
@@ -2936,6 +3138,10 @@ impl RoomHub {
         // first tried, maybe days ago, is not the newcomer's.
         if let RoomOp::Add { at, .. } = &mut op {
             *at = (*at).max(env.clock.wall());
+        }
+        // So is a mute: 12 h from when it is made.
+        if let RoomOp::Mute { until, .. } = &mut op {
+            *until = (*until).max(mute_until(env.clock.wall()));
         }
         match self.commit_op(env, op, key_package, out) {
             // It no longer means anything, or is not ours to make any more.

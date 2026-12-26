@@ -13,7 +13,6 @@ use akiba_proto::message::RoomId;
 use akiba_proto::room::{Authority, OpRecord, Rank, RoomName, RoomOp, RoomState, Topic};
 use common::room::{T0, card, expect_commit, forge_external, forge_raw};
 use proptest::prelude::*;
-use sha2::{Digest, Sha256};
 
 const ROOM: RoomId = RoomId([3u8; 32]);
 
@@ -1081,13 +1080,9 @@ struct Side {
 
 /// The state digest of a cert of `version`: SHA-256 of the domain and the
 /// state encoded as that version encodes it.
+/// As the cert of `version` names it: versions 2 and 3 in their own layout.
 fn digest_in(version: u16, state: &RoomState) -> [u8; 32] {
-    let bytes = postcard::to_allocvec(&(version, state)).unwrap();
-    Sha256::new()
-        .chain_update(b"akiba/room/state/v1")
-        .chain_update(bytes)
-        .finalize()
-        .into()
+    state_digest(version, state)
 }
 
 impl Side {

@@ -1,14 +1,14 @@
 //! The private rooms' half of [`Conversations`]: who is in which room, with which role,
 //! how each one is named, and what the window says of a room.
 
-use akiba_core::events::{RoomMember, RoomView};
+use akiba_core::events::{RoomMember, RoomView, UserError};
 use akiba_core::rooms::RoomStatus;
 use akiba_proto::identity::{Nick, PublicIdentity};
-use akiba_proto::message::{Lifetime, MessageMode, RoomId, clamp};
+use akiba_proto::message::{Lifetime, MessageMode, RoomId, Timestamp, clamp};
 use akiba_proto::room::{OpRecord, Role, RoomName, RoomOp};
 use slint::SharedString;
 
-use crate::conversations::{Conversations, LIFETIMES, Talk, spell_lifetime};
+use crate::conversations::{Conversations, LIFETIMES, Talk, day_and_time, spell_lifetime};
 use crate::{MemberRow, RoomRow};
 
 /// What the window says of a room the person cannot read.
@@ -376,6 +376,15 @@ impl Conversations {
             RoomOp::MaxLifetime(max) => {
                 format!("ephemeral messages last {} at most", spell_lifetime(*max))
             }
+            RoomOp::ModeratorRequired(true) => {
+                "the room now needs its owner or a moderator online".into()
+            }
+            RoomOp::ModeratorRequired(false) => {
+                "the room no longer needs its owner or a moderator online".into()
+            }
+            RoomOp::Mute { who: muted, .. } => {
+                format!("{} was muted for 12 h by {by}", who(muted))
+            }
         }
     }
 
@@ -459,6 +468,20 @@ impl Conversations {
             choices.push(MessageMode::Permanent);
         }
         choices
+    }
+
+    /// Why this person cannot write in this room now, while still in it: closed
+    /// for want of its owner or a moderator online, or muted.
+    pub fn room_blocked(&self, id: &RoomId, now: Timestamp) -> Option<String> {
+        let room = self.room_view(id)?;
+        if room.status != RoomStatus::Active {
+            return None;
+        }
+        if let Some(until) = room.muted_until.filter(|until| now < *until) {
+            let (_, time) = day_and_time(until);
+            return Some(format!("You are muted until {time}"));
+        }
+        (!room.open).then(|| UserError::RoomClosed.to_string())
     }
 
     pub fn room_writable(&self, id: &RoomId) -> bool {

@@ -750,6 +750,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
             Command::Invite { room, who } => self.invite(room, who)?,
             Command::AnswerInvite { id, accept } => self.answer_invite(id, accept)?,
             Command::ChangeRoom { room, op } => self.change_room(room, op)?,
+            Command::Mute { room, who } => self.mute_in_room(room, who)?,
             Command::LeaveRoom(room) => self.leave_room(room)?,
             Command::ForgetRoom(room) => self.forget_room(room)?,
             Command::SetNick(nick) => {

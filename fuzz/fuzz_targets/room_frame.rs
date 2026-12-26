@@ -2,10 +2,12 @@
 //! what decodes encodes back to the same value. The input is also fed to the
 //! assembly of bodies sent in parts, both as frames and as their pieces, and
 //! to the reading of who an opening of any version says it is. A message
-//! decoded keeps within its bound, with the key it is relayed under.
+//! decoded keeps within its bound, with the key it is relayed under; so does a
+//! presence, which never panics when checked.
 #![no_main]
 
 use akiba_proto::PROTOCOL_VERSION;
+use akiba_proto::presence::MAX_PRESENCE_BYTES;
 use akiba_proto::room_link::{
     MAX_LIVE_BYTES, Parts, RoomBody, RoomOpening, claimed_opening_identity, decode_body, decode_opening,
     decode_proof, encode_opening, encode_proof,
@@ -27,6 +29,10 @@ fuzz_target!(|data: &[u8]| {
     {
         if let RoomBody::Live { bytes, .. } = &body {
             assert!(bytes.len() <= MAX_LIVE_BYTES);
+        }
+        if let RoomBody::Presence(presence) = &body {
+            assert!(presence.encode().len() <= MAX_PRESENCE_BYTES);
+            let _ = presence.verify();
         }
         let frames = Parts::split(&body).expect("what decodes can be sent");
         let mut parts = Parts::default();

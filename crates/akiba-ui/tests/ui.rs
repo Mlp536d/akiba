@@ -2564,6 +2564,8 @@ fn room(id: RoomId, name: &str, me: &PublicIdentity, members: Vec<RoomMember>) -
             .collect(),
         members,
         bans: Vec::new(),
+        open: true,
+        muted_until: None,
     }
 }
 
@@ -3051,6 +3053,8 @@ fn a_removed_room_is_read_only_and_says_by_whom() {
         members: Vec::new(),
         moderators: Vec::new(),
         bans: Vec::new(),
+        open: true,
+        muted_until: None,
     };
     for (status, label, says) in [
         (
@@ -3257,10 +3261,11 @@ impl Main {
 }
 
 /// Everything a member's menu could hold, about `name`.
-fn every_action(name: &str) -> [String; 5] {
+fn every_action(name: &str) -> [String; 6] {
     [
         format!("Make {name} a moderator"),
         format!("Remove {name} as moderator"),
+        format!("Mute {name} for 12 h"),
         format!("Kick {name}"),
         format!("Ban {name}"),
         format!("Make {name} the owner"),
@@ -3306,6 +3311,7 @@ fn only_allowed_actions_are_offered() {
         expect(
             &[
                 "Make {} a moderator",
+                "Mute {} for 12 h",
                 "Kick {}",
                 "Ban {}",
                 "Make {} the owner"
@@ -3318,6 +3324,7 @@ fn only_allowed_actions_are_offered() {
         expect(
             &[
                 "Remove {} as moderator",
+                "Mute {} for 12 h",
                 "Kick {}",
                 "Ban {}",
                 "Make {} the owner"
@@ -3345,11 +3352,11 @@ fn only_allowed_actions_are_offered() {
     );
     assert_eq!(
         offered("noor, moderator, offline", "noor"),
-        expect(&["Kick {}", "Ban {}"], "noor")
+        expect(&["Mute {} for 12 h", "Kick {}", "Ban {}"], "noor")
     );
     assert_eq!(
         offered("sam, member, offline", "sam"),
-        expect(&["Kick {}", "Ban {}"], "sam")
+        expect(&["Mute {} for 12 h", "Kick {}", "Ban {}"], "sam")
     );
     assert!(offered("kenji, moderator, online", "kenji").is_empty());
 
@@ -3712,6 +3719,8 @@ fn settings_are_read_only_for_a_moderator() {
         "sam",
     ]);
     main.hides("Message #family");
+    main.app.click("Moderator required, off");
+    assert_eq!(main.change_in(family), RoomOp::ModeratorRequired(true));
     main.app.click("Ephemeral only, off");
     assert_eq!(
         main.change_in(family),
@@ -3896,4 +3905,84 @@ fn the_time_left_follows_a_lowered_max_lifetime_and_never_a_raised_one() {
     main.event(Event::Rooms(vec![view(Lifetime::H24)]));
     main.shows(&["ephemeral, 3h59 left"]);
     main.hides("23h59");
+}
+
+#[test]
+fn mute_asks_the_core_for_12_h_from_the_menu_or_the_command() {
+    let main = Main::with(&["lina"]);
+    let (family, sam) = main.family();
+    main.app.click("#family, private room");
+    main.say("/mute sam");
+    match main.commands().as_slice() {
+        [Command::Mute { room, who }] => assert_eq!((*room, *who), (family, sam)),
+        other => panic!("{other:?} {}", main.notice()),
+    }
+    main.say("/mute");
+    assert!(main.commands().is_empty());
+    assert!(
+        main.notice().contains("Write: /mute nickname"),
+        "{}",
+        main.notice()
+    );
+    main.say("/mute orin");
+    assert!(main.commands().is_empty());
+    main.app.click("sam, member, offline");
+    main.app.click("Mute sam for 12 h");
+    match main.commands().as_slice() {
+        [Command::Mute { room, who }] => assert_eq!((*room, *who), (family, sam)),
+        other => panic!("{other:?}"),
+    }
+    // A notice says it in the room.
+    let at = main.app.clock.wall();
+    main.notice_in(
+        family,
+        main.me,
+        RoomOp::Mute {
+            who: sam,
+            until: Timestamp(at.0 + 12 * HOUR * 1000),
+        },
+    );
+    main.shows(&["sam was muted for 12 h by kenji"]);
+}
+
+#[test]
+fn a_closed_room_or_a_mute_greys_the_composer_and_says_why() {
+    const CLOSED: &str = "Closed: no owner or moderator online";
+    let main = Main::with(&["lina"]);
+    let (family, _) = main.family();
+    let lina = main.people[0].id;
+    let members = || {
+        vec![
+            member(lina, "lina", Role::Owner, false),
+            member(main.me, "kenji", Role::Member, true),
+        ]
+    };
+    let mut view = room(family, "#family", &main.me, members());
+    view.open = false;
+    main.event(Event::Rooms(vec![view]));
+    main.app.click("#family, private room");
+    let greyed = || main.composer().accessible_enabled() == Some(false);
+    let placeholder = || main.composer().accessible_placeholder_text().unwrap();
+    assert!(greyed());
+    assert_eq!(placeholder(), CLOSED);
+    main.say("anyone?");
+    assert!(main.commands().is_empty());
+
+    // Muted: until when, by this clock; then it passes on its own.
+    let until = Timestamp(main.app.clock.wall().0 + 12 * HOUR * 1000);
+    let mut view = room(family, "#family", &main.me, members());
+    view.muted_until = Some(until);
+    main.event(Event::Rooms(vec![view]));
+    assert!(greyed());
+    assert!(
+        placeholder().starts_with("You are muted until "),
+        "{}",
+        placeholder()
+    );
+    main.say("buy now");
+    assert!(main.commands().is_empty());
+    main.pass(12 * HOUR + 1);
+    assert!(!greyed());
+    main.say("back");
+    assert!(matches!(main.commands().as_slice(), [Command::Send { .. }]));
 }
