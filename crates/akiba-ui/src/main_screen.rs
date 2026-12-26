@@ -108,6 +108,7 @@ impl MainScreen {
                 let given_up = self.phrase.created(id, phrase, expires_at, mono);
                 self.command(given_up);
             }
+            Event::PhraseCancelled { invite, reason } => self.phrase.cancelled(invite, reason),
             Event::ExchangeCode {
                 id,
                 code,

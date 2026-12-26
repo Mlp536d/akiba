@@ -229,6 +229,23 @@ pub struct MessageView {
     pub state: MessageState,
 }
 
+/// Why a phrase issued here was cancelled without the person asking.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CancelReason {
+    /// Too many calls were closed without a hello.
+    Contested,
+}
+
+impl fmt::Display for CancelReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            CancelReason::Contested => {
+                f.write_str("Someone else is using this passphrase. It was cancelled.")
+            }
+        }
+    }
+}
+
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug)]
 pub enum Event {
@@ -240,6 +257,11 @@ pub enum Event {
         id: InviteId,
         phrase: PhraseText,
         expires_at: Timestamp,
+    },
+    /// The phrase can no longer be used; nobody was added by it.
+    PhraseCancelled {
+        invite: InviteId,
+        reason: CancelReason,
     },
     /// Compare the code with the other person, then confirm or reject. Show the
     /// nick and the fingerprint as well.

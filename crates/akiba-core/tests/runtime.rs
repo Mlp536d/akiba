@@ -9,12 +9,12 @@ use std::time::Duration;
 use akiba_core::Connection;
 use akiba_core::contacts::{Contact, ContactBook, MAX_CONTACTS, OnionKeys};
 use akiba_core::events::{
-    Command, ContactView, Event, ExchangeId, ExchangeOutcome, MessageState, MessageView,
-    PhraseText, Target, UserError,
+    CancelReason, Command, ContactView, Event, ExchangeId, ExchangeOutcome, MessageState,
+    MessageView, PhraseText, Target, UserError,
 };
-use akiba_core::framing::{read_frame, write_frame};
+use akiba_core::framing::{FrameKeys, read_frame, write_frame};
 use akiba_core::handshake::{InviteId, NewContact};
-use akiba_core::phrase::{Phrase, VerificationCode};
+use akiba_core::phrase::{Phrase, PhraseKeys, VerificationCode};
 use akiba_core::runtime::{Runtime, RuntimeHandle};
 use akiba_core::session::{AuthStep, ClientAuth, ServerAuth};
 use akiba_messages::clock::{Clock, ManualClock};
@@ -22,7 +22,7 @@ use akiba_messages::permanent::{PermanentLog, Quota};
 use akiba_mls::dm::DmGroup;
 use akiba_proto::identity::{Identity, Nick, PublicIdentity};
 use akiba_proto::message::{Body, MessageKey, MessageMode, RoomId, SignedMessage, Timestamp};
-use akiba_proto::phrase::AbortReason;
+use akiba_proto::phrase::{AbortReason, PhraseMsg};
 use akiba_proto::session::{SessionBody, SessionFrame, decode_frame, encode_frame};
 use akiba_store::kdf::KdfParams;
 use akiba_store::profile::Profile;
@@ -34,7 +34,7 @@ use akiba_tor::{
     IsolationToken, OnionAddress, OnionService, Reachability, Transport,
 };
 use tempfile::TempDir;
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio::time::Instant;
 
 const FAST: KdfParams = KdfParams {
@@ -622,6 +622,149 @@ async fn a_cancelled_or_expired_phrase_leads_nowhere() {
     tokio::time::sleep(s(3600)).await;
     lina.join(&expired).await;
     assert_eq!(lina.error().await, UserError::PhraseUnreachable);
+}
+
+// Silent callers: someone who has the phrase, reaches its service and says nothing.
+
+/// A call to the service of `phrase` that never sends a frame.
+async fn silent_caller(net: &MemNetwork, phrase: &PhraseText) -> tokio::io::DuplexStream {
+    let phrase = Phrase::parse(phrase.as_str()).unwrap();
+    let keys = PhraseKeys::derive_with(&phrase, &FAST).unwrap();
+    let transport = net.transport();
+    let onion = keys.onion().address();
+    transport
+        .set_client_key(&onion, Some(&keys.client_auth()))
+        .unwrap();
+    let stream = transport
+        .connect_once(&onion, IsolationToken::fresh(), s(10))
+        .await
+        .unwrap();
+    // The runtime takes the calls in the order they were made.
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    stream
+}
+
+/// How long until the other side closes `stream`.
+async fn closed_after(mut stream: tokio::io::DuplexStream) -> Duration {
+    let start = Instant::now();
+    let mut rest = Vec::new();
+    tokio::time::timeout(s(60), stream.read_to_end(&mut rest))
+        .await
+        .expect("never closed")
+        .unwrap();
+    start.elapsed()
+}
+
+fn contested(e: &Event) -> Option<InviteId> {
+    match e {
+        Event::PhraseCancelled {
+            invite,
+            reason: CancelReason::Contested,
+        } => Some(*invite),
+        _ => None,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_silent_caller_is_cut_after_15_s() {
+    let (net, mut kenji, _lina) = strangers();
+    let (_, phrase) = kenji.create_phrase().await;
+    let caller = silent_caller(&net, &phrase).await;
+    let after = closed_after(caller).await;
+    assert!(after >= s(14) && after <= s(17), "{after:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn four_silent_callers_do_not_keep_the_invitee_out() {
+    let (net, mut kenji, mut lina) = strangers();
+    let (_, phrase) = kenji.create_phrase().await;
+    let mut callers = Vec::new();
+    for _ in 0..4 {
+        callers.push(silent_caller(&net, &phrase).await);
+    }
+    // Every place is taken: the oldest silent caller leaves its own.
+    lina.join(&phrase).await;
+    let (kenji_id, ..) = kenji.code().await;
+    let (lina_id, ..) = lina.code().await;
+    for caller in callers {
+        assert!(closed_after(caller).await <= s(17));
+    }
+    // The phrase is spent: the callers cut since then change nothing.
+    assert!(kenji.within(s(5), contested).await.is_none());
+    kenji.send(Command::ConfirmCode(kenji_id)).await;
+    lina.send(Command::ConfirmCode(lina_id)).await;
+    for node in [&mut kenji, &mut lina] {
+        assert!(matches!(node.ended().await, ExchangeOutcome::Added(_)));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_third_cut_caller_cancels_the_phrase() {
+    let (net, mut kenji, mut lina) = strangers();
+    let (invite, phrase) = kenji.create_phrase().await;
+    let _first = silent_caller(&net, &phrase).await;
+    let _second = silent_caller(&net, &phrase).await;
+    assert!(kenji.within(s(30), contested).await.is_none());
+    let _third = silent_caller(&net, &phrase).await;
+    assert_eq!(kenji.wait("cancelled", contested).await, invite);
+    assert_eq!(
+        CancelReason::Contested.to_string(),
+        "Someone else is using this passphrase. It was cancelled."
+    );
+    lina.join(&phrase).await;
+    assert_eq!(lina.error().await, UserError::PhraseUnreachable);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_caller_that_hangs_up_silent_counts_as_cut() {
+    let (net, mut kenji, _lina) = strangers();
+    let (invite, phrase) = kenji.create_phrase().await;
+    for _ in 0..3 {
+        drop(silent_caller(&net, &phrase).await);
+    }
+    assert_eq!(kenji.wait("cancelled", contested).await, invite);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_junk_first_frame_counts_as_cut() {
+    let (net, mut kenji, mut lina) = strangers();
+    let (invite, phrase) = kenji.create_phrase().await;
+    for _ in 0..2 {
+        let mut caller = silent_caller(&net, &phrase).await;
+        write_frame(&mut caller, b"junk").await.unwrap();
+        assert!(closed_after(caller).await < s(1));
+    }
+    assert!(kenji.within(s(1), contested).await.is_none());
+    // Readable, but not a start.
+    let keys = PhraseKeys::derive_with(&Phrase::parse(phrase.as_str()).unwrap(), &FAST).unwrap();
+    let (mut sealer, _) = FrameKeys::joiner(keys.handshake_key()).split();
+    let reason = AbortReason::Cancelled;
+    let frame = sealer.seal(&PhraseMsg::Abort { reason }).unwrap();
+    let mut caller = silent_caller(&net, &phrase).await;
+    write_frame(&mut caller, &frame).await.unwrap();
+    assert_eq!(kenji.wait("cancelled", contested).await, invite);
+    lina.join(&phrase).await;
+    assert_eq!(lina.error().await, UserError::PhraseUnreachable);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_evicted_silent_caller_counts_as_cut() {
+    let (net, mut kenji, _lina) = strangers();
+    let (invite, phrase) = kenji.create_phrase().await;
+    let mut callers = Vec::new();
+    // Four places, then three more callers.
+    for _ in 0..6 {
+        callers.push(silent_caller(&net, &phrase).await);
+    }
+    assert!(kenji.within(s(1), contested).await.is_none());
+    let start = Instant::now();
+    let _seventh = silent_caller(&net, &phrase).await;
+    assert_eq!(kenji.wait("cancelled", contested).await, invite);
+    assert!(start.elapsed() < s(5));
+    // The callers still there are closed with the phrase.
+    for caller in callers {
+        assert!(closed_after(caller).await < s(1));
+    }
 }
 
 #[tokio::test(start_paused = true)]

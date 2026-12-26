@@ -44,8 +44,8 @@ use tracing::{debug, info, warn};
 
 use crate::contacts::{ContactBook, OnionKeys};
 use crate::events::{
-    Command, ContactView, Event, ExchangeId, ExchangeOutcome, MessageState, MessageView,
-    PhraseText, Target, UserError,
+    CancelReason, Command, ContactView, Event, ExchangeId, ExchangeOutcome, MessageState,
+    MessageView, PhraseText, Target, UserError,
 };
 use crate::framing::{FrameCryptoError, FrameKeys, FrameOpener, FrameSealer};
 use crate::handshake::{
@@ -93,6 +93,10 @@ const MAX_CALLS: usize = 8;
 /// service and on each phrase's.
 const MAX_CALLERS: usize = 64;
 const MAX_PHRASE_CALLERS: usize = 4;
+/// For a caller of a phrase's service to send its first frame, a hello.
+const FIRST_FRAME_DEADLINE: Duration = Duration::from_secs(15);
+/// Calls closed without a hello before the phrase is cancelled: someone else has it.
+const MAX_CUT_CALLERS: u8 = 3;
 const SERVICE_RETRY: Duration = Duration::from_secs(60);
 /// Permanent messages shown per contact at the start, and per page after.
 const HISTORY: usize = 200;
@@ -512,6 +516,14 @@ struct Exchange {
     side: Side,
 }
 
+impl Exchange {
+    /// The phrase, if this is a caller of its service that has not said hello yet: a
+    /// connection is kept past its first frame only once it has an `id`.
+    fn silent_caller_of(&self) -> Option<InviteId> {
+        self.invite.filter(|_| self.id.is_none())
+    }
+}
+
 // Kept unboxed: `Exchange` is boxed.
 #[allow(clippy::large_enum_variant)]
 enum Side {
@@ -554,6 +566,10 @@ struct Issued {
     wall_end: Timestamp,
     /// Accepts on the temporary service, and stops it when dropped.
     service: Arc<Task>,
+    /// Calls closed without a hello.
+    cut: u8,
+    /// An exchange started: the phrase can no longer be cancelled by its callers.
+    spent: bool,
 }
 
 /// A phrase typed here, until the connection is made.
@@ -965,8 +981,12 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
             Stage::Exchange(exchange) => match frame {
                 Some(frame) => self.on_exchange_frame(id, link, deadline, exchange, &frame),
                 None => {
+                    let silent = exchange.silent_caller_of();
                     let outcome = self.interrupted(&exchange);
                     self.exchange_over(&exchange, outcome);
+                    if let Some(invite) = silent {
+                        self.caller_cut(invite);
+                    }
                 }
             },
             Stage::RoomIncoming(room, auth) => {
@@ -989,7 +1009,11 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
             Stage::Incoming(_) | Stage::Session(_) => {}
             Stage::Outgoing(_, contact) => self.call_ended(contact),
             Stage::Exchange(exchange) => {
+                let silent = exchange.silent_caller_of();
                 self.abort(&connection.link, exchange, AbortReason::Expired);
+                if let Some(invite) = silent {
+                    self.caller_cut(invite);
+                }
             }
             stage @ (Stage::RoomIncoming(..) | Stage::RoomOutgoing(..) | Stage::RoomLinked(..)) => {
                 self.on_room_deadline(stage)
