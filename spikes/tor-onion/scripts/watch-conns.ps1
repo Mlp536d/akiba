@@ -9,6 +9,8 @@ param(
     [int]$IntervalMs = 500,
     [string[]]$Names = @('spike-tor', 'lyrebird', 'ti-check')
 )
+# pwsh -File passes 'a,b' as one string: split it.
+$Names = $Names -split ','
 $PID | Out-File -FilePath "$Out.pid" -Encoding ascii
 $seen = @{}
 "time,pid,process,proto,local,remote_addr,remote_port,state" | Out-File -FilePath $Out -Encoding utf8

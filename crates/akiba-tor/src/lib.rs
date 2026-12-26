@@ -10,6 +10,7 @@ mod arti;
 mod authz;
 pub mod bridges;
 mod keys;
+mod lyrebird;
 pub mod mem;
 pub mod problems;
 mod reach;
