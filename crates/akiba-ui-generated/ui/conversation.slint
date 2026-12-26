@@ -101,8 +101,13 @@ export global TalkView {
     in property <bool> forgettable;
     in property <string> forget-question;
     in property <string> leave-question;
-    // The room takes ephemeral messages only: the mode is not a choice.
+    // The room takes ephemeral messages only: permanent is not a choice.
     in property <bool> mode-locked;
+    // What the next message goes as: "Ephemeral 4 h", "Permanent".
+    in property <string> mode-text;
+    // The menu of the mode button: the lifetimes the room allows, then "Permanent".
+    in property <[string]> mode-choices;
+    in-out property <bool> choosing-mode;
     // The panel that creates a room is open.
     in property <bool> creating;
     in property <[MessageRow]> messages;
@@ -127,7 +132,8 @@ export global TalkView {
     // Asked first by the window.
     callback forget();
     callback leave();
-    callback toggle-mode();
+    // The choice at this place in `mode-choices`.
+    callback choose-mode(int);
     // The draft goes away, unless a notice says what is wrong with it.
     callback submit(string);
     // False: refused, with a notice.
@@ -1024,7 +1030,7 @@ export component ConversationScreen inherits VerticalLayout {
         padding-right: 12px;
         padding-bottom: 6px;
         Paragraph {
-            text: TalkView.room ? "Delivered once a member is online. Ephemeral messages are lost after 12 h or when you close Akiba." : "Delivered only when you are both online. Ephemeral messages are lost after 12 h or when you close Akiba.";
+            text: TalkView.room ? "Delivered once a member is online. Ephemeral messages are lost when their time is up or when you close Akiba." : "Delivered only when you are both online. Ephemeral messages are lost when their time is up or when you close Akiba.";
             font-size: 12px;
         }
     }
@@ -1033,6 +1039,34 @@ export component ConversationScreen inherits VerticalLayout {
         height: 1px;
         background: Theme.line;
     }
+    // The menu of the mode button, above the line where one writes.
+    if TalkView.writable && TalkView.choosing-mode: HorizontalLayout {
+        vertical-stretch: 0;
+        padding-left: 12px;
+        padding-right: 12px;
+        padding-top: 6px;
+        spacing: 4px;
+        alignment: start;
+        for choice[i] in TalkView.mode-choices: Btn {
+            text: choice;
+            label: choice;
+            accessible-description: choice == TalkView.mode-text ? "Chosen" : "";
+            framed: true;
+            strong: choice == TalkView.mode-text;
+            pad-y: 3px;
+            clicked => {
+                TalkView.choosing-mode = false;
+                TalkView.choose-mode(i);
+                root.write();
+            }
+        }
+        if TalkView.mode-locked: Text {
+            text: "Ephemeral only in this room";
+            color: Theme.muted;
+            font-size: 12px;
+            vertical-alignment: center;
+        }
+    }
     if TalkView.writable: HorizontalLayout {
         vertical-stretch: 0;
         padding: 8px;
@@ -1040,20 +1074,20 @@ export component ConversationScreen inherits VerticalLayout {
         padding-right: 12px;
         spacing: 8px;
         Btn {
-            text: TalkView.mode-locked ? "Ephemeral only" : TalkView.permanent ? "Permanent ▾" : "Ephemeral · 12h ▾";
-            label: TalkView.mode-locked ? "Message mode: ephemeral only, set for this room" : "Message mode: " + (TalkView.permanent ? "permanent" : "ephemeral, 12 hours");
-            accessible-description: TalkView.mode-locked ? "The room's settings allow no other" : "Switches between ephemeral and permanent";
+            text: TalkView.mode-text + " ▾";
+            label: "Message mode: " + TalkView.mode-text;
+            accessible-description: TalkView.choosing-mode ? "Closes the choice of the mode" : "Opens the choice of the mode";
             accessible-live-region: polite;
             framed: true;
             strong: true;
             bold: false;
-            clicked => { TalkView.toggle-mode(); }
+            clicked => { TalkView.choosing-mode = !TalkView.choosing-mode; }
         }
         composer := Field {
             horizontal-stretch: 1;
             bare: true;
             label: "Message " + TalkView.label;
-            placeholder: "Message " + TalkView.label + " · Enter to send" + (TalkView.mode-locked ? "" : TalkView.permanent ? " · /eph for 12 h only" : " · /perm to keep");
+            placeholder: "Message " + TalkView.label + " · Enter to send" + (TalkView.mode-locked ? " · /eph 1h for an hour" : TalkView.permanent ? " · /eph for ephemeral" : " · /perm to keep");
             text <=> TalkView.draft;
             accepted => { TalkView.submit(self.text); }
             property <int> asked: root.write-asked;

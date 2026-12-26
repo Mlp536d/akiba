@@ -77,10 +77,19 @@ pub enum Command {
     CancelJoin,
     ConfirmCode(ExchangeId),
     RejectCode(ExchangeId),
+    /// `mode`, its lifetime brought down to the room's longest; refused if a
+    /// room takes ephemeral messages only and `mode` is permanent.
     Send {
         to: Target,
         mode: MessageMode,
         body: Body,
+    },
+    /// The mode chosen in a conversation (the room of a contact's messages, or a
+    /// room), kept with the profile until changed. Told back by [`Event::Mode`]
+    /// at each start; the interface keeps it meanwhile and sends with it.
+    SetMode {
+        conversation: RoomId,
+        mode: MessageMode,
     },
     /// A new private room, with this profile as its owner, alone in it.
     CreateRoom(RoomName),
@@ -283,6 +292,12 @@ pub enum Event {
     Nick(Nick),
     /// The whole list, at the start and after every change.
     Contacts(Vec<ContactView>),
+    /// The mode chosen in a conversation, at the start: one for each
+    /// conversation where one was chosen.
+    Mode {
+        conversation: RoomId,
+        mode: MessageMode,
+    },
     ContactOnline {
         id: PublicIdentity,
         online: bool,

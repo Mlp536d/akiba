@@ -1,11 +1,12 @@
 use akiba_proto::identity::{Identity, Nick, PublicIdentity};
-use akiba_proto::message::{RoomId, Timestamp};
+use akiba_proto::message::{Lifetime, RoomId, Timestamp};
 use akiba_proto::room::{
     Ban, MAX_BANS, MAX_FORMER, MAX_MEMBERS, MAX_MODERATORS, MAX_STATE_BYTES, MemberEntry,
     OpRefusal, Rank, Role, RoomName, RoomNameError, RoomOp, RoomState, Topic, TopicError,
 };
 use akiba_proto::wire::WireError;
 use proptest::prelude::*;
+use sha2::{Digest, Sha256};
 
 const T: Timestamp = Timestamp(1_800_000_000_000);
 
@@ -87,6 +88,7 @@ fn allowed(role: Role, op: &RoomOp) -> bool {
         RoomOp::EphemeralOnly(_) => owner,
         RoomOp::History(_) => owner,
         RoomOp::Leave(_) => true,
+        RoomOp::MaxLifetime(_) => owner,
     }
 }
 
@@ -116,6 +118,7 @@ fn rights_match_the_table_of_the_design() {
             RoomOp::EphemeralOnly(Some(T)),
             RoomOp::History(true),
             RoomOp::Leave(author),
+            RoomOp::MaxLifetime(Lifetime::H4),
         ];
         for op in ops {
             let got = s.apply(author, &op);
@@ -302,6 +305,7 @@ fn an_abandoned_room_accepts_no_more_changes_but_leaves() {
         RoomOp::Op(lina()),
         RoomOp::Topic(Topic::parse("").unwrap()),
         RoomOp::History(true),
+        RoomOp::MaxLifetime(Lifetime::H4),
         RoomOp::Abandon,
     ];
     for author in [kenji(), lina(), sam()] {
@@ -619,9 +623,17 @@ enum Pick {
     Ephemeral(bool),
     History(bool),
     Leave(usize),
+    MaxLifetime(usize),
 }
 
 const POOL: usize = 7;
+const LIFETIMES: [Lifetime; 5] = [
+    Lifetime::H1,
+    Lifetime::H4,
+    Lifetime::H8,
+    Lifetime::H12,
+    Lifetime::H24,
+];
 
 fn pick() -> impl Strategy<Value = (usize, Pick)> {
     let who = 0..POOL;
@@ -638,6 +650,7 @@ fn pick() -> impl Strategy<Value = (usize, Pick)> {
         any::<bool>().prop_map(Pick::Ephemeral),
         any::<bool>().prop_map(Pick::History),
         who.clone().prop_map(Pick::Leave),
+        (0..LIFETIMES.len()).prop_map(Pick::MaxLifetime),
     ];
     (who, op)
 }
@@ -663,6 +676,7 @@ fn op_of(p: &Pick, people: &[PublicIdentity]) -> RoomOp {
         Pick::Ephemeral(on) => RoomOp::EphemeralOnly(on.then_some(T)),
         Pick::History(on) => RoomOp::History(on),
         Pick::Leave(w) => RoomOp::Leave(people[w]),
+        Pick::MaxLifetime(i) => RoomOp::MaxLifetime(LIFETIMES[i]),
     }
 }
 
@@ -741,4 +755,108 @@ fn room_types_never_print_names_or_addresses() {
         printed[2],
         "RoomState { members: 4, moderators: 1, bans: 1, .. }"
     );
+}
+
+#[test]
+fn only_the_owner_sets_the_max_lifetime() {
+    let mut s = busy_room();
+    assert_eq!(s.settings.max_lifetime, Lifetime::MAX);
+    let four = RoomOp::MaxLifetime(Lifetime::H4);
+    for author in [lina(), sam(), noor()] {
+        assert_eq!(
+            s.apply(author, &four).map(|_| ()),
+            Err(OpRefusal::NotAllowed)
+        );
+    }
+    s = ok(&s, kenji(), four.clone());
+    assert_eq!(s.settings.max_lifetime, Lifetime::H4);
+    assert_eq!(s.last.as_ref().map(|l| &l.op), Some(&four));
+    assert_eq!(
+        s.apply(kenji(), &four).map(|_| ()),
+        Err(OpRefusal::NothingToDo)
+    );
+    assert_eq!(RoomState::decode(&s.encode()), Ok(s.clone()));
+    s = ok(&s, kenji(), RoomOp::MaxLifetime(Lifetime::H24));
+    assert_eq!(s.settings.max_lifetime, Lifetime::MAX);
+}
+
+/// The settings and the state as plan 4 encoded them, field by field: what
+/// versions 2 and 3 keep.
+#[derive(serde::Serialize)]
+struct PlanFourSettings {
+    ephemeral_since: Option<Timestamp>,
+    history: bool,
+}
+
+#[derive(serde::Serialize)]
+struct PlanFourState {
+    name: RoomName,
+    topic: Topic,
+    owner: Option<PublicIdentity>,
+    moderators: Vec<PublicIdentity>,
+    members: Vec<MemberEntry>,
+    former: Vec<PublicIdentity>,
+    bans: Vec<Ban>,
+    settings: PlanFourSettings,
+    rev: u64,
+    last: Option<akiba_proto::room::OpRecord>,
+}
+
+fn plan_four_bytes(version: u16, s: &RoomState) -> Vec<u8> {
+    let old = PlanFourState {
+        name: s.name.clone(),
+        topic: s.topic.clone(),
+        owner: s.owner,
+        moderators: s.moderators.clone(),
+        members: s.members.clone(),
+        former: s.former.clone(),
+        bans: s.bans.clone(),
+        settings: PlanFourSettings {
+            ephemeral_since: s.settings.ephemeral_since,
+            history: s.settings.history,
+        },
+        rev: s.rev,
+        last: s.last.clone(),
+    };
+    postcard::to_allocvec(&(version, old)).unwrap()
+}
+
+#[test]
+fn a_state_of_plan_4_reads_with_a_day_as_longest_lifetime() {
+    let mut s = ok(&busy_room(), kenji(), RoomOp::EphemeralOnly(Some(T)));
+    s = ok(&s, kenji(), RoomOp::History(true));
+    for version in [2, 3] {
+        let bytes = plan_four_bytes(version, &s);
+        let read = RoomState::decode(&bytes).unwrap();
+        assert_eq!(read, s, "v{version}");
+        assert_eq!(read.settings.max_lifetime, Lifetime::MAX);
+        // What a cert of that version hashes: the bytes plan 4 wrote.
+        let mut hasher = Sha256::new();
+        hasher.update(b"akiba/room/state/v1");
+        hasher.update(&bytes);
+        let digest: [u8; 32] = hasher.finalize().into();
+        assert_eq!(akiba_proto::chain::state_digest(version, &s), digest);
+
+        let mut longer = bytes.clone();
+        longer.push(0);
+        assert_eq!(RoomState::decode(&longer), Err(WireError::TrailingBytes));
+    }
+    // The new layout under an old version, or the old one under the new version.
+    let mut new = s.encode();
+    new[0] = 3;
+    assert!(RoomState::decode(&new).is_err());
+    assert!(RoomState::decode(&plan_four_bytes(4, &s)).is_err());
+}
+
+#[test]
+fn a_state_of_plan_4_cannot_carry_a_longest_lifetime() {
+    let capped = ok(&busy_room(), kenji(), RoomOp::MaxLifetime(Lifetime::H4));
+    let mut back = ok(&capped, kenji(), RoomOp::MaxLifetime(Lifetime::H24));
+    // Its setting is gone in the old layout, but not the change it ends with.
+    assert_eq!(
+        RoomState::decode(&plan_four_bytes(3, &back)),
+        Err(WireError::Malformed)
+    );
+    back.last = None;
+    assert_eq!(RoomState::decode(&plan_four_bytes(3, &back)), Ok(back));
 }

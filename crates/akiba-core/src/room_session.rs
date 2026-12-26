@@ -30,7 +30,7 @@ use std::time::Duration;
 
 use akiba_messages::clock::Clock;
 use akiba_messages::digest::{MemberView, Since};
-use akiba_messages::ephemeral::{EphemeralError, InsertOutcome, MAX_FUTURE_SKEW, MAX_LIFETIME};
+use akiba_messages::ephemeral::{EphemeralError, InsertOutcome, MAX_FUTURE_SKEW};
 use akiba_messages::permanent::{
     AppendOutcome, PermanentError, PermanentLog, Quota, StoredEntry, append_in, delete_in,
 };
@@ -47,7 +47,9 @@ use akiba_mls::room_epoch::{
 use akiba_proto::chain::{CommitCert, JoinInfo, LeaveNote};
 use akiba_proto::deletion::SignedDeletion;
 use akiba_proto::identity::{Nick, PublicIdentity};
-use akiba_proto::message::{Body, MessageKey, MessageMode, SignedMessage, Timestamp};
+use akiba_proto::message::{
+    Body, Lifetime, MessageKey, MessageMode, SignedMessage, Timestamp, clamp,
+};
 use akiba_proto::room::{OpRecord, Role, RoomOp, RoomState};
 use akiba_proto::room_link::{
     Bucket, Held as Holding, KeyEntry, MAX_CERTS, MAX_STATES, RoomBody, RoomDigest, RoomItem,
@@ -561,7 +563,8 @@ impl RoomHub {
             .map(|(_, card)| card)
     }
 
-    /// Writes a message to the room.
+    /// Writes a message to the room, its lifetime brought down to the room's
+    /// longest: the others would not keep it longer.
     pub fn send<C: Clock + Clone>(
         &mut self,
         env: &mut Env<'_, C>,
@@ -574,9 +577,11 @@ impl RoomHub {
             if mode == MessageMode::Permanent && catch_up::ephemeral_only(hub.state(), wall) {
                 return Err(RoomError::EphemeralOnly);
             }
+            let max = hub.max_lifetime();
+            let mode = clamp(mode, max);
             let message = SignedMessage::sign(env.me, hub.room.id, wall, mode, body)?;
             if mode.is_ephemeral() {
-                env.ephemeral.insert(message.clone())?;
+                env.ephemeral.insert_within(message.clone(), max)?;
             }
             env.outbox
                 .push_room(env.store, env.clock, message.clone())?;
@@ -647,6 +652,11 @@ impl RoomHub {
         self.room.group.state()
     }
 
+    /// The longest an ephemeral message lives here, whatever its author chose.
+    pub fn max_lifetime(&self) -> Lifetime {
+        self.state().settings.max_lifetime
+    }
+
     /// In the room, and not only until a departure is committed.
     fn active(&self) -> bool {
         self.room.group.is_member()
@@ -672,8 +682,14 @@ impl RoomHub {
             return Err(RoomError::Broken);
         }
         self.start(env);
+        let max = self.max_lifetime();
         let mut out = Vec::new();
         let done = f(self, env, &mut out).and_then(|()| self.flush(env, &mut out));
+        // A lowered limit ends the messages held sooner; a raised one never
+        // lengthens them.
+        if self.max_lifetime() < max {
+            env.ephemeral.shorten(&self.room.id, self.max_lifetime());
+        }
         // Saved even after an error: nothing is returned then, but the group
         // may have moved.
         let saved = self.save(env);
@@ -2268,8 +2284,9 @@ impl RoomHub {
         if !theirs {
             return Ok(None);
         }
+        let max = self.max_lifetime();
         let new = match message.message.mode {
-            MessageMode::Ephemeral(_) => match env.ephemeral.insert(message.clone()) {
+            MessageMode::Ephemeral(_) => match env.ephemeral.insert_within(message.clone(), max) {
                 Ok(outcome) => outcome == InsertOutcome::Inserted,
                 Err(EphemeralError::TooFarInFuture) => {
                     out.push(RoomOut::ClockDiffers { who: sender });
@@ -2610,7 +2627,7 @@ impl RoomHub {
         let (wall, skew, ttl) = (
             env.clock.wall().0,
             u64::try_from(MAX_FUTURE_SKEW.as_millis()).unwrap_or(0),
-            u64::try_from(MAX_LIFETIME.as_millis()).unwrap_or(0),
+            u64::try_from(self.max_lifetime().duration().as_millis()).unwrap_or(0),
         );
         let mut wanted = Vec::new();
         for entry in entries {
@@ -2630,7 +2647,7 @@ impl RoomHub {
                 _ => log.get(&self.room.id, &entry.key)?,
             };
             let want = match entry.held {
-                // Within the longest lifetime: its own is known when it comes.
+                // Within the room's longest lifetime: its own is known when it comes.
                 Holding::Ephemeral => {
                     !env.ephemeral.knows(&entry.key)
                         && entry.at.0.saturating_add(ttl) > wall
@@ -2699,7 +2716,10 @@ impl RoomHub {
                 RoomItem::Message(message) => match self.judge(own).message(&message) {
                     catch_up::Verdict::Take => match message.message.mode {
                         MessageMode::Permanent => permanents.push(message),
-                        MessageMode::Ephemeral(_) => match env.ephemeral.insert(message.clone()) {
+                        MessageMode::Ephemeral(_) => match env
+                            .ephemeral
+                            .insert_within(message.clone(), self.max_lifetime())
+                        {
                             Ok(InsertOutcome::Inserted) => out.push(RoomOut::Deliver(message)),
                             Ok(InsertOutcome::Duplicate) => {}
                             Err(EphemeralError::Invalid(_) | EphemeralError::NotEphemeral) => {

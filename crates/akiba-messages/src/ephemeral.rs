@@ -65,7 +65,8 @@ pub enum EphemeralError {
 
 struct Entry {
     msg: SignedMessage,
-    /// Monotonic deadline, fixed at insertion.
+    /// Monotonic deadline, fixed at insertion; only ever brought sooner
+    /// ([`EphemeralStore::shorten`]).
     deadline: Duration,
     /// Wall-clock deadline (`sent_at` plus its lifetime), milliseconds since the epoch.
     expiry_wall: u64,
@@ -256,6 +257,29 @@ impl<C: Clock + Clone> EphemeralStore<C> {
         let by_mono = e.deadline - now;
         let by_wall = Duration::from_millis(e.expiry_wall - wall);
         Some(by_mono.min(by_wall))
+    }
+
+    /// Brings the end of `room`'s messages down to their sending date plus
+    /// `max`, the room's new limit: never later than the end they had, so a
+    /// raised limit lengthens nothing. Returns how many ended sooner; those
+    /// already over go at the next [`EphemeralStore::purge_expired`].
+    pub fn shorten(&mut self, room: &RoomId, max: Lifetime) -> usize {
+        let (now, wall) = (self.clock.mono(), self.clock.wall().0);
+        let max_ms = max.duration().as_millis() as u64;
+        let mut moved = 0;
+        for e in self.entries.values_mut() {
+            if e.msg.message.room != *room {
+                continue;
+            }
+            let end = e.msg.message.sent_at.0.saturating_add(max_ms);
+            if end < e.expiry_wall {
+                e.expiry_wall = end;
+                let deadline = now + Duration::from_millis(end.saturating_sub(wall));
+                e.deadline = e.deadline.min(deadline);
+                moved += 1;
+            }
+        }
+        moved
     }
 
     /// Removes expired messages and returns how many were removed.

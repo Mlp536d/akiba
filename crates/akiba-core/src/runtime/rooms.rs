@@ -289,6 +289,45 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         self.run_index(room).is_some()
     }
 
+    /// The modes chosen in the conversations still here.
+    pub(super) fn show_modes(&mut self) {
+        let contacts = self.local.book.iter().map(|c| c.room);
+        let rooms: Vec<RoomId> = contacts.chain(self.rooms.iter().map(RoomRun::id)).collect();
+        for conversation in rooms {
+            match settings::load_mode(&self.local.store, &conversation) {
+                Ok(Some(mode)) => self.out.push_back(Event::Mode { conversation, mode }),
+                Ok(None) => {}
+                Err(e) => self.out.push_back(Event::Error(e)),
+            }
+        }
+    }
+
+    /// Kept for the next start: the interface holds it until then. Nothing is
+    /// written any more in a room left for good: its choice is not kept.
+    pub(super) fn set_mode(
+        &mut self,
+        conversation: RoomId,
+        mode: MessageMode,
+    ) -> Result<(), UserError> {
+        match self.run_index(&conversation).map(|i| &self.rooms[i]) {
+            Some(run) => {
+                let state = run.hub.room().group.state();
+                let wall = self.local.clock.wall();
+                let refused = run.active()
+                    && mode == MessageMode::Permanent
+                    && crate::catch_up::ephemeral_only(state, wall);
+                if refused {
+                    return Err(UserError::EphemeralOnly);
+                }
+            }
+            None if self.formers.iter().any(|f| f.id == conversation) => return Ok(()),
+            None => {
+                self.contact_of(&conversation)?;
+            }
+        }
+        settings::save_mode(&self.local.store, &conversation, mode)
+    }
+
     fn add_run(&mut self, room: Room, service: Option<RoomService>) {
         let id = self.push_run(room, service);
         self.sync_room(&id);
@@ -1284,6 +1323,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         PermanentLog::new(store).forget(&room, now)?;
         RoomBook::load(store)?.forget_unreadable(store, &room)?;
         store.request_compaction()?;
+        settings::forget_mode(store, &room)?;
         self.unreadable.retain(|u| *u != room);
         self.local.oldest.remove(&room);
         self.forget_ephemeral(&room, false);
@@ -1298,6 +1338,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         let (store, now) = (&self.local.store, self.local.clock.wall());
         PermanentLog::new(store).forget(room, now)?;
         RoomBook::load(store)?.drop_former(store, room)?;
+        settings::forget_mode(store, room)?;
         store.request_compaction()?;
         self.formers.retain(|f| f.id != *room);
         self.local.oldest.remove(room);

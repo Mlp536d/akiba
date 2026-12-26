@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::PROTOCOL_VERSION;
 use crate::identity::{Nick, NickError, PublicIdentity, name_rules};
-use crate::message::Timestamp;
+use crate::message::{Lifetime, Timestamp};
 use crate::wire::{WireError, peek_version};
 
 /// Members of a room, owner included.
@@ -27,6 +27,8 @@ const MAX_TOPIC_CHARS: usize = 200;
 
 /// Versions of room states this build reads: they appeared with version 2.
 const STATE_VERSIONS: std::ops::RangeInclusive<u16> = 2..=PROTOCOL_VERSION;
+/// The first version whose states carry the longest lifetime of the room.
+const MAX_LIFETIME_VERSION: u16 = 4;
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq, Clone, Copy)]
 pub enum RoomNameError {
@@ -151,12 +153,26 @@ pub struct Ban {
     pub nick: Nick,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoomSettings {
     /// "Ephemeral only", since that time. Permanent messages written before stay.
     pub ephemeral_since: Option<Timestamp>,
     /// "History for new members".
     pub history: bool,
+    /// The longest an ephemeral message lives here: each member brings a longer
+    /// one down to it, for its own expiry (ADR 0016, section 3). From version 4;
+    /// a state of an earlier version has [`Lifetime::MAX`].
+    pub max_lifetime: Lifetime,
+}
+
+impl Default for RoomSettings {
+    fn default() -> RoomSettings {
+        RoomSettings {
+            ephemeral_since: None,
+            history: false,
+            max_lifetime: Lifetime::MAX,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -181,6 +197,30 @@ pub enum RoomOp {
     EphemeralOnly(Option<Timestamp>),
     History(bool),
     Leave(PublicIdentity),
+    /// From version 4. Last, so that the tags of the others do not move.
+    MaxLifetime(Lifetime),
+}
+
+impl RoomOp {
+    /// The first version whose states can carry this change. No wildcard: a
+    /// new change does not compile until it says.
+    fn since_version(&self) -> u16 {
+        match self {
+            RoomOp::Add { .. }
+            | RoomOp::Kick(_)
+            | RoomOp::Ban { .. }
+            | RoomOp::Unban(_)
+            | RoomOp::Op(_)
+            | RoomOp::Deop(_)
+            | RoomOp::Transfer(_)
+            | RoomOp::Abandon
+            | RoomOp::Topic(_)
+            | RoomOp::EphemeralOnly(_)
+            | RoomOp::History(_)
+            | RoomOp::Leave(_) => *STATE_VERSIONS.start(),
+            RoomOp::MaxLifetime(_) => MAX_LIFETIME_VERSION,
+        }
+    }
 }
 
 /// The last change applied, and who made it.
@@ -206,6 +246,7 @@ impl fmt::Debug for OpRecord {
             RoomOp::EphemeralOnly(_) => "EphemeralOnly",
             RoomOp::History(_) => "History",
             RoomOp::Leave(_) => "Leave",
+            RoomOp::MaxLifetime(_) => "MaxLifetime",
         };
         write!(f, "OpRecord {{ op: {kind}, .. }}")
     }
@@ -376,7 +417,8 @@ impl RoomState {
             | RoomOp::Transfer(_)
             | RoomOp::Abandon
             | RoomOp::EphemeralOnly(_)
-            | RoomOp::History(_) => owner,
+            | RoomOp::History(_)
+            | RoomOp::MaxLifetime(_) => owner,
             RoomOp::Leave(who) => *who == author,
         };
         if !needed {
@@ -496,6 +538,12 @@ impl RoomState {
                 }
                 next.settings.history = *on;
             }
+            RoomOp::MaxLifetime(max) => {
+                if *max == self.settings.max_lifetime {
+                    return Err(OpRefusal::NothingToDo);
+                }
+                next.settings.max_lifetime = *max;
+            }
             RoomOp::Leave(who) => {
                 if role == Role::Owner {
                     return Err(OpRefusal::OwnerMustHandOver);
@@ -532,8 +580,27 @@ impl RoomState {
     }
 
     /// The state as `version` encodes it: what a cert of that version hashes.
+    /// Versions 2 and 3 keep the layout plan 4 wrote, without the longest
+    /// lifetime: see [`RoomState::fits`].
     pub(crate) fn encode_in(&self, version: u16) -> Vec<u8> {
-        postcard::to_allocvec(&(version, self)).expect("room state encoding cannot fail")
+        let encoded = if version < MAX_LIFETIME_VERSION {
+            postcard::to_allocvec(&(version, LegacyStateRef::of(self)))
+        } else {
+            postcard::to_allocvec(&(version, self))
+        };
+        encoded.expect("room state encoding cannot fail")
+    }
+
+    /// Whether `version` can carry this state: before version 4, neither a
+    /// longest lifetime other than [`Lifetime::MAX`] nor a change it lacks.
+    pub(crate) fn fits(&self, version: u16) -> bool {
+        let last_fits = self
+            .last
+            .as_ref()
+            .is_none_or(|last| last.op.since_version() <= version);
+        let settings_fit =
+            version >= MAX_LIFETIME_VERSION || self.settings.max_lifetime == Lifetime::MAX;
+        last_fits && settings_fit
     }
 
     /// Strict parse: bounded size, known version read first, no trailing bytes,
@@ -547,12 +614,19 @@ impl RoomState {
         if !STATE_VERSIONS.contains(&version) {
             return Err(WireError::UnsupportedVersion(version));
         }
-        let ((_, state), rest) = postcard::take_from_bytes::<(u16, RoomState)>(bytes)
-            .map_err(|_| WireError::Malformed)?;
+        let (state, rest) = if version < MAX_LIFETIME_VERSION {
+            let ((_, old), rest) = postcard::take_from_bytes::<(u16, LegacyState)>(bytes)
+                .map_err(|_| WireError::Malformed)?;
+            (RoomState::from(old), rest)
+        } else {
+            let ((_, state), rest) = postcard::take_from_bytes::<(u16, RoomState)>(bytes)
+                .map_err(|_| WireError::Malformed)?;
+            (state, rest)
+        };
         if !rest.is_empty() {
             return Err(WireError::TrailingBytes);
         }
-        if !state.is_valid() {
+        if !state.fits(version) || !state.is_valid() {
             return Err(WireError::Malformed);
         }
         Ok(state)
@@ -588,6 +662,85 @@ impl RoomState {
             .all(|(i, f)| !self.is_member(f) && !self.former[..i].contains(f));
         let bans_ok = self.bans.iter().all(|b| !self.is_member(&b.who));
         sorted_members && sorted_bans && bounds && owner_ok && moderators_ok && former_ok && bans_ok
+    }
+}
+
+/// The settings as versions 2 and 3 encode them.
+#[derive(Serialize, Deserialize)]
+struct LegacySettings {
+    ephemeral_since: Option<Timestamp>,
+    history: bool,
+}
+
+/// A state as versions 2 and 3 encode it, read: the fields of [`RoomState`]
+/// in order, with [`LegacySettings`].
+#[derive(Deserialize)]
+struct LegacyState {
+    name: RoomName,
+    topic: Topic,
+    owner: Option<PublicIdentity>,
+    moderators: Vec<PublicIdentity>,
+    members: Vec<MemberEntry>,
+    former: Vec<PublicIdentity>,
+    bans: Vec<Ban>,
+    settings: LegacySettings,
+    rev: u64,
+    last: Option<OpRecord>,
+}
+
+impl From<LegacyState> for RoomState {
+    fn from(old: LegacyState) -> RoomState {
+        RoomState {
+            name: old.name,
+            topic: old.topic,
+            owner: old.owner,
+            moderators: old.moderators,
+            members: old.members,
+            former: old.former,
+            bans: old.bans,
+            settings: RoomSettings {
+                ephemeral_since: old.settings.ephemeral_since,
+                history: old.settings.history,
+                max_lifetime: Lifetime::MAX,
+            },
+            rev: old.rev,
+            last: old.last,
+        }
+    }
+}
+
+/// The same layout, written from a state without a copy.
+#[derive(Serialize)]
+struct LegacyStateRef<'a> {
+    name: &'a RoomName,
+    topic: &'a Topic,
+    owner: &'a Option<PublicIdentity>,
+    moderators: &'a [PublicIdentity],
+    members: &'a [MemberEntry],
+    former: &'a [PublicIdentity],
+    bans: &'a [Ban],
+    settings: LegacySettings,
+    rev: u64,
+    last: &'a Option<OpRecord>,
+}
+
+impl<'a> LegacyStateRef<'a> {
+    fn of(state: &'a RoomState) -> LegacyStateRef<'a> {
+        LegacyStateRef {
+            name: &state.name,
+            topic: &state.topic,
+            owner: &state.owner,
+            moderators: &state.moderators,
+            members: &state.members,
+            former: &state.former,
+            bans: &state.bans,
+            settings: LegacySettings {
+                ephemeral_since: state.settings.ephemeral_since,
+                history: state.settings.history,
+            },
+            rev: state.rev,
+            last: &state.last,
+        }
     }
 }
 

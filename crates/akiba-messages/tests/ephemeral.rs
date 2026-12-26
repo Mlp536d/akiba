@@ -414,3 +414,48 @@ fn a_lifetime_above_the_room_limit_is_brought_down() {
     s.insert_within(day, Lifetime::H24).unwrap();
     assert_eq!(s.remaining(&key), Some(24 * H));
 }
+
+#[test]
+fn a_lowered_room_limit_ends_held_messages_sooner_and_a_raised_one_never_later() {
+    let (clock, mut s) = setup();
+    let day = lasting(Lifetime::H24, T, "a day");
+    let hour = lasting(Lifetime::H1, T, "an hour");
+    let elsewhere = SignedMessage::sign(
+        &Identity::from_secret_bytes(&[1u8; 32]),
+        RoomId([3u8; 32]),
+        T,
+        MessageMode::Ephemeral(Lifetime::H24),
+        Body::Text("elsewhere".into()),
+    )
+    .unwrap();
+    let (day_key, hour_key, other_key) = (day.key(), hour.key(), elsewhere.key());
+    for m in [day, hour, elsewhere] {
+        s.insert(m).unwrap();
+    }
+    clock.advance(30 * MIN);
+    assert_eq!(
+        s.shorten(&ROOM, Lifetime::H4),
+        1,
+        "only the day-long one moves"
+    );
+    assert_eq!(s.remaining(&day_key), Some(4 * H - 30 * MIN));
+    assert_eq!(
+        s.remaining(&hour_key),
+        Some(30 * MIN),
+        "a shorter one stays"
+    );
+    assert_eq!(
+        s.remaining(&other_key),
+        Some(24 * H - 30 * MIN),
+        "another room"
+    );
+    // Raised again: nothing grows back.
+    assert_eq!(s.shorten(&ROOM, Lifetime::H24), 0);
+    assert_eq!(s.remaining(&day_key), Some(4 * H - 30 * MIN));
+    // Lowered under what has passed: over at once.
+    clock.advance(H);
+    assert_eq!(s.shorten(&ROOM, Lifetime::H1), 1);
+    assert!(s.get(&day_key).is_none());
+    assert_eq!(s.purge_expired(), 2, "the day-long one and the hour");
+    assert!(s.get(&other_key).is_some());
+}

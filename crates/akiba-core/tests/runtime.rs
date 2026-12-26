@@ -2216,3 +2216,39 @@ async fn an_interrupted_erase_ends_at_the_next_start() {
     assert!(log.pending_erase(&room).unwrap().is_none());
     assert_eq!(log.erased_until(&room).unwrap(), Some(Timestamp(START)));
 }
+
+#[tokio::test(start_paused = true)]
+async fn the_mode_of_a_conversation_survives_a_restart() {
+    let (_net, mut kenji, lina) = friends().await;
+    let room = RoomId::direct(&kenji.me(), &lina.me());
+    let four = MessageMode::Ephemeral(Lifetime::H4);
+    let set = |mode| Command::SetMode {
+        conversation: room,
+        mode,
+    };
+    kenji.send(set(four)).await;
+    kenji
+        .send(Command::SetMode {
+            conversation: RoomId([7u8; 32]),
+            mode: four,
+        })
+        .await;
+    assert_eq!(kenji.error().await, UserError::UnknownContact);
+    let mode_of = |e: &Event| match e {
+        Event::Mode { conversation, mode } if *conversation == room => Some(*mode),
+        _ => None,
+    };
+    let mut kenji = kenji.quit().await.start(TokioClock(Instant::now()));
+    assert_eq!(kenji.wait("mode", mode_of).await, four);
+
+    // Gone with the contact.
+    kenji
+        .send(Command::RemoveContact {
+            id: lina.me(),
+            erase: false,
+        })
+        .await;
+    kenji.contacts(0).await;
+    let mut kenji = kenji.quit().await.start(TokioClock(Instant::now()));
+    assert_eq!(kenji.within(s(60), mode_of).await, None);
+}

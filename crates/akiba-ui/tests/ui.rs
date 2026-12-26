@@ -1166,7 +1166,7 @@ fn eph_and_perm_margins_differ_without_color() {
     assert!(framed(&perm) >= 2, "{}", framed(&perm));
 }
 
-const LIMIT: &str = "Delivered only when you are both online. Ephemeral messages are lost after 12 h or when you close Akiba.";
+const LIMIT: &str = "Delivered only when you are both online. Ephemeral messages are lost when their time is up or when you close Akiba.";
 
 #[test]
 fn pending_message_explains_the_delivery_limit() {
@@ -1620,23 +1620,200 @@ fn refused_input_stays_and_says_why() {
 fn each_conversation_keeps_its_mode() {
     let main = Main::with(&["lina", "noor"]);
     main.app.click("lina, contact, offline");
-    main.shows(&["Message mode: ephemeral, 12 hours"]);
+    main.shows(&["Message mode: Ephemeral 12 h"]);
     main.say("/perm");
-    main.shows(&["Message mode: permanent"]);
+    main.shows(&["Message mode: Permanent"]);
     main.app.click("noor, contact, offline");
-    main.shows(&["Message mode: ephemeral, 12 hours"]);
+    main.shows(&["Message mode: Ephemeral 12 h"]);
     // The mode of the conversation it goes to, which opens.
     main.say("/msg lina hi");
     match main.commands().as_slice() {
-        [Command::Send { to, mode, .. }] => {
+        [
+            Command::SetMode { conversation, .. },
+            Command::Send { to, mode, .. },
+        ] => {
+            assert_eq!(*conversation, main.people[0].room);
             assert_eq!(*to, Target::Contact(main.people[0].id));
             assert_eq!(*mode, MessageMode::Permanent);
         }
         other => panic!("{other:?}"),
     }
-    main.shows(&["Message lina", "Message mode: permanent"]);
-    main.app.click("Message mode: permanent");
-    main.shows(&["Message mode: ephemeral, 12 hours"]);
+    main.shows(&["Message lina", "Message mode: Permanent"]);
+    main.app.click("Message mode: Permanent");
+    main.app.click("Ephemeral 12 h");
+    main.shows(&["Message mode: Ephemeral 12 h"]);
+}
+
+#[test]
+fn the_mode_stays_until_changed() {
+    let main = Main::with(&["lina", "noor"]);
+    let (lina, noor) = (main.people[0].room, main.people[1].room);
+    // Kept from the last time: the core tells it at the start.
+    main.event(Event::Mode {
+        conversation: noor,
+        mode: MessageMode::Ephemeral(Lifetime::H8),
+    });
+    main.app.click("lina, contact, offline");
+    main.say("/eph 4h");
+    let four = MessageMode::Ephemeral(Lifetime::H4);
+    assert!(matches!(
+        main.commands().as_slice(),
+        [Command::SetMode { conversation, mode }] if *conversation == lina && *mode == four
+    ));
+    for text in ["one", "two"] {
+        main.say(text);
+        match main.commands().as_slice() {
+            [Command::Send { mode, .. }] => assert_eq!(*mode, four),
+            other => panic!("{other:?}"),
+        }
+    }
+    // The same again changes nothing, and tells the core nothing.
+    main.say("/eph 4h");
+    assert!(main.commands().is_empty());
+    main.app.click("noor, contact, offline");
+    main.shows(&["Message mode: Ephemeral 8 h"]);
+    main.app.click("lina, contact, offline");
+    main.shows(&["Message mode: Ephemeral 4 h"]);
+    // From the menu.
+    main.app.click("Message mode: Ephemeral 4 h");
+    main.app.click("Ephemeral 1 h");
+    main.shows(&["Message mode: Ephemeral 1 h"]);
+    assert!(matches!(
+        main.commands().as_slice(),
+        [Command::SetMode {
+            mode: MessageMode::Ephemeral(Lifetime::H1),
+            ..
+        }]
+    ));
+    // Typed wrong: said, and the mode stays.
+    main.say("/eph 3h");
+    assert!(
+        main.notice().contains("Use 1h, 4h, 8h, 12h or 24h"),
+        "{}",
+        main.notice()
+    );
+    assert!(main.commands().is_empty());
+    main.shows(&["Message mode: Ephemeral 1 h"]);
+}
+
+#[test]
+fn the_composer_spells_the_mode_out() {
+    let main = Main::with(&["lina"]);
+    main.app.click("lina, contact, offline");
+    for (line, spelled) in [
+        ("/eph 1h", "Ephemeral 1 h"),
+        ("/eph 4h", "Ephemeral 4 h"),
+        ("/eph 8h", "Ephemeral 8 h"),
+        ("/eph 24h", "Ephemeral 24 h"),
+        ("/eph", "Ephemeral 12 h"),
+        ("/perm", "Permanent"),
+    ] {
+        main.say(line);
+        main.shows(&[&format!("Message mode: {spelled}")]);
+    }
+    // The menu: the five lifetimes, then permanent.
+    main.app.click("Message mode: Permanent");
+    for choice in [
+        "Ephemeral 1 h",
+        "Ephemeral 4 h",
+        "Ephemeral 8 h",
+        "Ephemeral 12 h",
+        "Ephemeral 24 h",
+        "Permanent",
+    ] {
+        assert!(main.has(choice), "{choice}");
+    }
+
+    // In a room of 4 h at most: what goes, and what the menu offers.
+    let (family, sam) = main.family();
+    let members = vec![
+        member(main.me, "kenji", Role::Owner, true),
+        member(sam, "sam", Role::Member, true),
+    ];
+    let mut view = room(family, "#family", &main.me, members);
+    view.settings.max_lifetime = Lifetime::H4;
+    main.event(Event::Rooms(vec![view]));
+    main.app.click("#family, private room");
+    main.say("/eph 24h");
+    main.shows(&["Message mode: Ephemeral 4 h"]);
+    let _ = main.commands();
+    main.say("hi");
+    match main.commands().as_slice() {
+        [Command::Send { mode, .. }] => assert_eq!(*mode, MessageMode::Ephemeral(Lifetime::H4)),
+        other => panic!("{other:?}"),
+    }
+    main.app.click("Message mode: Ephemeral 4 h");
+    assert!(main.has("Ephemeral 4 h"));
+    assert!(!main.has("Ephemeral 8 h"));
+    assert!(main.has("Permanent"));
+    // A day-long message from sam ends here after 4 h.
+    main.event(Event::Message(MessageView {
+        key: MessageKey {
+            author: sam,
+            id: MessageId::random(),
+        },
+        room: family,
+        author: sam,
+        sent_at: Timestamp(main.app.clock.wall().0 - 60_000),
+        mode: MessageMode::Ephemeral(Lifetime::H24),
+        body: Body::Text("for a day".into()),
+        state: MessageState::Received,
+    }));
+    main.shows(&["ephemeral, 3h59 left"]);
+}
+
+#[test]
+fn ephemeral_only_still_refuses_permanent() {
+    let main = Main::with(&["lina"]);
+    let (family, _) = main.family();
+    main.app.click("#family, private room");
+    main.say("/perm");
+    main.shows(&["Message mode: Permanent"]);
+    let _ = main.commands();
+    let members = vec![member(main.me, "kenji", Role::Owner, true)];
+    let mut view = room(family, "#family", &main.me, members);
+    view.settings.ephemeral_since = Some(Timestamp(START));
+    main.event(Event::Rooms(vec![view]));
+    main.shows(&["Message mode: Ephemeral 12 h"]);
+    // The lifetimes stay a choice; permanent is not one.
+    main.app.click("Message mode: Ephemeral 12 h");
+    main.shows(&["Ephemeral only in this room"]);
+    assert!(!main.has("Permanent"));
+    main.app.click("Ephemeral 4 h");
+    main.shows(&["Message mode: Ephemeral 4 h"]);
+    let _ = main.commands();
+    main.say("/perm");
+    assert!(main.commands().is_empty());
+    assert!(
+        main.notice()
+            .contains("This room takes ephemeral messages only."),
+        "{}",
+        main.notice()
+    );
+    main.say("hi");
+    match main.commands().as_slice() {
+        [Command::Send { mode, .. }] => {
+            assert_eq!(*mode, MessageMode::Ephemeral(Lifetime::H4))
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn the_owner_sets_the_longest_lifetime() {
+    let main = Main::with(&["lina"]);
+    let (family, _) = main.family();
+    main.app.click("#family, private room");
+    main.app.click("Room settings");
+    main.shows(&["An ephemeral message lives here 24 h at most, whatever its author chose."]);
+    main.app.click("Longest lifetime 4 h");
+    assert_eq!(main.change_in(family), RoomOp::MaxLifetime(Lifetime::H4));
+    // The one already set: nothing to ask.
+    main.app.click("Longest lifetime 24 h");
+    assert!(main.commands().is_empty());
+    main.notice_in(family, main.me, RoomOp::MaxLifetime(Lifetime::H4));
+    main.app.click("Close the settings");
+    main.shows(&["* ephemeral messages last 4 h at most"]);
 }
 
 #[test]
@@ -2738,38 +2915,6 @@ fn leaving_a_room_asks_the_owner_first() {
 }
 
 #[test]
-fn an_ephemeral_only_room_locks_the_mode_button() {
-    let main = Main::with(&["lina"]);
-    let (family, _) = main.family();
-    main.app.click("#family, private room");
-    main.say("/perm");
-    main.shows(&["Message mode: permanent"]);
-    let members = vec![member(main.me, "kenji", Role::Owner, true)];
-    let mut view = room(family, "#family", &main.me, members);
-    view.settings.ephemeral_since = Some(Timestamp(START));
-    main.event(Event::Rooms(vec![view]));
-    main.shows(&["Message mode: ephemeral only, set for this room"]);
-    main.app
-        .click("Message mode: ephemeral only, set for this room");
-    main.shows(&["Message mode: ephemeral only, set for this room"]);
-    main.say("/perm");
-    assert!(main.commands().is_empty());
-    assert!(
-        main.notice()
-            .contains("This room takes ephemeral messages only."),
-        "{}",
-        main.notice()
-    );
-    main.say("hi");
-    match main.commands().as_slice() {
-        [Command::Send { mode, .. }] => {
-            assert_eq!(*mode, MessageMode::Ephemeral(Lifetime::DEFAULT))
-        }
-        other => panic!("{other:?}"),
-    }
-}
-
-#[test]
 fn a_topic_and_a_notice_are_drawn_raw() {
     let main = Main::with(&["lina"]);
     let (family, _) = main.family();
@@ -3678,4 +3823,39 @@ fn the_code_names_the_room_the_core_says() {
     main.code(2, &Person::new(&main.me), "yuki");
     main.shows(&["Add a contact", "It matches, add them"]);
     assert!(!main.has("Invite to #family"));
+}
+
+#[test]
+fn the_time_left_follows_a_lowered_max_lifetime_and_never_a_raised_one() {
+    let main = Main::with(&["lina"]);
+    let (family, sam) = main.family();
+    let view = |max| {
+        let members = vec![
+            member(main.me, "kenji", Role::Owner, true),
+            member(sam, "sam", Role::Member, true),
+        ];
+        let mut view = room(family, "#family", &main.me, members);
+        view.settings.max_lifetime = max;
+        view
+    };
+    main.app.click("#family, private room");
+    main.event(Event::Message(MessageView {
+        key: MessageKey {
+            author: sam,
+            id: MessageId::random(),
+        },
+        room: family,
+        author: sam,
+        sent_at: Timestamp(main.app.clock.wall().0 - 60_000),
+        mode: MessageMode::Ephemeral(Lifetime::H24),
+        body: Body::Text("for a day".into()),
+        state: MessageState::Received,
+    }));
+    main.shows(&["ephemeral, 23h59 left"]);
+    main.event(Event::Rooms(vec![view(Lifetime::H4)]));
+    main.shows(&["ephemeral, 3h59 left"]);
+    // Raised again: the core keeps the end it had, and so does the screen.
+    main.event(Event::Rooms(vec![view(Lifetime::H24)]));
+    main.shows(&["ephemeral, 3h59 left"]);
+    main.hides("23h59");
 }

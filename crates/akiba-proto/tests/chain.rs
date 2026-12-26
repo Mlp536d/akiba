@@ -271,3 +271,68 @@ proptest! {
         }
     }
 }
+
+/// A room as plan 4 left it: kenji owner, lina moderator, a topic, history on.
+fn plan_four_room() -> RoomState {
+    use akiba_proto::room::{RoomOp, Topic};
+    let kenji = kenji().public();
+    let lina = Identity::from_secret_bytes(&[2u8; 32]).public();
+    let mut s = RoomState::create(RoomName::parse("tea").unwrap(), kenji, Timestamp(1));
+    for op in [
+        RoomOp::Add {
+            who: lina,
+            at: Timestamp(2),
+            by_phrase: false,
+        },
+        RoomOp::Op(lina),
+        RoomOp::Topic(Topic::parse("green").unwrap()),
+        RoomOp::History(true),
+    ] {
+        s = s.apply(kenji, &op).unwrap();
+    }
+    s
+}
+
+fn hex32(bytes: &[u8; 32]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[test]
+fn a_version_3_cert_still_names_its_state() {
+    use akiba_proto::message::Lifetime;
+    use akiba_proto::room::RoomOp;
+    let state = plan_four_room();
+    // Taken before the longest lifetime came: version 3 states keep their layout.
+    let digest = state_digest(3, &state);
+    assert_eq!(
+        hex32(&digest),
+        "f0c84f92da06450da5d7f223634ac9fcfaae41899b191647c24736ec406a330f"
+    );
+    let signed = |version: u16, state: &RoomState| {
+        let fields = CertFields {
+            state: state_digest(version, state),
+            ..fields()
+        };
+        CommitCert::sign_as(version, &kenji(), fields)
+    };
+    let old = signed(3, &state);
+    assert!(old.verify().is_ok());
+    assert!(old.names_state(&state));
+    assert_ne!(
+        state_digest(3, &state),
+        state_digest(PROTOCOL_VERSION, &state)
+    );
+
+    // A longest lifetime is a change version 3 cannot carry: no cert of it
+    // names a state that has one, or that it ends.
+    let capped = state
+        .apply(kenji().public(), &RoomOp::MaxLifetime(Lifetime::H4))
+        .unwrap();
+    assert!(!signed(3, &capped).names_state(&capped));
+    assert!(signed(PROTOCOL_VERSION, &capped).names_state(&capped));
+    let back = capped
+        .apply(kenji().public(), &RoomOp::MaxLifetime(Lifetime::H24))
+        .unwrap();
+    assert!(!signed(3, &back).names_state(&back));
+    assert!(signed(PROTOCOL_VERSION, &back).names_state(&back));
+}

@@ -180,7 +180,7 @@ fn wire_main(app: &AppWindow, main: &Rc<RefCell<MainScreen>>) {
     talk.on_create_room(take(weak(), MainScreen::create_room));
     talk.on_forget(act(weak(), MainScreen::forget));
     talk.on_leave(act(weak(), MainScreen::leave));
-    talk.on_toggle_mode(act(weak(), MainScreen::toggle_mode));
+    talk.on_choose_mode(at(weak(), MainScreen::choose_mode));
     let (window, submitted) = (weak(), main.clone());
     talk.on_submit(move |line| {
         if let Some(app) = window.upgrade() {
@@ -234,6 +234,7 @@ fn wire_main(app: &AppWindow, main: &Rc<RefCell<MainScreen>>) {
     room.on_close_settings(act(weak(), MainScreen::close_settings));
     room.on_toggle_ephemeral(act(weak(), MainScreen::toggle_ephemeral));
     room.on_toggle_history(act(weak(), MainScreen::toggle_history));
+    room.on_set_max_lifetime(at(weak(), MainScreen::set_max_lifetime));
     room.on_save_topic(take(weak(), MainScreen::save_topic));
     room.on_unban(at(weak(), MainScreen::unban_at));
     room.on_open_member(at(weak(), MainScreen::open_member));

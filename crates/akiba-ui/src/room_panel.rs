@@ -14,7 +14,7 @@ use akiba_proto::room::{Role, RoomName, RoomOp, Topic};
 use akiba_proto::session::RoomInviteId;
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
-use crate::conversations::Conversations;
+use crate::conversations::{Conversations, LIFETIMES, spell_lifetime};
 use crate::main_screen::{topic_error, update};
 use crate::{ActionRow, AppWindow, Asking, InvitationRow, RoomPanelView, TalkView};
 
@@ -263,6 +263,16 @@ impl RoomPanel {
         self.owner_change(talk, |_, on| RoomOp::History(!on))
     }
 
+    /// The longest lifetime at this place, from the shortest; by the owner only.
+    pub fn set_max_lifetime(&self, talk: &Conversations, index: i32) -> Option<Command> {
+        let max = *LIFETIMES.get(usize::try_from(index).ok()?)?;
+        let room = self.settings.filter(|room| talk.owns(room))?;
+        (talk.max_lifetime(&room) != max).then_some(Command::ChangeRoom {
+            room,
+            op: RoomOp::MaxLifetime(max),
+        })
+    }
+
     pub fn save_topic(&self, talk: &Conversations, typed: &str) -> Result<Option<Command>, String> {
         let Some(room) = self.settings.filter(|room| talk.staff(room)) else {
             return Ok(None);
@@ -421,6 +431,8 @@ impl RoomPanel {
             }
             view.set_ephemeral_only(shown.settings.ephemeral_since.is_some());
             view.set_history(shown.settings.history);
+            let max = shown.settings.max_lifetime;
+            view.set_max_lifetime(spell_lifetime(max).into());
             view.set_topic(shown.topic.as_str().into());
             bans = shown
                 .bans

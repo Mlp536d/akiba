@@ -82,6 +82,7 @@ fn apply(event: &Event, ui: &AppWindow) {
         | Event::ExchangeCode { .. }
         | Event::ExchangeEnded { .. }
         | Event::Contacts(_)
+        | Event::Mode { .. }
         | Event::Nick(_)
         | Event::ContactOnline { .. }
         | Event::Message(_)

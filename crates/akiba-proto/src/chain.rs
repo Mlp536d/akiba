@@ -172,8 +172,11 @@ impl CommitCert {
     /// Whether this cert says `state` is the room's after its commit: its
     /// digest taken under the version signed with the cert, one this build
     /// reads. A cert kept from an earlier version stays checkable.
+    /// A state its version cannot carry is named by no cert of that version.
     pub fn names_state(&self, state: &RoomState) -> bool {
-        CHAIN_VERSIONS.contains(&self.version) && self.state == state_digest(self.version, state)
+        CHAIN_VERSIONS.contains(&self.version)
+            && state.fits(self.version)
+            && self.state == state_digest(self.version, state)
     }
 
     /// Postcard of every field but the signature.

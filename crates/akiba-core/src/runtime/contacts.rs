@@ -427,6 +427,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
             self.show_conversation(&contact);
         }
         self.show_rooms_at_start();
+        self.show_modes();
         self.show_nick();
     }
 
@@ -496,6 +497,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         // One already confirmed here would bring the contact back.
         self.cancel_exchanges(|e| e.peer == Some(*id));
         self.local.book.remove(&self.local.store, id)?;
+        settings::forget_mode(&self.local.store, &room)?;
         self.calls.remove(id);
         self.forget_client_key(&onion);
         self.sync_access();

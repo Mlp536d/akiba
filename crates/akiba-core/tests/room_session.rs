@@ -1936,3 +1936,98 @@ fn a_busy_member_says_so_and_hangs_up() {
     ));
     assert_eq!(bench.hung_up(lina, kenji), Some(CloseReason::Peer));
 }
+
+#[test]
+fn a_day_long_message_lives_4_h_in_a_room_capped_at_4_h() {
+    let mut bench = Bench::with(&["lina"]);
+    let (kenji, lina) = (0, 1);
+    let cap = RoomOp::MaxLifetime(Lifetime::H4);
+    bench.call(kenji, |hub, env| hub.request(env, cap, None));
+    bench.settle();
+    for i in [kenji, lina] {
+        let max = bench.room(i).group.state().settings.max_lifetime;
+        assert_eq!(max, Lifetime::H4);
+    }
+    // sam, who came after, writes for a day anyway.
+    let sam = bench.add_raw(kenji, "sam");
+    let day = bench.signed(
+        sam,
+        bench.clock.wall(),
+        MessageMode::Ephemeral(Lifetime::H24),
+        "for a day",
+    );
+    let live = bench.live(sam, &day);
+    bench.inject(sam, kenji, live);
+    bench.deliver();
+    for i in [kenji, lina] {
+        assert!(bench.heard_once(i, "for a day"));
+        // Kept and relayed as signed; only its end here moves.
+        let kept = bench.nodes[i].ephemeral.get(&day.key()).unwrap();
+        assert_eq!(kept.message.mode, MessageMode::Ephemeral(Lifetime::H24));
+        assert_eq!(
+            bench.nodes[i].ephemeral.remaining(&day.key()),
+            Some(secs(4 * 3600))
+        );
+    }
+    // A member's own message is signed for the room's longest lifetime.
+    let own = bench.say(lina, MessageMode::Ephemeral(Lifetime::H24), "mine");
+    bench.deliver();
+    for i in [kenji, lina] {
+        let kept = bench.nodes[i].ephemeral.get(&own).unwrap();
+        assert_eq!(kept.message.mode, MessageMode::Ephemeral(Lifetime::H4));
+    }
+    bench.pass(secs(4 * 3600));
+    for i in [kenji, lina] {
+        assert!(bench.nodes[i].ephemeral.get(&day.key()).is_none());
+        assert!(bench.nodes[i].ephemeral.get(&own).is_none());
+    }
+}
+
+#[test]
+fn held_messages_follow_a_lowered_max_lifetime_and_never_a_raised_one() {
+    let mut bench = Bench::with(&["lina"]);
+    let (kenji, lina) = (0, 1);
+    let early = bench.say(lina, MessageMode::Ephemeral(Lifetime::H24), "early");
+    bench.deliver();
+    let sent = bench.nodes[kenji]
+        .ephemeral
+        .get(&early)
+        .unwrap()
+        .message
+        .sent_at;
+    bench.pass(secs(3600));
+    let left = |bench: &Bench, i: usize| bench.nodes[i].ephemeral.remaining(&early);
+    let until = |bench: &Bench, hours: u64| {
+        Some(Duration::from_millis(
+            sent.0 + hours * 3_600_000 - bench.clock.wall().0,
+        ))
+    };
+    for i in [kenji, lina] {
+        assert_eq!(left(&bench, i), until(&bench, 24));
+    }
+    let set = |max| RoomOp::MaxLifetime(max);
+    bench.call(kenji, |hub, env| hub.request(env, set(Lifetime::H4), None));
+    bench.settle();
+    for i in [kenji, lina] {
+        assert_eq!(
+            bench.room(i).group.state().settings.max_lifetime,
+            Lifetime::H4
+        );
+        assert_eq!(left(&bench, i), until(&bench, 4), "brought down");
+    }
+    // Raised again: what is held keeps its end.
+    bench.call(kenji, |hub, env| hub.request(env, set(Lifetime::H24), None));
+    bench.settle();
+    for i in [kenji, lina] {
+        assert_eq!(
+            bench.room(i).group.state().settings.max_lifetime,
+            Lifetime::MAX
+        );
+        assert_eq!(left(&bench, i), until(&bench, 4), "never lengthened");
+    }
+    let wait = until(&bench, 4).unwrap();
+    bench.pass(wait);
+    for i in [kenji, lina] {
+        assert!(bench.nodes[i].ephemeral.get(&early).is_none());
+    }
+}

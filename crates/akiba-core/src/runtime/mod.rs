@@ -729,6 +729,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
                 mode,
                 body,
             } => self.send_to_room(room, mode, body)?,
+            Command::SetMode { conversation, mode } => self.set_mode(conversation, mode)?,
             Command::CreateRoom(name) => self.create_room(name)?,
             Command::Invite { room, who } => self.invite(room, who)?,
             Command::AnswerInvite { id, accept } => self.answer_invite(id, accept)?,
