@@ -83,11 +83,12 @@ Le reste est noté dans la [feuille de route](superpowers/plans/2026-12-18-akiba
 
 ## Phase 5 - Lobby et salons publics
 
-- [ ] Nœuds d'amorçage, service public renouvelé à chaque session, saisie manuelle d'une adresse de pair
-- [ ] Clé du owner du lobby (hors ligne), modérateurs du lobby
-- [ ] Salons publics : création, messages et opérations signés, annuaire (`/list`, `/join #nom [empreinte]`), retrait de l'annuaire
-- [ ] Présence, discussion publique éphémère dans le lobby
-- [ ] Demandes de contact par consentement (HPKE hybride), preuves de travail, `/ignore`
+[Plan 5](superpowers/plans/2026-12-26-akiba-plan-5-lobby.md), rédigé le 26/12/2026, en trois parties (une PR chacune). Le lobby n'est plus une discussion : c'est l'écran de la liste des salons, sans clé ni modérateurs, porté par chaque Akiba lancé, sans nœud d'amorçage dédié ([ADR 0017](decisions/0017-lobby-liste-des-salons.md)).
+
+- [ ] **A. Règles de l'ADR 0016 dans le code déjà écrit** : durée signée par message (1 h à 24 h), protocole version 4, rattrapage sur 24 h, durée maximale du salon, saisie grisée hors ligne, présence signée du owner et des modérateurs, « Moderator required », `/mute`, places d'appel d'une phrase, restes de la revue finale du plan 4
+- [ ] **B. Liste des salons et salons publics** : service public renouvelé à chaque session, premier accès par un contact ou une adresse collée, preuves de travail (0,2 s, 3 s, 1 min), entrées et présences signées (60 s, « offline » après 3 min), salons publics (messages signés, 300 caractères), salons privés visibles et `/knock`, paliers contre le spam (5 messages par 10 s), `/ignore`, écran du lobby (`/list`, `/join #nom [empreinte]`), banc à 2 000 nœuds
+- [ ] **C. Contacts** : demandes de contact depuis un salon (HPKE hybride), « Allow for this session », `/allow` et `/disallow`, rien sur disque pour un contact autorisé
+- [ ] **Essai réel du porteur** : un salon public et un salon privé visible, trois profils sur deux PC
 
 ## Phase 6 - Médias
 
@@ -109,7 +110,7 @@ Le reste est noté dans la [feuille de route](superpowers/plans/2026-12-18-akiba
 ## Phase 9 - Livraison au porteur et à ses proches (ADR 0012)
 
 - [ ] Binaires pour les 3 OS, sans signature payante, notice d'installation (Gatekeeper, SmartScreen)
-- [ ] Annonce de version signée par la clé du owner du lobby, avec les empreintes SHA-256
+- [ ] Empreintes SHA-256 des binaires transmises à la main (plus d'annonce de version signée ni de clé du owner du lobby, ADR 0017)
 - [ ] Revue de sécurité externe avant toute ouverture à des inconnus
 
 ## Méthode (relais superpowers)

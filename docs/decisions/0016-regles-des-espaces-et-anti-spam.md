@@ -3,6 +3,7 @@
 - **Date** : 26/12/2026
 - **Statut** : acceptée (règles du porteur, 26/12/2026). Sur quatre points qu'il m'a laissés, mes propositions sont retenues : ban à vie décidé par un humain, 300 caractères dans les espaces publics seulement, salon fermé sans modérateur dans les salons publics seulement, lobby toujours ouvert.
 - **Précise ou remplace** : la conception (sections 5.1 à 5.8, 5.11), l'[ADR 0004](0004-messages-ephemeres-ou-permanents.md) (durée unique de 12 h), l'[ADR 0005](0005-modele-acces-lobby-contacts-salons.md) (contacts) et l'[ADR 0006](0006-medias-a-la-demande.md) (images dans les salons publics).
+- **Remplacée en partie** par l'[ADR 0017](0017-lobby-liste-des-salons.md) (26/12/2026) : plus de lobby de discussion (ni 8 h, ni toujours ouvert), images permises dans les salons publics.
 
 ## Contexte
 

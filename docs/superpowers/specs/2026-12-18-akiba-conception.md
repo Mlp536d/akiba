@@ -87,6 +87,8 @@ Iced reste le plan B si Slint bloque au spike.
 
 ## 5. Fonctionnement (décisions du porteur, sauf mention)
 
+> **Mise à jour du 26/12/2026 ([ADR 0017](../../decisions/0017-lobby-liste-des-salons.md)), qui l'emporte sur cette section et la suivante** : le lobby n'est plus une discussion publique. C'est l'écran de la liste des salons, sans clé, owner ni modérateurs, porté par chaque Akiba lancé. Trois sortes de salon : public (listé, tout le monde entre), privé visible (listé, entrée sur demande acceptée ou invitation, `/knock`), privé invisible (jamais listé). Un salon listé n'est ouvert que si son owner ou un modérateur est en ligne (présence signée toutes les 60 s, « offline » après 3 min). Images permises dans les salons publics. Pas de nœud d'amorçage dédié : premier accès par un contact ou une adresse collée. Plus de clé du owner du lobby ni d'annonce de version signée. Les passages ci-dessous sur le lobby de discussion, sa clé et le lobby à 8 h ne valent plus.
+
 ### 5.1 Les quatre espaces
 
 | Espace | Qui le voit | Qui y entre | Chiffrement de bout en bout | Messages |
@@ -325,6 +327,8 @@ Il n'y a pas d'annuaire central : deux personnes peuvent avoir le même pseudo, 
 
 ### 6.6 Clé du owner du lobby
 
+> **Abandonnée le 26/12/2026** (ADR 0017) : pas de clé du owner du lobby. Section gardée pour l'historique.
+
 - Une clé Ed25519 dédiée : la publique est intégrée à l'app, la privée est gardée hors ligne par le créateur du projet.
 - Elle sert uniquement à signer les nominations de modérateurs du lobby, ses réglages et les annonces de nouvelle version (section 6.9).
 - **Si elle est volée**, l'attaquant peut nommer des modérateurs du lobby et annoncer de fausses versions. **Si elle est perdue**, plus personne ne peut nommer de modérateur. Dans les deux cas, une nouvelle version de l'app, transmise à la main, installe une nouvelle clé.
@@ -358,7 +362,7 @@ Ils s'ajoutent à ceux du cadrage, qui restent valables.
 
 | Domaine | Critère | Vérification |
 |---|---|---|
-| Salon privé invisible | Un nœud non membre ne reçoit jamais un message, une annonce ni un identifiant lisible d'un salon privé | Banc de mesh simulé |
+| Salon privé invisible | Un nœud non membre ne reçoit jamais un message, une annonce ni un identifiant lisible d'un salon privé invisible ; d'un salon privé visible, seulement son entrée de la liste (ADR 0017) | Banc de mesh simulé |
 | Bannissement | Les messages d'un banni ne sont pas relayés par les nœuds honnêtes, et il ne peut pas revenir | Test automatique |
 | Phrase | Deuxième usage, phrase expirée, phrase annulée et codes différents : personne n'entre | Tests automatiques |
 | Historique | Réglage désactivé : rien d'avant l'arrivée. Activé : l'historique permanent arrive, et un message falsifié par le relais est rejeté | Tests automatiques |
