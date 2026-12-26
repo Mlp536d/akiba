@@ -10,12 +10,13 @@
 //! - Once per period, with its links all there, a member closes the oldest
 //!   link it called and calls another member: two halves of the room end up
 //!   meeting, and nobody keeps the same neighbours for good.
-//! - [`Seen`] keeps the keys of the messages already taken, [`AuthorRates`]
+//! - [`Seen`] keeps a digest of the keys of the messages already taken, [`AuthorRates`]
 //!   how many each author sent: past [`AUTHOR_LIMIT`], a new message is kept
 //!   but not relayed.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::hash::{BuildHasher, RandomState};
 use std::time::Duration;
 
 use akiba_proto::identity::PublicIdentity;
@@ -173,19 +174,39 @@ impl Neighbours {
     }
 }
 
+/// A slot of the index of [`Seen`] that holds no key.
+const FREE: u32 = u32::MAX;
+const _: () = assert!(SEEN_CAPACITY < FREE as usize);
+
 /// Keys of the messages taken in the last [`SEEN_TTL`], [`SEEN_CAPACITY`] at
-/// most: the oldest go first.
+/// most: the oldest go first. Each is kept as its SHA-256, with the time it
+/// came, in a ring in that order; an index of 4 bytes a slot, with at least
+/// twice as many slots as keys, finds it. Full, it weighs 3.5 MiB, where a
+/// map of the keys themselves weighed tens.
 #[derive(Default)]
 pub struct Seen {
-    at: HashMap<MessageKey, Duration>,
-    order: VecDeque<(Duration, MessageKey)>,
+    /// `len` entries from `start`, wrapping at [`SEEN_CAPACITY`].
+    ring: Vec<([u8; 32], Duration)>,
+    start: usize,
+    len: usize,
+    /// Positions in `ring`, or [`FREE`]: open addressing, linear probing.
+    slots: Vec<u32>,
+    /// Keyed: an author who picks its ids cannot pile them up in one place.
+    hasher: RandomState,
 }
 
-/// Without the keys: they name authors.
+/// Without the digests: each points at an author.
 impl fmt::Debug for Seen {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Seen").field("len", &self.len()).finish()
     }
+}
+
+fn digest(key: &MessageKey) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(key.author.to_bytes());
+    hash.update(key.id.0);
+    hash.finalize().into()
 }
 
 impl Seen {
@@ -194,35 +215,134 @@ impl Seen {
     }
 
     pub fn len(&self) -> usize {
-        self.at.len()
+        self.len
     }
 
     pub fn is_empty(&self) -> bool {
-        self.at.is_empty()
+        self.len == 0
+    }
+
+    /// Bytes taken on the heap.
+    pub fn heap_bytes(&self) -> usize {
+        self.ring.capacity() * size_of::<([u8; 32], Duration)>()
+            + self.slots.capacity() * size_of::<u32>()
     }
 
     pub fn contains(&self, key: &MessageKey, now: Duration) -> bool {
-        self.at.get(key).is_some_and(|at| now < *at + SEEN_TTL)
+        self.find(&digest(key))
+            .and_then(|slot| self.entry(self.slots[slot]))
+            .is_some_and(|(_, at)| now < *at + SEEN_TTL)
     }
 
     /// Seen from `now`, unless it is already.
     pub fn insert(&mut self, key: MessageKey, now: Duration) {
-        while let Some((at, old)) = self.order.front()
+        while let Some((_, at)) = self.ring.get(self.start)
+            && self.len > 0
             && now >= *at + SEEN_TTL
         {
-            self.at.remove(old);
-            self.order.pop_front();
+            self.forget_oldest();
         }
-        if self.at.contains_key(&key) {
+        let digest = digest(&key);
+        if self.find(&digest).is_some() {
             return;
         }
-        if self.at.len() >= SEEN_CAPACITY
-            && let Some((_, old)) = self.order.pop_front()
-        {
-            self.at.remove(&old);
+        if self.len >= SEEN_CAPACITY {
+            self.forget_oldest();
         }
-        self.at.insert(key, now);
-        self.order.push_back((now, key));
+        if 2 * (self.len + 1) > self.slots.len() {
+            self.grow();
+        }
+        // Free: the ring holds fewer than its capacity.
+        let pos = (self.start + self.len) % SEEN_CAPACITY;
+        match self.ring.get_mut(pos) {
+            Some(entry) => *entry = (digest, now),
+            None => self.ring.push((digest, now)),
+        }
+        self.len += 1;
+        self.place(pos as u32);
+    }
+
+    fn entry(&self, pos: u32) -> Option<&([u8; 32], Duration)> {
+        self.ring.get(pos as usize)
+    }
+
+    /// The first slot of `digest`, with `mask` one less than the slots.
+    fn home(&self, digest: &[u8; 32], mask: usize) -> usize {
+        self.hasher.hash_one(digest) as usize & mask
+    }
+
+    /// The slot that holds `digest`. Half the slots at least are free: the
+    /// search ends.
+    fn find(&self, digest: &[u8; 32]) -> Option<usize> {
+        let mask = self.slots.len().checked_sub(1)?;
+        let mut slot = self.home(digest, mask);
+        loop {
+            let pos = *self.slots.get(slot)?;
+            if pos == FREE {
+                return None;
+            }
+            if self.entry(pos).is_some_and(|(d, _)| d == digest) {
+                return Some(slot);
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    /// Puts the entry at `pos` of the ring in the index.
+    fn place(&mut self, pos: u32) {
+        let Some((digest, _)) = self.entry(pos) else {
+            return;
+        };
+        let mask = self.slots.len() - 1;
+        let mut slot = self.home(digest, mask);
+        while self.slots[slot] != FREE {
+            slot = (slot + 1) & mask;
+        }
+        self.slots[slot] = pos;
+    }
+
+    /// Twice as many slots, the entries placed again.
+    fn grow(&mut self) {
+        self.slots = vec![FREE; (2 * self.slots.len()).max(16)];
+        for n in 0..self.len {
+            self.place(((self.start + n) % SEEN_CAPACITY) as u32);
+        }
+    }
+
+    fn forget_oldest(&mut self) {
+        if let Some((digest, _)) = self.ring.get(self.start)
+            && let Some(slot) = self.find(digest)
+        {
+            self.free(slot);
+        }
+        self.start = (self.start + 1) % SEEN_CAPACITY;
+        self.len -= 1;
+    }
+
+    /// Frees `slot`, and moves back the entries after it that would no longer
+    /// be found from their first slot.
+    fn free(&mut self, slot: usize) {
+        let mask = self.slots.len() - 1;
+        let (mut hole, mut next) = (slot, slot);
+        loop {
+            next = (next + 1) & mask;
+            let pos = self.slots[next];
+            let Some((digest, _)) = self.entry(pos) else {
+                break;
+            };
+            let home = self.home(digest, mask);
+            // It stays if its first slot is after the hole, up to it.
+            let stays = if hole <= next {
+                hole < home && home <= next
+            } else {
+                hole < home || home <= next
+            };
+            if !stays {
+                self.slots[hole] = pos;
+                hole = next;
+            }
+        }
+        self.slots[hole] = FREE;
     }
 }
 
@@ -482,6 +602,35 @@ mod tests {
     }
 
     #[test]
+    fn seen_holds_65536_keys_in_under_4_mib() {
+        let mut seen = Seen::new();
+        let author = Identity::generate().public();
+        let key = |i: u32| {
+            let mut id = [0; 16];
+            id[..4].copy_from_slice(&i.to_be_bytes());
+            MessageKey {
+                author,
+                id: MessageId(id),
+            }
+        };
+        let total = u32::try_from(SEEN_CAPACITY).unwrap();
+        for i in 0..total {
+            seen.insert(key(i), secs(1));
+        }
+        assert_eq!(seen.len(), SEEN_CAPACITY);
+        assert!(seen.heap_bytes() < 4 * 1024 * 1024, "{}", seen.heap_bytes());
+        assert!((0..total).all(|i| seen.contains(&key(i), secs(2))));
+        // Once full, the next ones take the place of the oldest, in the same
+        // memory.
+        let full = seen.heap_bytes();
+        for i in total..total + 1_000 {
+            seen.insert(key(i), secs(3));
+        }
+        assert_eq!(seen.heap_bytes(), full);
+        assert!(!seen.contains(&key(999), secs(3)) && seen.contains(&key(1_000), secs(3)));
+    }
+
+    #[test]
     fn an_author_past_its_limit_is_not_relayed_for_the_rest_of_the_period() {
         let mut rates = AuthorRates::new();
         let (kenji, lina) = (Identity::generate().public(), Identity::generate().public());
@@ -507,6 +656,31 @@ mod tests {
     }
 
     proptest! {
+        /// Against a plain map of the keys, with times that only go forward.
+        #[test]
+        fn seen_answers_as_a_map_of_the_keys(
+            steps in proptest::collection::vec((0u8..40, 0u64..900, any::<bool>()), 1..400),
+        ) {
+            let author = Identity::from_secret_bytes(&[5; 32]).public();
+            let key = |n: u8| MessageKey { author, id: MessageId([n; 16]) };
+            let mut seen = Seen::new();
+            let mut model: HashMap<u8, Duration> = HashMap::new();
+            let mut now = Duration::ZERO;
+            for (n, step, insert) in steps {
+                now += secs(step);
+                if insert {
+                    model.retain(|_, at| now < *at + SEEN_TTL);
+                    model.entry(n).or_insert(now);
+                    seen.insert(key(n), now);
+                    prop_assert_eq!(seen.len(), model.len());
+                }
+                for m in 0..40 {
+                    let held = model.get(&m).is_some_and(|at| now < *at + SEEN_TTL);
+                    prop_assert_eq!(seen.contains(&key(m), now), held);
+                }
+            }
+        }
+
         #[test]
         fn plan_never_calls_a_linked_or_ringing_member_or_itself(
             others in proptest::collection::vec(1u8..60, 0..40),

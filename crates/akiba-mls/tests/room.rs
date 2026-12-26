@@ -240,6 +240,50 @@ fn a_plain_member_commits_a_departure() {
 }
 
 #[test]
+fn a_resealed_message_far_ahead_does_not_lose_the_next_ones() {
+    let mut room = Room::new(&["lina", "noor", "sam"]);
+    // noor reads from a group saved and loaded again.
+    let dir = tempfile::tempdir().unwrap();
+    let key = room.people[0].group.room().0;
+    let noor = room.index("noor");
+    store(&dir)
+        .update(|txn| room.people[noor].group.save(txn))
+        .unwrap();
+    let saved = EncryptedStore::open(dir.path(), PW).unwrap();
+    room.people[noor].group = RoomGroup::load(&saved, &key).unwrap().unwrap();
+
+    // kenji made the room, lina joined it, noor loaded it; a new author each
+    // time, so that none starts far ahead.
+    for (from, to) in [("lina", "kenji"), ("kenji", "lina"), ("sam", "noor")] {
+        let (from, to) = (room.index(from), room.index(to));
+        let author = room.people[from].who();
+        let person = &mut room.people[from];
+        // Ten messages wait for this link, while many go out to others.
+        let next: Vec<Vec<u8>> = (0..10)
+            .map(|n| person.group.seal(&person.id, &[n]).unwrap())
+            .collect();
+        for _ in 0..500 {
+            person.group.seal(&person.id, b"elsewhere").unwrap();
+        }
+        // A message read already, sealed again far ahead, comes first.
+        let ahead = person.group.seal(&person.id, b"again").unwrap();
+        let reader = &mut room.people[to].group;
+        assert!(matches!(
+            reader.open(&ahead),
+            Ok(RoomOpened::Application { sender, .. }) if sender == author
+        ));
+        for (n, bytes) in (0u8..).zip(&next) {
+            match reader.open(bytes) {
+                Ok(RoomOpened::Application { sender, payload }) => {
+                    assert_eq!((sender, payload.as_slice()), (author, &[n][..]));
+                }
+                other => panic!("message {n} lost: {other:?}"),
+            }
+        }
+    }
+}
+
+#[test]
 fn a_pending_join_survives_restart() {
     let mut room = Room::new(&["lina"]);
     let dir = tempfile::tempdir().unwrap();
