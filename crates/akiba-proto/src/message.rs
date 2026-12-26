@@ -10,11 +10,13 @@ use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::identity::{Identity, PublicIdentity};
+use crate::listing::ListingId;
 use crate::{PROTOCOL_VERSION, SUPPORTED_VERSIONS};
 
 const MESSAGE_DOMAIN: &[u8] = b"akiba/msg/v1";
 const DIRECT_ROOM_DOMAIN: &[u8] = b"akiba/dm/v1";
 const PRIVATE_ROOM_DOMAIN: &[u8] = b"akiba/room/v1";
+const PUBLIC_ROOM_DOMAIN: &[u8] = b"akiba/public/v1";
 
 /// Maximum text size of a message, in UTF-8 bytes.
 pub const MAX_TEXT_BYTES: usize = 4096;
@@ -55,6 +57,14 @@ impl RoomId {
         let mut hasher = Sha256::new();
         hasher.update(PRIVATE_ROOM_DOMAIN);
         hasher.update(group_id);
+        RoomId(hasher.finalize().into())
+    }
+
+    /// Room of a public room: SHA-256("akiba/public/v1" || listing id).
+    pub fn public(listing: &ListingId) -> RoomId {
+        let mut hasher = Sha256::new();
+        hasher.update(PUBLIC_ROOM_DOMAIN);
+        hasher.update(listing.0);
         RoomId(hasher.finalize().into())
     }
 }

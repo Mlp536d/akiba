@@ -7,6 +7,7 @@
 
 mod contacts;
 mod phrases;
+mod public;
 mod rooms;
 mod work;
 
@@ -49,7 +50,7 @@ use crate::events::{
     CancelReason, Command, ContactView, Event, ExchangeId, ExchangeOutcome, MessageState,
     MessageView, PhraseText, Target, UserError,
 };
-use crate::framing::{FrameCryptoError, FrameKeys, FrameOpener, FrameSealer};
+use crate::framing::{FrameCryptoError, FrameKeys, FrameOpener, FrameSealer, MAX_FRAME};
 use crate::handshake::{
     Event as Step, HandshakeError, InviteId, IssuerHandshake, JoinerHandshake, MyCard, NewContact,
     Outcome, PhraseInvites,
@@ -58,6 +59,7 @@ use crate::invites::Invites;
 use crate::link::{Link, Task};
 use crate::outbox::Outbox;
 use crate::phrase::{PHRASE_KDF, PHRASE_TTL, Phrase, PhraseKeys};
+use crate::public_link::{PublicLink, PublicServerAuth};
 use crate::room_link::{RoomClientAuth, RoomLink, RoomServerAuth};
 use crate::rooms::RoomBook;
 use crate::session::{
@@ -220,6 +222,7 @@ impl OpenProfile {
         let authorized = book.authorized(probe).map_err(|_| UserError::Internal)?;
         transport.set_client_key(&own, Some(&keys.probe))?;
         let service = transport.launch(&keys.service, Some(&authorized.keys()))?;
+        let public = public::PublicService::new()?;
 
         let transport = Arc::new(transport);
         let (inbox, messages) = mpsc::channel(CHANNEL);
@@ -248,6 +251,7 @@ impl OpenProfile {
             service: Some(service),
             service_retry: Duration::ZERO,
             onion: keys.service,
+            public,
             probe,
             access_stale: false,
             shown: HashSet::new(),
@@ -277,6 +281,7 @@ impl OpenProfile {
             _helpers: helpers,
         };
         core.sync_access();
+        core.launch_public(core.now());
         core.open_rooms(rooms);
         core.show_everything();
         let (commands, received) = mpsc::channel(CHANNEL);
@@ -303,6 +308,9 @@ enum Inbox<S> {
     RoomServiceDown(RoomId),
     /// The end of the call to this member of the room.
     RoomCalled(RoomId, PublicIdentity, u64, Result<S, ConnectError>),
+    /// Someone reached the public service.
+    PublicCaller(S),
+    PublicServiceDown,
 }
 
 type Sender<T> = mpsc::Sender<Inbox<<T as Transport>::Stream>>;
@@ -536,6 +544,9 @@ enum Stage {
     /// This side reached a member's service for a room.
     RoomOutgoing(RoomId, Box<RoomClientAuth>, PublicIdentity),
     RoomLinked(RoomId, PublicIdentity, Box<RoomLink>),
+    /// Someone reached the public service, and has not opened its link yet.
+    PublicIncoming(Box<PublicServerAuth>),
+    PublicLinked(Box<PublicLink>),
 }
 
 /// A phrase exchange, on either side.
@@ -641,6 +652,7 @@ struct Core<T: Transport, C: Clock + Clone> {
     service: Option<T::Service>,
     service_retry: Duration,
     onion: OnionIdentity,
+    public: public::PublicService,
     probe: ClientAuthPublic,
     /// The transport does not have the current keys yet.
     access_stale: bool,
@@ -834,6 +846,8 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
             Inbox::RoomCalled(room, who, call, stream) => {
                 self.on_room_called(room, who, call, stream);
             }
+            Inbox::PublicCaller(stream) => self.on_public_caller(stream),
+            Inbox::PublicServiceDown => self.on_public_service_down(),
         }
     }
 
@@ -846,6 +860,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         if self.service.is_none() && now >= self.service_retry {
             self.relaunch(now);
         }
+        self.tick_public(now);
         let late: Vec<u64> = self
             .connections
             .iter()
@@ -917,9 +932,26 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
     // Connections.
 
     fn connect(&mut self, stream: T::Stream, keep: Option<Arc<Task>>) -> (u64, Link) {
+        self.connect_within(stream, keep, MAX_FRAME)
+    }
+
+    /// As [`Core::connect`], reading no frame longer than `max`.
+    fn connect_within(
+        &mut self,
+        stream: T::Stream,
+        keep: Option<Arc<Task>>,
+        max: usize,
+    ) -> (u64, Link) {
         let id = self.new_id();
         let wrap = move |frame| Inbox::Frame(id, frame);
-        let link = Link::open(stream, self.inbox.clone(), wrap, &mut self.writers, keep);
+        let link = Link::open(
+            stream,
+            self.inbox.clone(),
+            wrap,
+            &mut self.writers,
+            keep,
+            max,
+        );
         (id, link)
     }
 
@@ -1035,6 +1067,12 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
             Stage::RoomLinked(room, who, room_link) => {
                 self.on_room_frame(id, link, deadline, room, who, room_link, frame);
             }
+            Stage::PublicIncoming(auth) => {
+                self.on_public_incoming(id, link, deadline, auth, frame);
+            }
+            Stage::PublicLinked(public_link) => {
+                self.on_public_frame(id, link, deadline, public_link, frame);
+            }
         }
     }
 
@@ -1043,7 +1081,10 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
             return;
         };
         match connection.stage {
-            Stage::Incoming(_) | Stage::Session(_) => {}
+            Stage::Incoming(_)
+            | Stage::Session(_)
+            | Stage::PublicIncoming(_)
+            | Stage::PublicLinked(_) => {}
             Stage::Outgoing(_, contact) => self.call_ended(contact),
             Stage::Exchange(exchange) => {
                 let silent = exchange.silent_caller_of();

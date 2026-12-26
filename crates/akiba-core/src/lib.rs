@@ -14,6 +14,7 @@ mod link;
 pub mod mesh;
 pub mod outbox;
 pub mod phrase;
+pub mod public_link;
 pub mod room_link;
 pub mod room_session;
 pub mod rooms;

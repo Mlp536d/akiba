@@ -15,7 +15,8 @@ use akiba_proto::session::RoomInviteId;
 use akiba_store::profile::ProfileError;
 use akiba_store::store::StoreError;
 use akiba_tor::{
-    BootstrapProgress, BridgeConfig, BridgeError, BridgeKind, Reachability, TransportError,
+    BootstrapProgress, BridgeConfig, BridgeError, BridgeKind, OnionAddress, Reachability,
+    TransportError,
 };
 use zeroize::Zeroizing;
 
@@ -273,6 +274,9 @@ pub enum Event {
     /// The bridges in use, at the start and after every change.
     Bridges(Option<BridgeKind>),
     Reachability(Reachability),
+    /// The address of this session's public service, once it is up: drawn for
+    /// the session, and the one others find it at ("Copy lobby address").
+    PublicAddress(OnionAddress),
     PhraseCreated {
         id: InviteId,
         phrase: PhraseText,

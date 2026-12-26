@@ -64,10 +64,19 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(
 /// Reads one frame. A length over the limit is refused before reading the rest;
 /// the stream must then be closed.
 pub async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Vec<u8>, FrameError> {
+    read_frame_within(reader, MAX_FRAME).await
+}
+
+/// As [`read_frame`], with a lower limit: that of a public link
+/// ([`akiba_proto::public::MAX_PUBLIC_FRAME_BYTES`]).
+pub async fn read_frame_within<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    max: usize,
+) -> Result<Vec<u8>, FrameError> {
     let mut len = [0; 4];
     reader.read_exact(&mut len).await?;
     let len = usize::try_from(u32::from_be_bytes(len)).map_err(|_| FrameError::TooLarge)?;
-    if len > MAX_FRAME {
+    if len > max.min(MAX_FRAME) {
         return Err(FrameError::TooLarge);
     }
     let mut frame = vec![0; len];

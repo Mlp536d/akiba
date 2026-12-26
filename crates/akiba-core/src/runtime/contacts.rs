@@ -337,8 +337,12 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
                 Stage::Exchange(exchange) => {
                     self.abort(&connection.link, exchange, AbortReason::Cancelled);
                 }
-                // Room links have no word to close: the connection ends.
-                Stage::RoomIncoming(..) | Stage::RoomOutgoing(..) | Stage::RoomLinked(..) => {}
+                // Room and public links have no word to close: the connection ends.
+                Stage::RoomIncoming(..)
+                | Stage::RoomOutgoing(..)
+                | Stage::RoomLinked(..)
+                | Stage::PublicIncoming(_)
+                | Stage::PublicLinked(_) => {}
                 _ => send_close(&connection.link),
             }
         }

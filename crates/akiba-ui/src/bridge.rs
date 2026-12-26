@@ -78,6 +78,7 @@ fn apply(event: &Event, ui: &AppWindow) {
         Event::PhraseCancelled { reason, .. } => ui.set_notice(reason.to_string().into()),
         // Of the main screen.
         Event::Reachability(_)
+        | Event::PublicAddress(_)
         | Event::PhraseCreated { .. }
         | Event::ExchangeCode { .. }
         | Event::ExchangeEnded { .. }
