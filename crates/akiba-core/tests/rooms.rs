@@ -113,7 +113,7 @@ fn add_card(
     keys: RoomKeys,
     card: akiba_mls::card::MemberCard,
 ) -> Peer {
-    let (pending, key_package) = RoomGroup::start_join(&id, card).unwrap();
+    let (pending, key_package) = RoomGroup::start_join(&id, card, by.room.id).unwrap();
     // Each arrives later than the one before, as in a real room.
     let op = RoomOp::Add {
         who: id.public(),
@@ -198,7 +198,7 @@ fn a_full_room_never_exceeds_the_cap() {
         let id = Identity::generate();
         let keys = RoomKeys::generate();
         let (_, key_package) =
-            RoomGroup::start_join(&id, keys.card(nick(&format!("m{i}")))).unwrap();
+            RoomGroup::start_join(&id, keys.card(nick(&format!("m{i}"))), kenji.room.id).unwrap();
         let op = RoomOp::Add {
             who: id.public(),
             at: T0,
@@ -554,7 +554,8 @@ fn a_card_copied_in_the_commit_that_brings_its_owner_is_ignored() {
     // In the very commit that adds sam, kenji takes sam's address.
     let id = Identity::generate();
     let keys = RoomKeys::generate();
-    let (_, key_package) = RoomGroup::start_join(&id, keys.card(nick("sam"))).unwrap();
+    let (_, key_package) =
+        RoomGroup::start_join(&id, keys.card(nick("sam")), kenji.room.id).unwrap();
     let mut card = kenji.room.keys.card(nick("kenji"));
     card.onion = keys.service.address().to_bytes();
     let op = RoomOp::Add {
@@ -840,5 +841,40 @@ fn a_room_set_aside_can_be_forgotten_and_what_still_reads_goes_with_it() {
     for i in 1..MAX_ROOMS {
         let room = new_room("kenji", &format!("#room{i}")).room;
         book.insert(&store, room, T0).unwrap();
+    }
+}
+
+#[test]
+fn room_types_never_print_names_or_addresses() {
+    use akiba_core::events::{RoomMember, RoomView};
+    use akiba_proto::room::{Ban, Role, RoomSettings};
+    let me = Identity::generate().public();
+    let orin = Identity::generate().public();
+    let view = RoomView {
+        room: RoomId([3; 32]),
+        name: RoomName::parse("#tea").unwrap(),
+        topic: Topic::parse("tides at dawn").unwrap(),
+        settings: RoomSettings::default(),
+        status: RoomStatus::Active,
+        my_role: Some(Role::Owner),
+        me,
+        members: vec![RoomMember {
+            identity: me,
+            nick: nick("kenji"),
+            role: Role::Owner,
+            online: true,
+            joined_at: T0,
+            invited_by: None,
+            by_phrase: false,
+        }],
+        moderators: Vec::new(),
+        bans: vec![Ban {
+            who: orin,
+            nick: nick("orin"),
+        }],
+    };
+    let printed = format!("{view:?}");
+    for secret in ["tea", "tides", "kenji", "orin"] {
+        assert!(!printed.contains(secret), "{secret} in {printed}");
     }
 }

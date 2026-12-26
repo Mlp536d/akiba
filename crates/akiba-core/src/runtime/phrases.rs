@@ -100,7 +100,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         if let Some(room) = &issued.room {
             // Its rights are checked again when the invitation is made.
             match self.phrase_room(room) {
-                Ok(name) => handshake = handshake.for_room(name),
+                Ok(room) => handshake = handshake.for_room(room),
                 Err(_) => return,
             }
         }

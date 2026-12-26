@@ -12,7 +12,7 @@ La conception couvre plusieurs sous-systèmes indépendants (Tor, crypto de grou
 | [1 - Socle](2026-12-18-akiba-plan-1-socle.md) | 1 | Workspace, CI, identité, format des messages, base chiffrée, profil, éphémère 12 h, journal permanent | - | Exécuté, fusionné le 19/12/2026 |
 | [2 - Contacts](2026-12-19-akiba-plan-2-contacts.md) | 2 | Abstraction Tor, services onion, phrase de contact, conversations privées, premiers écrans | 0 (Tor, MLS, liste de vérifications Slint du porteur), 1 | Exécuté sous Windows et fusionné le 23/12/2026 (`f34a261`, CI verte sur les 3 OS), sauf une partie de la tâche 19 (ponts) |
 | [3 - Salons privés](2026-12-23-akiba-plan-3-salons.md) | 3 | Compléments des conversations (place disque, effacement, choix de Tor au premier lancement), rôles, invitations, sanctions, réglages du owner, ordre des validations MLS, reprise d'un salon scindé, rattrapage entre deux membres | 2 | Exécuté sous Windows du 23 au 24/12/2026, fusionné dans `main` le 25/12/2026 |
-| 4 - Mesh | 4 | Gossip à 6 voisins, relais des messages en direct, vérifications avant relais, rattrapage à plus de deux, banc simulé | 3 | À rédiger |
+| [4 - Mesh](2026-12-25-akiba-plan-4-mesh.md) | 4 | Restes du plan 3, gossip à 6 voisins, relais des messages en direct, vérifications avant relais, rattrapage à plus de deux, banc simulé | 3 | Rédigé le 25/12/2026, décisions à valider par le porteur |
 | 5 - Lobby et salons publics | 5 | Amorçage, clé du owner du lobby, annuaire, preuves de travail, demandes de contact | 4 | À rédiger |
 | 6 - Médias | 6 | Ré-encodage, annonce, essaim | 4 | À rédiger |
 | 7 - Capacité | 7 | Mesure de la machine, estimation | 4 | À rédiger |
@@ -105,9 +105,9 @@ Toutes ces lignes sont faites par le [plan 3](2026-12-23-akiba-plan-3-salons.md)
 - **Noms trompeurs** : `Nick::parse` accepte des lettres invisibles ou qui se ressemblent d'un alphabet à l'autre (U+3164, cyrillique). L'empreinte est toujours affichée dans l'en-tête et à l'étape du code, mais la colonne de gauche peut tromper. À régler avant les salons.
 - **Limites acceptées à revoir avec les salons** : un contact qui envoie sans cesse des commits en avance retarde nos propres renouvellements ; une personne qui a la phrase peut occuper les 4 places d'appel sans la consommer ; les éphémères d'un contact supprimé restent en mémoire jusqu'à leur expiration (12 h).
 
-### Plan 4 (mesh)
+### Plan 4 (mesh) : fait
 
-- **Conversations à deux : un contact qui envoie sans cesse des commits en avance** retarde nos propres renouvellements (reporté du plan 3) : à borner avec les limites de débit.
+- **Fait (plan 4, tâche 4, `a_contact_sending_early_commits_cannot_put_off_our_renewal`). Conversations à deux : un contact qui envoie sans cesse des commits en avance** retarde nos propres renouvellements (reporté du plan 3) : à borner avec les limites de débit.
 
 ### Plan 5 (lobby et salons publics)
 
@@ -128,7 +128,9 @@ Le plan 3 a fait toutes les lignes « Plan 3 » des contraintes reportées des p
 - **Essai réel par le porteur** : trois profils dans la vraie application, par le vrai réseau Tor (phrase de salon, invitation, messages, réglages, menu d'un membre, `/kick`), puis à plusieurs PC. Le test `three_runtimes_in_a_room_over_real_tor` couvre le cœur, pas les écrans.
 - **CI** sur la branche, et `tor.yml` (accord du porteur pour pousser).
 
-### Plan 4 (mesh)
+### Plan 4 (mesh) : fait
+
+Toutes les lignes suivantes sont faites : le tableau en fin de [plan 4](2026-12-25-akiba-plan-4-mesh.md) donne la tâche et le test de chacune.
 
 - **Relais des messages en direct** : un message ne va aujourd'hui qu'aux membres liés à son auteur ; les autres l'ont par rattrapage (résumés toutes les 5 min). Gossip à 6 voisins, rattrapage à plus de deux, banc simulé à 20, 200 et 2 000 nœuds pour le critère « salon privé invisible » (conception, section 7).
 - **Salon scindé longtemps** : au-delà de 1 024 certificats ou de 256 états depuis la séparation, il ne se recolle pas. La limite d'un changement de branche par salon et par 10 min est en mémoire : un redémarrage la remet à zéro.
@@ -149,6 +151,21 @@ Le plan 3 a fait toutes les lignes « Plan 3 » des contraintes reportées des p
 - **Menu d'un membre** : le membre choisi n'est pas mis en valeur dans la colonne de droite (son nom est en tête du menu).
 - **Listes** : un clic désigne une place dans la liste au moment du clic ; une liste qui change à cet instant précis peut viser la ligne voisine (le menu et les questions nomment la personne avant toute sanction).
 - **Profil du plan 2 dont le pseudo est désormais refusé** (lettres invisibles ou alphabets mêlés) : il s'ouvre, mais un correspondant à jour refuse ce pseudo à l'échange d'une phrase. L'interface ne dit pas qu'il faut `/nick`.
+
+## Contraintes reportées du plan 4
+
+Les limites acceptées sont dans l'[ADR 0015](../../decisions/0015-mesh-des-salons-prives.md) et dans [Sécurité](../../securite.md) (« Vie d'un salon privé »).
+
+### À finir pour clore la phase 4
+
+- **CI** sur la branche et `tor.yml` sur les 3 OS : fait le 26/12/2026 (PR 8), délai d'un saut 0,22 à 0,73 s. Surveiller la durée de `mesh_bench` (14 à 23 s sur la CI).
+- **Essai réel du porteur** à 8 personnes ou plus, sur plusieurs PC.
+
+### Plan 5 (lobby et salons publics)
+
+- Preuve de travail et sujet opaque, avec le lobby et les salons publics (décisions 8 et 9 du plan 4).
+- **Remarques mineures de la revue finale du plan 4** : messages en avance d'époque non dédoublonnés (64 places, qu'un menteur peut remplir) ; `RELAY_LIMIT` égal à `ROOM_MESSAGE_LIMIT` (300), sans marge si Tor regroupe deux fenêtres ; le cache `Seen` peut peser des dizaines de Mo par salon sous une inondation (le garder sous une empreinte de 32 octets) ; un message lu, scellé de nouveau loin en avant sous le cliquet de son auteur, retarde jusqu'au rattrapage les messages suivants de cet auteur.
+- **Banc** : il garde l'ancienne règle « Busy dans les deux sens » ; la règle d'admission de la revue (une liaison appelée passe avant les entrantes) n'y est pas modélisée.
 
 ### À chaque mise à jour de dépendance
 

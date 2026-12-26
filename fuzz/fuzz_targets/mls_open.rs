@@ -37,7 +37,8 @@ fn lina_room() -> RoomGroup {
     let lina = Identity::from_secret_bytes(&[2; 32]);
     let name = RoomName::parse("#den").expect("name");
     let mut room = RoomGroup::create(&kenji, card("kenji"), name, Timestamp(0)).expect("room");
-    let (pending, key_package) = RoomGroup::start_join(&lina, card("lina")).expect("kp");
+    let (pending, key_package) =
+        RoomGroup::start_join(&lina, card("lina"), room.room()).expect("kp");
     let add = RoomOp::Add {
         who: lina.public(),
         at: Timestamp(0),

@@ -47,6 +47,10 @@ const MAX_ROOM_QUEUE: usize = 256;
 const ACK_TIMEOUT: Duration = Duration::from_secs(60);
 /// Longest wait for the other side to settle the group's state.
 const STALL_TIMEOUT: Duration = Duration::from_secs(60);
+/// Commits of the other side accepted per [`COMMIT_PERIOD`], in a conversation
+/// as on a room link; and those this member makes in a room.
+pub(crate) const COMMIT_LIMIT: usize = 20;
+pub(crate) const COMMIT_PERIOD: Duration = Duration::from_secs(10 * 60);
 /// Messages kept while the epoch they belong to is not reached here.
 const MAX_EARLY: usize = 32;
 
@@ -65,6 +69,8 @@ pub enum CloseReason {
     RateLimited,
     /// The other side stopped answering while the keys were changing.
     Stalled,
+    /// The other side opened with a version of Akiba older than this one's.
+    OldVersion,
 }
 
 // Authentication.
@@ -426,6 +432,10 @@ pub struct DmSession {
     /// Messages of the next epoch, and when the first arrived.
     early: VecDeque<Vec<u8>>,
     early_since: Duration,
+    /// Since when the own renewal, due, waits for commits of the contact: one
+    /// after another, they could put it off for ever.
+    put_off_since: Option<Duration>,
+    commits: Rate,
     /// Sent in this session, and those not acknowledged yet.
     sent: HashSet<MessageKey>,
     /// Targets of the deletions sent in this session.
@@ -485,6 +495,8 @@ impl DmSession {
             held: None,
             early: VecDeque::new(),
             early_since: Duration::ZERO,
+            put_off_since: None,
+            commits: Rate::default(),
             sent: HashSet::new(),
             sent_deletions: HashSet::new(),
             full_here: false,
@@ -730,6 +742,16 @@ impl DmSession {
             return Err(Stop::Close(CloseReason::Stalled));
         }
         let due = self.renew || renewal_due(self.last_renewal, env.clock.wall());
+        // Cut as a contact that stops answering would be: the next session
+        // tries again.
+        if due && self.held.is_some() {
+            let since = *self.put_off_since.get_or_insert(now);
+            if now >= since + STALL_TIMEOUT {
+                return Err(Stop::Close(CloseReason::Stalled));
+            }
+        } else {
+            self.put_off_since = None;
+        }
         if due && self.held.is_none() && self.group.pending_commit_hash().is_none() {
             let commit = self.group.self_update(env.me)?;
             self.renew = false;
@@ -823,6 +845,9 @@ impl DmSession {
         self.dirty = true;
         match opened {
             Opened::Commit(commit) => {
+                if !self.commits.hit_over(now, COMMIT_LIMIT, COMMIT_PERIOD) {
+                    return Err(Stop::Close(CloseReason::RateLimited));
+                }
                 let seen = self
                     .epochs
                     .on_peer_commit(commit.epoch(), commit.hash(), now);

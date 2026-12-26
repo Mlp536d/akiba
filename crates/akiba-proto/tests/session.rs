@@ -69,7 +69,7 @@ fn frames_roundtrip_strictly() {
         assert!(decode_frame(&[bytes.as_slice(), &[0]].concat()) == Err(WireError::TrailingBytes));
         assert!(decode_frame(&bytes[..bytes.len() - 1]).is_err());
     }
-    assert!(decode_frame(&[3, 0xff]) == Err(WireError::UnsupportedVersion(3)));
+    assert!(decode_frame(&[4, 0xff]) == Err(WireError::UnsupportedVersion(4)));
     assert!(decode_frame(&vec![1; MAX_SESSION_FRAME_BYTES + 1]) == Err(WireError::TooLarge));
 }
 
@@ -242,22 +242,24 @@ proptest! {
 }
 
 #[test]
-fn a_version_1_session_is_refused() {
-    assert_eq!(PROTOCOL_VERSION, 2);
-    assert_eq!(SESSION_VERSIONS, 2..=2);
-    assert_eq!(SUPPORTED_VERSIONS, 1..=2);
-    let hello = SessionBody::Hello {
-        nonce: [1; 32],
-        identity: identity(1).public(),
-    };
-    let old = SessionFrame {
-        version: 1,
-        body: hello,
-    };
-    let bytes = encode_frame(&old);
-    assert!(decode_frame(&bytes) == Err(WireError::UnsupportedVersion(1)));
-    // Only to say who must update.
-    assert_eq!(claimed_identity(&bytes), Some(identity(1).public()));
+fn sessions_of_versions_1_and_2_are_refused() {
+    assert_eq!(PROTOCOL_VERSION, 3);
+    assert_eq!(SESSION_VERSIONS, 3..=3);
+    assert_eq!(SUPPORTED_VERSIONS, 1..=3);
+    for version in [1, 2] {
+        let hello = SessionBody::Hello {
+            nonce: [1; 32],
+            identity: identity(1).public(),
+        };
+        let old = SessionFrame {
+            version,
+            body: hello,
+        };
+        let bytes = encode_frame(&old);
+        assert!(decode_frame(&bytes) == Err(WireError::UnsupportedVersion(version)));
+        // Only to say who must update.
+        assert_eq!(claimed_identity(&bytes), Some(identity(1).public()));
+    }
     let close = encode_frame(&SessionFrame {
         version: 1,
         body: SessionBody::Close,

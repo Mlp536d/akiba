@@ -23,7 +23,10 @@ fn messages() -> Vec<PhraseMsg> {
             issuer: Identity::from_secret_bytes(&[2; 32]).public(),
             nick: nick(),
             nonce: [3; 32],
-            room: Some(akiba_proto::room::RoomName::parse("#den").unwrap()),
+            room: Some(akiba_proto::phrase::PhraseRoom {
+                id: akiba_proto::message::RoomId([8; 32]),
+                name: akiba_proto::room::RoomName::parse("#den").unwrap(),
+            }),
         },
         PhraseMsg::Reveal {
             nonce: [4; 32],
@@ -93,7 +96,7 @@ fn received_nicks_follow_the_nick_rules() {
 #[test]
 fn frames_roundtrip_and_check_the_version_first() {
     let frame = PhraseFrame {
-        version: 2,
+        version: 3,
         seq: u32::MAX,
         nonce: [9; 24],
         ciphertext: vec![1; MAX_CIPHERTEXT_BYTES],
@@ -102,8 +105,9 @@ fn frames_roundtrip_and_check_the_version_first() {
     assert!(bytes.len() <= MAX_FRAME_BYTES);
     assert!(decode_frame(&bytes).unwrap() == frame);
     assert!(decode_frame(&[bytes.as_slice(), &[0]].concat()) == Err(WireError::TrailingBytes));
-    // Version 3 with a body this build cannot read.
-    assert!(decode_frame(&[3, 0xff]) == Err(WireError::UnsupportedVersion(3)));
+    // Versions 2 and 4: refused before the body is read.
+    assert!(decode_frame(&[2, 0xff]) == Err(WireError::UnsupportedVersion(2)));
+    assert!(decode_frame(&[4, 0xff]) == Err(WireError::UnsupportedVersion(4)));
     assert!(decode_frame(&vec![1; MAX_FRAME_BYTES + 1]) == Err(WireError::TooLarge));
     let too_long = PhraseFrame {
         seq: 0,

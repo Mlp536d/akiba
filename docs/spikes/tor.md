@@ -297,3 +297,14 @@ Un service privé par salon (ADR 0011) : le coût d'un service arti de plus est 
 - **Mémoire** (ensemble de travail du processus) : 70 Mio les deux transports connectés, 89 Mio une fois les six services joints, 18 Mio de plus qu'au départ 90 s plus tard. Ce chiffre comprend les circuits du client.
 - **Dépôts de descripteurs** : 5 refus par des annuaires, sans effet sur la joignabilité ; aucun descripteur jugé trop grand.
 - **Conclusion** : très en dessous des seuils d'arrêt (5 min, 200 Mo). On garde un service par salon. Vingt salons (le plafond) resteraient dans le même ordre, par extrapolation : non mesuré. Linux et macOS non mesurés (le test tourne dans le flux « Tor » de la CI, lancé à la main).
+
+## Délai d'un saut dans un salon (25/12/2026, plan 4, tâche 9)
+
+Le banc simulé du mesh (`crates/akiba-core/tests/mesh_bench.rs`) a besoin du délai d'un saut : d'un membre à un voisin, sur une liaison de salon déjà établie.
+
+- **Test** : `three_runtimes_in_a_room_over_real_tor` (`crates/akiba-core/tests/room_runtime.rs`), sur le vrai réseau Tor, sous Windows 11, profil « test ». Chaque message est attendu en même temps par les deux autres membres, et le test affiche le délai entre l'envoi et chaque réception (lignes `hop:`, avec `--nocapture`, déjà passé par `tor.yml`).
+- **Deux séries**, trois messages chacune, deux réceptions par message : 12 sauts. Série 1 : 0,20 ; 0,37 ; 0,12 ; 0,20 ; 0,27 ; 0,23 s. Série 2 : 0,17 ; 0,29 ; 0,12 ; 0,17 ; 0,18 ; 0,17 s. Médiane 0,18 s, de 0,12 à 0,37 s.
+- **Le reste du test** : salon prêt pour trois membres en 173 s et 306 s (amorçage, phrases, invitation), exclusion vue en 11 s environ.
+- **Limites** : trois profils sur un seul PC, liaisons déjà établies (le coût de l'appel n'est pas compté), 12 sauts seulement. Aucun mauvais circuit n'est tombé dans ces séries ; l'étape 2 en montre (débit de 57 Kio/s sur un transfert).
+- **Modèle retenu pour le banc** : `HopModel { low: 0,1 s, high: 2,5 s }`, délai tiré uniformément. Le bas vient de la mesure ; le haut reste la valeur prévue faute de mesure, sept fois le saut le plus lent mesuré, pour couvrir les circuits lents. Le banc est donc pessimiste : délai moyen de 1,3 s par saut contre 0,2 s mesuré.
+- **Linux et macOS** : non mesurés ici ; le flux « Tor » de la CI affiche les mêmes lignes.

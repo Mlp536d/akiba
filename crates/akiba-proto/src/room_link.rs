@@ -213,8 +213,13 @@ pub enum RoomBody {
     },
     GroupInfoWanted,
     GroupInfo(Vec<u8>),
-    /// A message, encrypted in the room's MLS group.
-    Live(Vec<u8>),
+    /// A message, encrypted in the room's MLS group by its author, and its
+    /// key: a member that has it already does not open it again. Relayed as
+    /// it came, so the key is checked against the message once opened.
+    Live {
+        key: MessageKey,
+        bytes: Vec<u8>,
+    },
     Stored(Vec<MessageKey>),
     Digest(RoomDigest),
     KeysWanted(Vec<Bucket>),
@@ -230,6 +235,8 @@ pub enum RoomBody {
         total: u16,
         bytes: Vec<u8>,
     },
+    /// The member called has all the links it takes: call another.
+    Busy,
 }
 
 /// Never the content: only what kind of body, and how much.
@@ -246,7 +253,7 @@ impl fmt::Debug for RoomBody {
             RoomBody::Leave { .. } => f.write_str("Leave(..)"),
             RoomBody::GroupInfoWanted => f.write_str("GroupInfoWanted"),
             RoomBody::GroupInfo(b) => write!(f, "GroupInfo({} bytes)", b.len()),
-            RoomBody::Live(b) => write!(f, "Live({} bytes)", b.len()),
+            RoomBody::Live { bytes, .. } => write!(f, "Live({} bytes)", bytes.len()),
             RoomBody::Stored(k) => write!(f, "Stored({})", k.len()),
             RoomBody::Digest(d) => write!(f, "Digest({})", d.buckets.len()),
             RoomBody::KeysWanted(b) => write!(f, "KeysWanted({})", b.len()),
@@ -257,6 +264,7 @@ impl fmt::Debug for RoomBody {
             RoomBody::Pong => f.write_str("Pong"),
             RoomBody::Close => f.write_str("Close"),
             RoomBody::Part { index, total, .. } => write!(f, "Part({index} of {total})"),
+            RoomBody::Busy => f.write_str("Busy"),
         }
     }
 }
@@ -270,7 +278,7 @@ impl RoomBody {
             RoomBody::Commit { cert, bytes } => cert.is_bounded() && bytes.len() <= MAX_BULK_BYTES,
             RoomBody::Leave { proposal, .. } => proposal.len() <= MAX_LEAVE_BYTES,
             RoomBody::GroupInfo(b) => b.len() <= MAX_BULK_BYTES,
-            RoomBody::Live(b) => b.len() <= MAX_LIVE_BYTES,
+            RoomBody::Live { bytes, .. } => bytes.len() <= MAX_LIVE_BYTES,
             RoomBody::Stored(k) | RoomBody::ItemsWanted(k) => k.len() <= MAX_BATCH,
             RoomBody::Items(i) => i.len() <= MAX_BATCH,
             RoomBody::Keys(k) => k.len() <= MAX_KEYS,
@@ -293,7 +301,8 @@ impl RoomBody {
             | RoomBody::GroupInfoWanted
             | RoomBody::Ping
             | RoomBody::Pong
-            | RoomBody::Close => true,
+            | RoomBody::Close
+            | RoomBody::Busy => true,
         }
     }
 }
@@ -330,6 +339,21 @@ pub fn encode_opening(opening: &RoomOpening) -> Vec<u8> {
 
 pub fn decode_opening(bytes: &[u8]) -> Result<RoomOpening, WireError> {
     decode(bytes, MAX_OPENING_BYTES)
+}
+
+/// The identity an opening of any version claims, unchecked: only to say who
+/// must update, once [`decode_opening`] found its version too old.
+pub fn claimed_opening_identity(bytes: &[u8]) -> Option<PublicIdentity> {
+    if bytes.len() > MAX_OPENING_BYTES {
+        return None;
+    }
+    let ((_, opening), rest) = postcard::take_from_bytes::<(u16, RoomOpening)>(bytes).ok()?;
+    if !rest.is_empty() {
+        return None;
+    }
+    match opening {
+        RoomOpening::Hello { identity, .. } | RoomOpening::Offer { identity, .. } => Some(identity),
+    }
 }
 
 /// A side's proof, the first encrypted frame it sends.

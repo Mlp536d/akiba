@@ -547,6 +547,19 @@ fn key(branch: &[CommitCert], authority: &Authority) -> (Rank, [u8; 32]) {
     (best, branch.first().map_or([0xFF; 32], |c| c.hash))
 }
 
+/// Whether `theirs`, the chain a member got from the join info that brings it
+/// back into a room, continues `former`, what it kept of that room: their
+/// certs follow it, or part from it and win (it had lost with a branch).
+/// Past the end of `former` with a gap their certs do not cover, nothing
+/// signed links the two: anyone who knew the room could have made it, and
+/// it is refused.
+pub fn continues(former: &Chain, theirs: &Chain) -> bool {
+    matches!(
+        compare(former, &theirs.certs),
+        Verdict::Same | Verdict::TheyAreAhead { .. } | Verdict::TakeTheirs { .. }
+    )
+}
+
 /// Compares `mine` with `theirs`, certs another member sent from some epoch
 /// on. The same certs give opposite verdicts on the two sides.
 pub fn compare(mine: &Chain, theirs: &[CommitCert]) -> Verdict {

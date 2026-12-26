@@ -170,10 +170,17 @@ impl Bench {
     /// `by` adds a newcomer, dated by its own clock; the newcomer's room,
     /// dated by the newcomer's.
     fn join(&mut self, by: usize, name: &'static str) -> (usize, Room) {
+        self.join_skewed(by, name, 0)
+    }
+
+    /// The same, the newcomer's clock off by `ms`.
+    fn join_skewed(&mut self, by: usize, name: &'static str, ms: i64) -> (usize, Room) {
         let i = self.spawn(name);
+        self.skew(i, ms);
         let keys = RoomKeys::generate();
         let card = keys.card(Nick::parse(name).unwrap());
-        let (pending, key_package) = RoomGroup::start_join(&self.nodes[i].id, card).unwrap();
+        let room = self.room(by).id;
+        let (pending, key_package) = RoomGroup::start_join(&self.nodes[i].id, card, room).unwrap();
         let who = self.who(i);
         let op = RoomOp::Add {
             who,
@@ -853,7 +860,14 @@ fn ephemeral_only_refuses_new_permanents_and_keeps_old_ones() {
         .group
         .seal(&node.id, &wire::encode(&late))
         .unwrap();
-    bench.inject(mallory, kenji, RoomBody::Live(live));
+    bench.inject(
+        mallory,
+        kenji,
+        RoomBody::Live {
+            key: late.key(),
+            bytes: live,
+        },
+    );
     let entry = KeyEntry {
         key: late.key(),
         at: late.message.sent_at,
@@ -1192,4 +1206,110 @@ fn postcard_size(items: &[RoomItem]) -> usize {
             RoomItem::Deletion(d) => d.encode().len(),
         })
         .sum()
+}
+
+/// lina writes while `sam`, just in, is away; then they meet again.
+fn written_while_away(bench: &mut Bench, sam: usize) -> (MessageKey, MessageKey) {
+    let lina = 1;
+    bench.isolate(sam);
+    let permanent = bench.say(lina, MessageMode::Permanent, "after you came");
+    let ephemeral = bench.say(lina, MessageMode::Ephemeral, "still after");
+    bench.settle();
+    bench.link(sam, lina);
+    bench.link(sam, 0);
+    bench.wait_periods(2);
+    (permanent, ephemeral)
+}
+
+#[test]
+fn an_inviter_with_a_clock_ahead_does_not_hide_what_follows_the_arrival() {
+    let mut bench = Bench::with(&["lina"]);
+    let kenji = 0;
+    bench.skew(kenji, HOUR_MS);
+    let sam = bench.add(kenji, "sam");
+    let (permanent, ephemeral) = written_while_away(&mut bench, sam);
+    assert!(bench.logged(sam, &permanent));
+    assert!(bench.ephemeral_has(sam, &ephemeral));
+}
+
+#[test]
+fn a_newcomer_with_a_clock_ahead_still_gets_what_follows_its_entry() {
+    let mut bench = Bench::with(&["lina"]);
+    let (sam, room) = bench.join_skewed(0, "sam", 4 * MINUTE_MS);
+    bench.admit(sam, room);
+    bench.link_newcomer(sam);
+    let (permanent, ephemeral) = written_while_away(&mut bench, sam);
+    assert!(bench.logged(sam, &permanent));
+    assert!(bench.ephemeral_has(sam, &ephemeral));
+}
+
+#[test]
+fn nothing_from_before_the_arrival_is_served_without_history() {
+    let mut bench = Bench::with(&["lina"]);
+    let kenji = 0;
+    let lina = 1;
+    let mallory = bench.add_raw(kenji, "mallory");
+    // lina's clock an hour behind: she sees sam come in an hour early, and
+    // serves him from then. sam does not take what kenji wrote a minute before.
+    bench.skew(lina, -HOUR_MS);
+    let before = bench.say(kenji, MessageMode::Permanent, "a minute before");
+    bench.settle();
+    bench.pass(minutes(1));
+    let sam = bench.add(kenji, "sam");
+    bench.wait_periods(2);
+    assert!(!bench.logged(sam, &before));
+    assert!(bench.heard(sam).is_empty());
+
+    // mallory serves it anyway: sam does not take it.
+    let now = bench.wall(sam);
+    let message = match bench.entry(kenji, &before) {
+        Some(StoredEntry::Message { message, .. }) => message,
+        other => panic!("{other:?}"),
+    };
+    let entries = vec![KeyEntry {
+        key: before,
+        at: now,
+        held: Held::Permanent,
+    }];
+    let items = vec![RoomItem::Message(message)];
+    bench.serve_forged(mallory, sam, day_of(now), entries, items);
+    assert!(!bench.logged(sam, &before));
+}
+
+#[test]
+fn a_member_serves_a_newcomer_from_when_it_saw_it_come_in() {
+    let mut bench = Bench::with(&["lina"]);
+    let (kenji, lina) = (0, 1);
+    // The Add dated an hour early: a clock behind, or an Add made again late.
+    bench.skew(kenji, -HOUR_MS);
+    let at = bench.wall(lina);
+    let before = bench.say(lina, MessageMode::Permanent, "ten minutes before");
+    bench.settle();
+    bench.pass(minutes(10));
+    // sam's client takes whatever it is offered, and asks for everything.
+    let sam = bench.add_raw(kenji, "sam");
+    let start = bench.sent.len();
+    let everything = RoomDigest {
+        ephemeral_from: Timestamp(0),
+        permanent_from: Timestamp(0),
+        buckets: vec![(
+            day_of(at),
+            BucketSum {
+                count: 99,
+                sum: [9; 32],
+            },
+        )],
+    };
+    bench.inject(sam, lina, RoomBody::Digest(everything));
+    bench.inject(sam, lina, RoomBody::KeysWanted(vec![day_of(at)]));
+    bench.deliver();
+    let answered = bench.sent[start..].iter().any(|(_, from, to, body)| {
+        (*from, *to) == (lina, sam) && matches!(body, RoomBody::Keys(_))
+    });
+    assert!(answered, "lina answers");
+    let offered = bench.sent[start..].iter().any(|(_, from, to, body)| {
+        (*from, *to) == (lina, sam)
+            && matches!(body, RoomBody::Keys(k) if k.iter().any(|e| e.key == before))
+    });
+    assert!(!offered, "nothing from before she saw sam come in");
 }

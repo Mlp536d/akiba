@@ -13,12 +13,12 @@ pub mod wire;
 use std::ops::RangeInclusive;
 
 /// Protocol version written in every network message.
-pub const PROTOCOL_VERSION: u16 = 2;
+pub const PROTOCOL_VERSION: u16 = 3;
 
 /// Versions of signed messages this build reads: those of version 1 stay readable, in
 /// the journal and from contacts. A version is read first, before the rest.
-pub const SUPPORTED_VERSIONS: RangeInclusive<u16> = 1..=2;
+pub const SUPPORTED_VERSIONS: RangeInclusive<u16> = 1..=3;
 
-/// Versions of session and phrase frames: both sides must have version 2, which
-/// answers pings.
-pub const SESSION_VERSIONS: RangeInclusive<u16> = 2..=2;
+/// Versions of session, phrase and room link frames: both sides must have
+/// version 3, whose room phrases and KeyPackages name their room.
+pub const SESSION_VERSIONS: RangeInclusive<u16> = 3..=3;

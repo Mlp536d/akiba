@@ -21,3 +21,4 @@ Les messages d'un salon doivent atteindre tous ses membres sans serveur, avec pe
 
 - Le mesh réduit le nombre de connexions par machine, pas la bande passante (modèle de capacité du cadrage).
 - Les paramètres fins (caches, intervalles, protocole de rattrapage exact) sont laissés au constructeur et testés sur un banc simulé (20, 200 et 2 000 nœuds).
+- Pour les salons privés, ils sont fixés et mesurés dans l'[ADR 0015](0015-mesh-des-salons-prives.md) (plan 4).

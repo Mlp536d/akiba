@@ -24,7 +24,9 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use crate::branch::Winner;
-use crate::card::{MemberCard, capabilities, leaf_card, leaf_extensions};
+use crate::card::{
+    MemberCard, capabilities, check_binding, key_package_extensions, leaf_card, leaf_extensions,
+};
 use crate::checks::{self, ProposalKind, Refusal, TreeView};
 use crate::dm::{
     GROUP_ID_LEN, MAX_PAST_EPOCHS, PADDING_SIZE, encode, join_config, lifetime, openmls,
@@ -56,8 +58,8 @@ type Record<'a> = (
 /// Saved form of a pending join: version, own identity, key, provider snapshot.
 type JoinRecord<'a> = (u8, [u8; 32], [u8; 32], &'a [u8]);
 
-/// The group context of a room holding `state`: the required capabilities
-/// and the state, nothing else.
+/// The group context of a new room holding `state`: the required
+/// capabilities and the state, nothing else.
 pub fn context_extensions(state: &RoomState) -> Result<Extensions<GroupContext>, MlsError> {
     Ok(room_checks::admitted_context(state)?)
 }
@@ -383,6 +385,8 @@ pub struct RoomGroup {
     broken: bool,
     #[cfg(feature = "test-hooks")]
     panic_next: bool,
+    #[cfg(feature = "test-hooks")]
+    fail_stage: bool,
 }
 
 impl fmt::Debug for RoomGroup {
@@ -424,6 +428,8 @@ impl RoomGroup {
             broken: false,
             #[cfg(feature = "test-hooks")]
             panic_next: false,
+            #[cfg(feature = "test-hooks")]
+            fail_stage: false,
         })
     }
 
@@ -434,13 +440,64 @@ impl RoomGroup {
         name: RoomName,
         at: Timestamp,
     ) -> Result<RoomGroup, MlsError> {
+        let state = RoomState::create(name, me.public(), at);
+        let context = room_checks::admitted_context(&state)?;
+        RoomGroup::create_with(me, card, context, capabilities(), None)
+    }
+
+    /// A room with the group id of another, as a forger would make it: the
+    /// same [`RoomId`], none of its members or chain.
+    #[cfg(feature = "test-hooks")]
+    pub fn create_with_group_id(
+        me: &Identity,
+        card: MemberCard,
+        name: RoomName,
+        at: Timestamp,
+        group_id: [u8; GROUP_ID_LEN],
+    ) -> Result<RoomGroup, MlsError> {
+        let state = RoomState::create(name, me.public(), at);
+        let context = room_checks::admitted_context(&state)?;
+        RoomGroup::create_with(me, card, context, capabilities(), Some(group_id))
+    }
+
+    /// A room as a build before version 3 created it: its context does not
+    /// require the binding, and its creator's leaf does not support it.
+    #[cfg(feature = "test-hooks")]
+    pub fn create_before_version_3(
+        me: &Identity,
+        card: MemberCard,
+        name: RoomName,
+        at: Timestamp,
+    ) -> Result<RoomGroup, MlsError> {
+        let state = RoomState::create(name, me.public(), at);
+        let context = room_checks::legacy_context(&state)?;
+        let capabilities = Capabilities::builder()
+            .ciphersuites(vec![CIPHERSUITE])
+            .credentials(vec![CredentialType::Basic])
+            .extensions(vec![
+                ExtensionType::Unknown(crate::card::STATE_EXTENSION),
+                ExtensionType::Unknown(crate::card::CARD_EXTENSION),
+            ])
+            .build();
+        RoomGroup::create_with(me, card, context, capabilities, None)
+    }
+
+    fn create_with(
+        me: &Identity,
+        card: MemberCard,
+        context: Extensions<GroupContext>,
+        capabilities: Capabilities,
+        group_id: Option<[u8; GROUP_ID_LEN]>,
+    ) -> Result<RoomGroup, MlsError> {
         guard(|| {
             let provider = Provider::new().map_err(|_| MlsError::Internal)?;
-            let state = RoomState::create(name, me.public(), at);
-            let group_id = provider
-                .rand()
-                .random_array::<GROUP_ID_LEN>()
-                .map_err(|_| MlsError::Internal)?;
+            let group_id = match group_id {
+                Some(id) => id,
+                None => provider
+                    .rand()
+                    .random_array::<GROUP_ID_LEN>()
+                    .map_err(|_| MlsError::Internal)?,
+            };
             let signer = IdentitySigner::new(me);
             let group = MlsGroup::builder()
                 .with_group_id(GroupId::from_slice(&group_id))
@@ -449,8 +506,8 @@ impl RoomGroup {
                 .padding_size(PADDING_SIZE)
                 .max_past_epochs(MAX_PAST_EPOCHS)
                 .use_ratchet_tree_extension(true)
-                .with_group_context_extensions(context_extensions(&state)?)
-                .with_capabilities(capabilities())
+                .with_group_context_extensions(context)
+                .with_capabilities(capabilities)
                 .with_leaf_node_extensions(leaf_extensions(&card)?)
                 .map_err(openmls)?
                 .build(&provider, &signer, credential(&me.public()))
@@ -459,15 +516,18 @@ impl RoomGroup {
         })
     }
 
-    /// A fresh KeyPackage of `me` carrying `card`, as TLS bytes for whoever adds `me`.
+    /// A fresh KeyPackage of `me` carrying `card`, for `room` only, as TLS
+    /// bytes for whoever adds `me`.
     pub fn start_join(
         me: &Identity,
         card: MemberCard,
+        room: RoomId,
     ) -> Result<(PendingRoomJoin, Vec<u8>), MlsError> {
         guard(|| {
             let provider = Provider::new().map_err(|_| MlsError::Internal)?;
             let bundle = KeyPackage::builder()
                 .key_package_lifetime(lifetime())
+                .key_package_extensions(key_package_extensions(room)?)
                 .leaf_node_capabilities(capabilities())
                 .leaf_node_extensions(leaf_extensions(&card)?)
                 .build(
@@ -562,29 +622,45 @@ impl RoomGroup {
             .map_err(openmls)?
             .stage_commit(&self.provider)
             .map_err(openmls)?;
-        let bytes = encode(bundle.commit())?;
-        let welcome = bundle.to_welcome_msg().map(|w| encode(&w)).transpose()?;
-        let hash = sha256(&bytes);
-        let staged = self
-            .group
-            .pending_commit()
-            .ok_or(MlsError::NoPendingCommit)?;
-        let context = context_hash_of(staged.group_context());
-        let state = state_digest(&room_checks::check_context(
-            staged.group_context().extensions(),
-        )?);
-        self.own_pending = Some(hash);
-        Ok(OwnRoomCommit {
-            epoch,
-            bytes,
-            hash,
-            welcome,
-            context,
-            state,
-            leave: None,
-            external: false,
-            rank: self.state.authority().rank(&self.me),
-        })
+        let finish = |g: &mut RoomGroup| -> Result<OwnRoomCommit, MlsError> {
+            #[cfg(feature = "test-hooks")]
+            if std::mem::take(&mut g.fail_stage) {
+                return Err(MlsError::NoPendingCommit);
+            }
+            let bytes = encode(bundle.commit())?;
+            let welcome = bundle.to_welcome_msg().map(|w| encode(&w)).transpose()?;
+            let hash = sha256(&bytes);
+            let staged = g.group.pending_commit().ok_or(MlsError::NoPendingCommit)?;
+            let context = context_hash_of(staged.group_context());
+            let state = state_digest(&room_checks::check_context(
+                staged.group_context().extensions(),
+            )?);
+            Ok(OwnRoomCommit {
+                epoch,
+                bytes,
+                hash,
+                welcome,
+                context,
+                state,
+                leave: None,
+                external: false,
+                rank: g.state.authority().rank(&g.me),
+            })
+        };
+        match finish(self) {
+            Ok(own) => {
+                self.own_pending = Some(own.hash);
+                Ok(own)
+            }
+            // The group holds the commit now: kept without its hash, it would
+            // leave the room unreadable at the next start.
+            Err(e) => {
+                self.group
+                    .clear_pending_commit(self.provider.storage())
+                    .map_err(openmls)?;
+                Err(e)
+            }
+        }
     }
 
     /// Commits `op` by `me`, refused here if the rules refuse it. An Add takes
@@ -602,7 +678,7 @@ impl RoomGroup {
                 return Err(Refusal::Unsupported(ProposalKind::Remove).into());
             }
             let next = g.state.apply(me.public(), &op).map_err(Refusal::Op)?;
-            let extensions = context_extensions(&next)?;
+            let extensions = room_checks::next_context(g.group.extensions(), &next)?;
             let mut add = None;
             let mut remove = None;
             match (&op, key_package) {
@@ -611,6 +687,7 @@ impl RoomGroup {
                     if owner != *who {
                         return Err(Refusal::UnexpectedMember.into());
                     }
+                    check_binding(&key_package, g.room)?;
                     leaf_card(key_package.leaf_node())?;
                     room_checks::check_not_in_table(who, &g.state)?;
                     room_checks::check_not_in_tree(
@@ -722,7 +799,7 @@ impl RoomGroup {
                 .state
                 .apply(leaver, &RoomOp::Leave(leaver))
                 .map_err(Refusal::Op)?;
-            let extensions = context_extensions(&next)?;
+            let extensions = room_checks::next_context(g.group.extensions(), &next)?;
             let mut own = g.stage(
                 me,
                 |b| {
@@ -741,6 +818,24 @@ impl RoomGroup {
     pub fn seal(&mut self, me: &Identity, payload: &[u8]) -> Result<Vec<u8>, MlsError> {
         self.run(|g| {
             let signer = signer(me, &g.me)?;
+            let message = g
+                .group
+                .create_message(&g.provider, &signer, payload)
+                .map_err(openmls)?;
+            encode(&message)
+        })
+    }
+
+    /// An application message of this member, signed by `other`: a fake whose
+    /// signature fails where it is opened.
+    #[cfg(feature = "test-hooks")]
+    pub fn seal_signed_by(
+        &mut self,
+        other: &Identity,
+        payload: &[u8],
+    ) -> Result<Vec<u8>, MlsError> {
+        self.run(|g| {
+            let signer = IdentitySigner::new(other);
             let message = g
                 .group
                 .create_message(&g.provider, &signer, payload)
@@ -791,7 +886,14 @@ impl RoomGroup {
                 message,
                 LeafNodeLifetimePolicy::Skip,
             )
-            .map_err(openmls)?;
+            .map_err(|e| match e {
+                // OpenMLS keeps the key (it is used up only once verified): told
+                // apart, so that only its maker's link is cut.
+                ProcessMessageError::ValidationError(ValidationError::InvalidSignature) => {
+                    Refusal::BadSignature.into()
+                }
+                e => openmls(e),
+            })?;
         let sender = processed.sender().clone();
         #[allow(unreachable_patterns)]
         match processed.into_content() {
@@ -1174,6 +1276,16 @@ impl RoomGroup {
         self.panic_next = true;
     }
 
+    /// Makes the next commit fail once the group holds it.
+    pub fn fail_after_next_stage(&mut self) {
+        self.fail_stage = true;
+    }
+
+    /// Whether the OpenMLS group holds a pending commit.
+    pub fn has_pending(&self) -> bool {
+        self.group.pending_commit().is_some()
+    }
+
     /// The provider and the OpenMLS group, to forge what an honest member never sends.
     pub fn raw_parts(&mut self) -> (&Provider, &mut MlsGroup) {
         (&self.provider, &mut self.group)
@@ -1189,7 +1301,7 @@ impl RoomGroup {
         card: &MemberCard,
     ) -> Result<OwnRoomCommit, MlsError> {
         let next = self.state.apply(me.public(), &op).map_err(Refusal::Op)?;
-        let extensions = context_extensions(&next)?;
+        let extensions = room_checks::next_context(self.group.extensions(), &next)?;
         let (key_package, _) = read_key_package(&self.provider, key_package)?;
         let params = LeafNodeParameters::builder()
             .with_capabilities(capabilities())

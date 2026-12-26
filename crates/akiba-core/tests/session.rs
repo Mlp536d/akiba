@@ -1082,6 +1082,83 @@ fn a_renewal_by_the_contact_does_not_replace_the_own_one() {
     assert_eq!(epochs(&kenji, &lina), (before + 2, before + 2));
 }
 
+/// lina's client, modified: `n` commits made in a row on a copy of her group,
+/// each in the epoch after the one before, all sent to kenji at once.
+fn early_commits(kenji: &mut Person, lina: &mut Person, n: usize) -> Link {
+    let room = RoomId::direct(&kenji.id.public(), &lina.id.public());
+    let mut forged = DmGroup::load(&lina.store, &room.0).unwrap().unwrap();
+    let mut link = Link::open(kenji, lina);
+    link.settle(&mut [kenji, lina]);
+    for _ in 0..n {
+        let commit = forged.self_update(&lina.id).unwrap();
+        forged.merge_own().unwrap();
+        let frame = SessionFrame::new(SessionBody::Mls(commit.bytes));
+        let out = link.sessions[0].on_frame(&mut kenji.env(), frame).unwrap();
+        link.push(0, out);
+    }
+    link
+}
+
+/// kenji alone ticks, once a second, for `n` seconds or until `done`.
+fn run_kenji(
+    link: &mut Link,
+    kenji: &mut Person,
+    clock: &ManualClock,
+    n: u64,
+    done: impl Fn(&Link) -> bool,
+) -> u64 {
+    for t in 1..=n {
+        clock.advance(s(1));
+        let out = link.sessions[0].on_tick(&mut kenji.env()).unwrap();
+        link.push(0, out);
+        if done(link) {
+            return t;
+        }
+    }
+    n
+}
+
+fn renewed_or_closed(link: &Link) -> bool {
+    let own = link.wires[0]
+        .iter()
+        .any(|f| matches!(f.body, SessionBody::Mls(_)));
+    own || link.closed(0).is_some()
+}
+
+#[test]
+fn a_contact_sending_early_commits_cannot_put_off_our_renewal() {
+    let (mut kenji, mut lina, clock) = pair();
+    clock.advance(s(6 * 3600));
+    // Enough to hold kenji's renewal off for minutes, one epoch after another.
+    let mut link = early_commits(&mut kenji, &mut lina, 19);
+    let after = run_kenji(&mut link, &mut kenji, &clock, 200, renewed_or_closed);
+    // Renewed, or cut as a contact that stops answering would be.
+    assert!(after <= 60 + 6, "renewal put off for {after} s");
+    let closed = link.closed(0);
+    assert!(closed.is_none() || closed == Some(CloseReason::Stalled));
+}
+
+#[test]
+fn a_contact_committing_too_often_is_cut() {
+    let (mut kenji, mut lina, clock) = pair();
+    // kenji's renewal is not due: only the count of lina's commits cuts.
+    let mut link = early_commits(&mut kenji, &mut lina, 21);
+    run_kenji(&mut link, &mut kenji, &clock, 200, |l| {
+        l.closed(0).is_some()
+    });
+    assert_eq!(link.closed(0), Some(CloseReason::RateLimited));
+
+    // Twenty in ten minutes stay within the limit.
+    let (mut kenji, mut lina, clock) = pair();
+    let before = epochs(&kenji, &lina).0;
+    let mut link = early_commits(&mut kenji, &mut lina, 20);
+    run_kenji(&mut link, &mut kenji, &clock, 200, |l| {
+        l.closed(0).is_some()
+    });
+    assert_eq!(link.closed(0), None);
+    assert_eq!(epochs(&kenji, &lina).0, before + 20);
+}
+
 #[test]
 fn outbox_is_empty_right_after_the_last_acknowledgement() {
     let (mut kenji, lina, _) = pair();

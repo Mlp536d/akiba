@@ -91,9 +91,14 @@ fn leaf_of(person: &mut Person, who: PublicIdentity) -> LeafNodeIndex {
 }
 
 /// A KeyPackage of a newcomer, as `RoomGroup` makes it.
-fn newcomer(nick: &str) -> (Identity, PendingRoomJoin, KeyPackage) {
+fn newcomer(room: &Room, nick: &str) -> (Identity, PendingRoomJoin, KeyPackage) {
+    newcomer_for(room.people[0].group.room(), nick)
+}
+
+/// A KeyPackage of a newcomer to the room `id`.
+fn newcomer_for(room: RoomId, nick: &str) -> (Identity, PendingRoomJoin, KeyPackage) {
     let id = Identity::generate();
-    let (pending, bytes) = RoomGroup::start_join(&id, card(nick)).unwrap();
+    let (pending, bytes) = RoomGroup::start_join(&id, card(nick), room).unwrap();
     let key_package = KeyPackageIn::tls_deserialize_exact(bytes.as_slice())
         .unwrap()
         .validate(Provider::new().unwrap().crypto(), ProtocolVersion::Mls10)
@@ -113,7 +118,7 @@ fn claimed(state: &RoomState, author: PublicIdentity, op: RoomOp) -> RoomState {
 fn a_plain_member_cannot_add_kick_ban_or_change_the_state() {
     let mut room = den();
     let (kenji, sam, yuki) = (room.who("kenji"), room.who("sam"), room.who("yuki"));
-    let (orin, _pending, orin_kp) = newcomer("orin");
+    let (orin, _pending, orin_kp) = newcomer(&room, "orin");
     let orin_bytes = orin_kp.tls_serialize_detached().unwrap();
     let state = room.people[0].group.state().clone();
 
@@ -247,8 +252,8 @@ fn a_remove_or_add_without_its_op_is_refused() {
         .apply(kenji, &RoomOp::Topic(Topic::parse("x").unwrap()))
         .unwrap();
     let kick_sam = state.apply(kenji, &RoomOp::Kick(sam)).unwrap();
-    let (orin, _pending, orin_kp) = newcomer("orin");
-    let (other, _p, _other_kp) = newcomer("other");
+    let (orin, _pending, orin_kp) = newcomer(&room, "orin");
+    let (other, _p, _other_kp) = newcomer(&room, "other");
     let add = |who: PublicIdentity| {
         state
             .apply(
@@ -397,7 +402,7 @@ fn an_identity_already_in_the_table_is_refused_even_if_absent_from_the_group() {
     // End to end: kenji asks RoomGroup to add lina again.
     let mut room = room;
     let lina = room.who("lina");
-    let (_, _pending, kp) = newcomer("orin");
+    let (_, _pending, kp) = newcomer(&room, "orin");
     let kp = kp.tls_serialize_detached().unwrap();
     let kenji = room.get("kenji");
     let add = RoomOp::Add {
@@ -628,8 +633,8 @@ fn unsupported_proposals_and_senders_are_refused() {
     // external commit of a member back).
     let orin = Identity::generate();
     let join = {
+        let (_, _pending, kp) = newcomer(&room, "orin");
         let group = room.people[0].group.raw_parts().1;
-        let (_, _pending, kp) = newcomer("orin");
         JoinProposal::new::<<Provider as OpenMlsProvider>::StorageProvider>(
             kp,
             group.group_id().clone(),
@@ -653,7 +658,8 @@ fn a_welcome_with_a_duplicate_identity_or_a_short_key_is_refused_and_nothing_is_
     let mut room = Room::new(&["lina"]);
     let kenji_id = room.who("kenji");
     let sam = Identity::generate();
-    let (_sam_pending, sam_bytes) = RoomGroup::start_join(&sam, card("sam")).unwrap();
+    let (_sam_pending, sam_bytes) =
+        RoomGroup::start_join(&sam, card("sam"), room.people[0].group.room()).unwrap();
     let sam_kp = KeyPackageIn::tls_deserialize_exact(sam_bytes.as_slice())
         .unwrap()
         .validate(Provider::new().unwrap().crypto(), ProtocolVersion::Mls10)
@@ -681,7 +687,7 @@ fn a_welcome_with_a_duplicate_identity_or_a_short_key_is_refused_and_nothing_is_
     // has no path, so kenji never encrypts to the short key.
     let invite = |room: &mut Room, base: Option<&RoomState>, drop: Option<PublicIdentity>| {
         let kenji_id = room.who("kenji");
-        let (orin, pending, kp) = newcomer("orin");
+        let (orin, pending, kp) = newcomer(room, "orin");
         store.update(|txn| pending.save(txn)).unwrap();
         let key = pending.key();
         std::mem::drop(pending);
@@ -801,7 +807,7 @@ fn a_welcome_from_a_plain_member_is_refused() {
     // sam, a plain member, adds orin in its own name with OpenMLS directly.
     let mut room = den();
     let sam = room.who("sam");
-    let (orin, pending, kp) = newcomer("orin");
+    let (orin, pending, kp) = newcomer(&room, "orin");
     let state = room.people[0].group.state().clone();
     let op = RoomOp::Add {
         who: orin.public(),
@@ -847,6 +853,9 @@ fn an_add_opened_after_the_key_package_expired_still_passes() {
         .as_secs();
     let kp = KeyPackage::builder()
         .key_package_lifetime(Lifetime::init(now - 3600, now + 3))
+        .key_package_extensions(
+            akiba_mls::card::key_package_extensions(room.people[0].group.room()).unwrap(),
+        )
         .leaf_node_capabilities(akiba_mls::card::capabilities())
         .leaf_node_extensions(akiba_mls::card::leaf_extensions(&card("orin")).unwrap())
         .build(
@@ -874,4 +883,171 @@ fn an_add_opened_after_the_key_package_expired_still_passes() {
     // A later newcomer joins a tree that holds orin's expired leaf.
     room.add(0, "sam");
     room.assert_agree();
+}
+
+/// A KeyPackage `id` builds with OpenMLS directly, with `extensions`.
+fn key_package_with(id: &Identity, nick: &str, extensions: Extensions<KeyPackage>) -> KeyPackage {
+    KeyPackage::builder()
+        .key_package_extensions(extensions)
+        .leaf_node_capabilities(akiba_mls::card::capabilities())
+        .leaf_node_extensions(akiba_mls::card::leaf_extensions(&card(nick)).unwrap())
+        .build(
+            CIPHERSUITE,
+            &Provider::new().unwrap(),
+            &IdentitySigner::new(id),
+            akiba_mls::credential(&id.public()),
+        )
+        .unwrap()
+        .key_package()
+        .clone()
+}
+
+#[test]
+fn a_key_package_bound_to_another_room_is_refused_by_every_member() {
+    let mut room = den();
+    let yard = Room::new(&[]).people[0].group.room();
+    let kenji = room.who("kenji");
+    let (orin, _pending, for_yard) = newcomer_for(yard, "orin");
+    let add = RoomOp::Add {
+        who: orin.public(),
+        at: T0,
+        by_phrase: false,
+    };
+    let state = room.people[0].group.state().clone();
+    let added = state.apply(kenji, &add).unwrap();
+    let other_room = |r: Result<_, MlsError>| {
+        assert!(
+            matches!(r, Err(MlsError::Refused(Refusal::OtherRoom))),
+            "{:?}",
+            r.err()
+        );
+    };
+
+    // The owner's own RoomGroup does not commit it.
+    let bytes = for_yard.tls_serialize_detached().unwrap();
+    let person = room.get("kenji");
+    other_room(
+        person
+            .group
+            .commit_op(&person.id, add.clone(), Some(&bytes)),
+    );
+
+    // Forged by the owner, or with no binding, two bindings, a binding of
+    // version 2: every member refuses it.
+    let no_binding = key_package_with(&orin, "orin", Extensions::empty());
+    let binding = |room: RoomId, version: u16| {
+        Extension::Unknown(
+            akiba_mls::card::BINDING_EXTENSION,
+            UnknownExtension(postcard::to_allocvec(&(version, room.0)).unwrap()),
+        )
+    };
+    let den_id = room.people[0].group.room();
+    let old_binding = key_package_with(
+        &orin,
+        "orin",
+        Extensions::single(binding(den_id, 2)).unwrap(),
+    );
+    let trailing = key_package_with(
+        &orin,
+        "orin",
+        Extensions::single(Extension::Unknown(
+            akiba_mls::card::BINDING_EXTENSION,
+            UnknownExtension(postcard::to_allocvec(&(3u16, den_id.0, 0u8)).unwrap()),
+        ))
+        .unwrap(),
+    );
+    for kp in [for_yard, no_binding, old_binding, trailing] {
+        let bytes = forge(room.get("kenji"), |b| {
+            b.propose_adds([kp.clone()])
+                .propose_group_context_extensions(gce(&added))
+                .unwrap()
+        });
+        all_refuse(&mut room, "kenji", &bytes, Refusal::OtherRoom);
+    }
+
+    // With a KeyPackage for this room, the same newcomer comes in.
+    let (pending, bytes) = RoomGroup::start_join(&orin, card("orin"), den_id).unwrap();
+    let own = room.commit(0, add, Some(&bytes));
+    let group = pending
+        .finish(&orin, own.welcome.as_deref().unwrap(), kenji)
+        .unwrap();
+    assert_eq!(group.room(), den_id);
+}
+
+#[test]
+fn a_room_made_before_version_3_keeps_its_requirements() {
+    let kenji = Identity::generate();
+    let group = RoomGroup::create_before_version_3(
+        &kenji,
+        card("kenji"),
+        akiba_proto::room::RoomName::parse("#den").unwrap(),
+        T0,
+    )
+    .unwrap();
+    let mut room = Room {
+        people: vec![Person {
+            nick: "kenji",
+            id: kenji,
+            group,
+        }],
+    };
+    room.add(0, "lina");
+    room.add(0, "noor");
+    let lina = room.who("lina");
+    room.commit(0, RoomOp::Op(lina), None);
+    room.commit(1, RoomOp::Topic(Topic::parse("old room").unwrap()), None);
+    room.assert_agree();
+    let legacy = |p: &mut Person| {
+        let (_, group) = p.group.raw_parts();
+        group.extensions().iter().any(|e| {
+            matches!(e, Extension::RequiredCapabilities(c)
+                if c.extension_types().len() == 2)
+        })
+    };
+    assert!(legacy(room.get("kenji")));
+    assert!(legacy(room.get("noor")));
+
+    // A KeyPackage for another room is refused there too.
+    let (orin, _pending, for_yard) = newcomer_for(Room::new(&[]).people[0].group.room(), "orin");
+    let add = RoomOp::Add {
+        who: orin.public(),
+        at: T0,
+        by_phrase: false,
+    };
+    let state = room.people[0].group.state().clone();
+    let added = state.apply(room.who("kenji"), &add).unwrap();
+    let bytes = forge(room.get("kenji"), |b| {
+        let mut current = b;
+        current = current.propose_adds([for_yard.clone()]);
+        current
+            .propose_group_context_extensions(
+                akiba_mls::room_checks::next_context(&legacy_context(), &added).unwrap(),
+            )
+            .unwrap()
+    });
+    all_refuse(&mut room, "kenji", &bytes, Refusal::OtherRoom);
+
+    // Its requirements cannot be raised (OpenMLS refuses: the old leaves do not
+    // support the binding), nor those of a new room lowered.
+    let mut room = den();
+    let topic = RoomOp::Topic(Topic::parse("old rules").unwrap());
+    let state = room.people[0].group.state().clone();
+    let retitled = state.apply(room.who("kenji"), &topic).unwrap();
+    let bytes = forge(room.get("kenji"), |b| {
+        b.propose_group_context_extensions(
+            akiba_mls::room_checks::next_context(&legacy_context(), &retitled).unwrap(),
+        )
+        .unwrap()
+    });
+    all_refuse(&mut room, "kenji", &bytes, Refusal::UnexpectedContext);
+}
+
+/// Any context of a room made before version 3: only its requirements matter.
+fn legacy_context() -> Extensions<GroupContext> {
+    let state = RoomState::create(
+        akiba_proto::room::RoomName::parse("#den").unwrap(),
+        Identity::generate().public(),
+        T0,
+    );
+    akiba_mls::room_checks::legacy_context(&state).unwrap()
 }

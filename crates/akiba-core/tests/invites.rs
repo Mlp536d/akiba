@@ -22,8 +22,8 @@ use akiba_messages::permanent::Quota;
 use akiba_mls::branch::Chain;
 use akiba_mls::room::RoomGroup;
 use akiba_proto::identity::{Identity, Nick, PublicIdentity};
-use akiba_proto::message::{MessageMode, Timestamp};
-use akiba_proto::phrase::{AbortReason, PhraseMsg};
+use akiba_proto::message::{MessageMode, RoomId, Timestamp};
+use akiba_proto::phrase::{AbortReason, PhraseMsg, PhraseRoom};
 use akiba_proto::room::{OpRefusal, RoomName, RoomOp, Topic};
 use akiba_proto::room_link::{Parts, RoomBody};
 use akiba_proto::session::{DmPayload, RoomInviteId, decode_payload, encode_payload};
@@ -229,11 +229,16 @@ impl Bench {
         let nick = Nick::parse(self.nodes[i].nick).unwrap();
         let now = self.clock.wall();
         let node = &mut self.nodes[i];
+        let formers = RoomBook::load(node.store.as_ref().unwrap())
+            .unwrap()
+            .formers()
+            .to_vec();
         let env = InviteEnv {
             me: &node.id,
             nick: &nick,
             store: node.store.as_ref().unwrap(),
             now,
+            formers: &formers,
         };
         let rooms: Vec<&Room> = node.hub.iter().map(|h| h.room()).collect();
         f(node.invites.as_mut().unwrap(), &env, &rooms)
@@ -819,7 +824,8 @@ fn a_key_package_of_someone_else_is_refused() {
     // noor answers lina's invitation: nothing happens.
     let keys = RoomKeys::generate();
     let card = keys.card(Nick::parse("noor").unwrap());
-    let (_, noor_package) = RoomGroup::start_join(&bench.nodes[noor].id, card).unwrap();
+    let den_id = bench.room(kenji).id;
+    let (_, noor_package) = RoomGroup::start_join(&bench.nodes[noor].id, card, den_id).unwrap();
     let payload = DmPayload::RoomAnswer {
         id,
         key_package: Some(noor_package),
@@ -836,7 +842,7 @@ fn a_key_package_of_someone_else_is_refused() {
     // and the invitation is over.
     let keys = RoomKeys::generate();
     let card = keys.card(Nick::parse("sam").unwrap());
-    let (_, sam_package) = RoomGroup::start_join(&bench.nodes[sam].id, card).unwrap();
+    let (_, sam_package) = RoomGroup::start_join(&bench.nodes[sam].id, card, den_id).unwrap();
     let payload = DmPayload::RoomAnswer {
         id,
         key_package: Some(sam_package),
@@ -980,9 +986,17 @@ fn one(mut outcome: Outcome) -> PhraseMsg {
 }
 
 impl Bench {
+    /// The room of `i`, as its phrase names it.
+    fn phrase_room(&self, i: usize) -> PhraseRoom {
+        PhraseRoom {
+            id: self.room(i).id,
+            name: self.room(i).group.state().name.clone(),
+        }
+    }
+
     /// `issuer` gives a phrase, for `room` or for a contact only; `joiner`
     /// types it. Up to the codes on both screens.
-    fn exchange(&mut self, issuer: usize, joiner: usize, room: Option<RoomName>) -> Exchange {
+    fn exchange(&mut self, issuer: usize, joiner: usize, room: Option<PhraseRoom>) -> Exchange {
         let keys = PhraseKeys::derive_with(&Phrase::generate(), &FAST).unwrap();
         let me = &self.nodes[issuer];
         let mut handshake =
@@ -1048,7 +1062,7 @@ impl Bench {
 fn a_room_phrase_makes_a_contact_and_a_member_after_both_confirm() {
     let mut bench = Bench::new(&["sam"]);
     let (kenji, sam) = (0, 1);
-    let exchange = bench.exchange(kenji, sam, Some(den()));
+    let exchange = bench.exchange(kenji, sam, Some(bench.phrase_room(kenji)));
     bench.confirm(kenji, sam, exchange);
     bench.settle();
     assert!(bench.nodes[sam].asked.is_empty(), "accepted without asking");
@@ -1072,7 +1086,7 @@ fn different_codes_or_a_used_expired_cancelled_phrase_let_nobody_in() {
     let mut bench = Bench::new(&["sam"]);
     let (kenji, sam) = (0, 1);
     // sam sees another code and says so: no contact, no member.
-    let mut exchange = bench.exchange(kenji, sam, Some(den()));
+    let mut exchange = bench.exchange(kenji, sam, Some(bench.phrase_room(kenji)));
     let abort = exchange.joiner.reject();
     let outcome = exchange.issuer.on_msg(abort).unwrap();
     assert!(matches!(
@@ -1081,7 +1095,7 @@ fn different_codes_or_a_used_expired_cancelled_phrase_let_nobody_in() {
     ));
     assert!(exchange.issuer.confirm(&bench.nodes[kenji].id).is_err());
     // And the other way round.
-    let mut exchange = bench.exchange(kenji, sam, Some(den()));
+    let mut exchange = bench.exchange(kenji, sam, Some(bench.phrase_room(kenji)));
     let abort = exchange.issuer.reject();
     let outcome = exchange.joiner.on_msg(&bench.nodes[sam].id, abort).unwrap();
     assert!(matches!(
@@ -1134,7 +1148,11 @@ fn a_contact_phrase_never_accepts_a_room_by_itself() {
     assert!(!bench.has_room(sam));
 
     // A room phrase is taken once, within ten minutes, for the room it named.
-    let exchange = bench.exchange(kenji, yuki, Some(RoomName::parse("#other").unwrap()));
+    let other = PhraseRoom {
+        id: RoomId([7; 32]),
+        name: RoomName::parse("#other").unwrap(),
+    };
+    let exchange = bench.exchange(kenji, yuki, Some(other));
     let (a, b) = (&bench.nodes[kenji].id, &bench.nodes[yuki].id);
     let mut exchange = exchange;
     let sent = exchange.issuer.confirm(a).unwrap();
@@ -1154,16 +1172,16 @@ fn a_contact_phrase_never_accepts_a_room_by_itself() {
     bench
         .invites(yuki, |inv, env, _| inv.phrase_done(env, peer, named))
         .unwrap();
-    // Another room than the one named: shown.
+    // Another room than the one named: declined, never shown.
     bench.invite(kenji, yuki, true).unwrap();
     bench.settle();
-    assert_eq!(bench.nodes[yuki].asked.len(), 1);
+    assert!(bench.nodes[yuki].asked.is_empty());
     assert!(!bench.has_room(yuki));
 
     // Too late: shown.
     let mut bench = Bench::new(&["yuki"]);
     let (kenji, yuki) = (0, 1);
-    let exchange = bench.exchange(kenji, yuki, Some(den()));
+    let exchange = bench.exchange(kenji, yuki, Some(bench.phrase_room(kenji)));
     bench.confirm(kenji, yuki, exchange);
     bench.go_offline(kenji, yuki);
     bench.clock.advance(minutes(11));
@@ -1298,4 +1316,211 @@ fn a_lost_room_is_taken_back_only_from_whoever_added_one() {
     });
     bench.settle();
     assert_eq!(taken(&bench), before + 1);
+}
+
+/// lina, a moderator of kenji's room, invites noor, who accepts: lina's Add
+/// is staged while she is cut from the room, not merged yet.
+fn lina_adds_noor() -> Bench {
+    let mut bench = Bench::new(&["lina", "noor"]);
+    let (kenji, lina, noor) = (0, 1, 2);
+    bench.befriend(kenji, lina);
+    bench.invite(kenji, lina, false).unwrap();
+    bench.accept_all(lina);
+    bench.relink();
+    assert!(bench.entered(lina));
+    let op = RoomOp::Op(bench.who(lina));
+    bench.call(kenji, |hub, env| hub.request(env, op, None));
+    bench.settle();
+    bench.befriend(lina, noor);
+    bench.invite(lina, noor, false).unwrap();
+    bench.deliver();
+    let (id, ..) = bench.nodes[noor].asked[0].clone();
+    let adds = bench.adds;
+    bench.isolate(lina);
+    bench.answer(noor, id, true);
+    bench.deliver();
+    assert_eq!(bench.adds, adds + 1, "lina's Add is staged");
+    assert!(bench.room(lina).pending().is_some());
+    bench
+}
+
+#[test]
+fn the_pending_add_is_sealed_with_the_room() {
+    let bench = lina_adds_noor();
+    let (lina, noor) = (1, 2);
+    let store = bench.nodes[lina].store.as_ref().unwrap();
+    let room = RoomBook::load(store).unwrap().into_rooms().pop().unwrap();
+    let add = room
+        .pending()
+        .unwrap()
+        .add
+        .as_ref()
+        .expect("kept with the commit");
+    assert!(matches!(add.op, RoomOp::Add { who, .. } if who == bench.who(noor)));
+    assert!(!add.key_package.is_empty());
+}
+
+#[test]
+fn an_add_lost_while_closed_is_made_again() {
+    let mut bench = lina_adds_noor();
+    let (kenji, lina, noor) = (0, 1, 2);
+    // lina closes the app before her window ends, for an hour, and kenji
+    // changes the topic in the same epoch meanwhile.
+    bench.go_offline(lina, kenji);
+    bench.go_offline(lina, noor);
+    bench.nodes[lina].hub = None;
+    bench.clock.advance(minutes(60));
+    let tides = RoomOp::Topic(Topic::parse("tides").unwrap());
+    bench.call(kenji, |hub, env| hub.request(env, tides, None));
+    bench.settle();
+    // She opens it again: kenji's change comes first, her Add loses.
+    let reopened = bench.clock.wall();
+    bench.restart(lina);
+    bench.go_online(lina, kenji);
+    bench.go_online(lina, noor);
+    bench.deliver();
+    for _ in 0..12 {
+        bench.pass(secs(10));
+    }
+    assert!(bench.entered(noor), "in within 2 minutes, not 7 days");
+    bench.relink();
+    bench.assert_agree(&[kenji, lina, noor]);
+    // Dated when it was made again: what was written while lina was away is
+    // not noor's.
+    let state = bench.room(noor).group.state().clone();
+    let entry = state.members.iter().find(|m| m.who == bench.who(noor));
+    assert!(entry.unwrap().joined_at >= reopened);
+}
+
+// Plan 4, task 3: invitations bound to their room.
+
+#[test]
+fn an_agreement_naming_another_room_is_refused() {
+    let mut bench = Bench::new(&["sam"]);
+    let (kenji, sam) = (0, 1);
+    // The phrase named a room also called #den, not kenji's.
+    let twin = PhraseRoom {
+        id: RoomId([7; 32]),
+        name: den(),
+    };
+    let exchange = bench.exchange(kenji, sam, Some(twin));
+    bench.confirm(kenji, sam, exchange);
+    bench.settle();
+    // Declined at once: never shown, never entered, over on kenji's side.
+    assert!(bench.nodes[sam].asked.is_empty());
+    assert!(!bench.has_room(sam));
+    assert_eq!(bench.nodes[kenji].over.len(), 1);
+    assert_eq!(bench.members(kenji), 1);
+    // A late copy is declined the same way.
+    bench.go_offline(kenji, sam);
+    bench.go_online(kenji, sam);
+    bench.settle();
+    assert!(bench.nodes[sam].asked.is_empty() && !bench.has_room(sam));
+}
+
+#[test]
+fn an_invitation_with_a_wrong_member_count_is_refused_at_the_welcome() {
+    // Off by 2, or a quarter, is those who came or left meanwhile.
+    assert!(akiba_core::invites::counts_agree(6, 7));
+    assert!(akiba_core::invites::counts_agree(6, 9));
+    assert!(!akiba_core::invites::counts_agree(6, 10));
+    assert!(akiba_core::invites::counts_agree(40, 51));
+    assert!(!akiba_core::invites::counts_agree(40, 52));
+    assert!(!akiba_core::invites::counts_agree(3, 91));
+    assert!(!akiba_core::invites::counts_agree(90, 4));
+
+    let mut bench = Bench::new(&["lina", "sam"]);
+    let (kenji, lina, sam) = (0, 1, 2);
+    bench.befriend(kenji, lina);
+    bench.invite(kenji, lina, false).unwrap();
+    bench.accept_all(lina);
+    bench.befriend(kenji, sam);
+    bench.invite(kenji, sam, false).unwrap();
+    // On the way, the invitation says 40 members, not 2.
+    for (_, to, bytes) in bench.dm.iter_mut() {
+        if *to != sam {
+            continue;
+        }
+        if let Ok(DmPayload::RoomInvite {
+            id,
+            room,
+            name,
+            by_phrase,
+            ..
+        }) = decode_payload(bytes)
+        {
+            let lie = DmPayload::RoomInvite {
+                id,
+                room,
+                name,
+                members: 40,
+                by_phrase,
+            };
+            *bytes = encode_payload(&lie).to_vec();
+        }
+    }
+    bench.accept_all(sam);
+    bench.settle();
+    assert!(!bench.has_room(sam), "entered a room of 3 shown as 40");
+    assert_eq!(bench.nodes[sam].over.len(), 1);
+    assert_eq!(bench.nodes[kenji].over.len(), 1);
+    assert!(bench.idle(sam));
+}
+
+#[test]
+fn a_resumed_room_must_continue_the_former_one() {
+    let mut bench = Bench::new(&["sam", "orin"]);
+    let (kenji, sam, orin) = (0, 1, 2);
+    bench.befriend(kenji, sam);
+    bench.invite(kenji, sam, false).unwrap();
+    bench.accept_all(sam);
+    assert!(bench.entered(sam));
+    let topic = RoomOp::Topic(Topic::parse("before").unwrap());
+    bench.call(kenji, |hub, env| hub.request(env, topic, None));
+    bench.settle();
+    let den_id = bench.room(kenji).id;
+
+    // sam is kicked: a former room now, its chain where it left it.
+    let kick = RoomOp::Kick(bench.who(sam));
+    bench.call(kenji, |hub, env| hub.request(env, kick, None));
+    bench.settle();
+    assert_eq!(bench.members(kenji), 1);
+    let now = bench.clock.wall();
+    let status = bench.room(sam).status;
+    bench.nodes[sam].hub = None;
+    let store = bench.nodes[sam].store.as_ref().unwrap();
+    let mut book = RoomBook::load(store).unwrap();
+    let former = book.retire(store, &den_id, status, now).unwrap().unwrap();
+    assert!(former.last.is_some());
+    // kenji's room goes on meanwhile.
+    let topic = RoomOp::Topic(Topic::parse("after").unwrap());
+    bench.call(kenji, |hub, env| hub.request(env, topic, None));
+    bench.settle();
+
+    // orin, another owner, forges a room with the same id and name.
+    let keys = RoomKeys::generate();
+    let group = RoomGroup::create_with_group_id(
+        &bench.nodes[orin].id,
+        keys.card(Nick::parse("orin").unwrap()),
+        den(),
+        now,
+        bench.room(kenji).group.group_id(),
+    )
+    .unwrap();
+    assert_eq!(group.room(), den_id);
+    let forged = Room::new(keys, group, Chain::new(den_id), now).unwrap();
+    bench.admit(orin, forged);
+    bench.befriend(orin, sam);
+    bench.invite(orin, sam, false).unwrap();
+    bench.accept_all(sam);
+    bench.settle();
+    assert!(!bench.has_room(sam), "taken into a room that is not #den");
+    assert!(bench.nodes[sam].over.len() == 1 && bench.idle(sam));
+
+    // kenji brings sam back into the real #den: it goes on.
+    bench.invite(kenji, sam, false).unwrap();
+    bench.accept_all(sam);
+    assert!(bench.entered(sam));
+    assert_eq!(bench.room(sam).id, den_id);
+    bench.assert_agree(&[kenji, sam]);
 }

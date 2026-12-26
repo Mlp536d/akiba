@@ -195,12 +195,13 @@ pub(crate) fn items_for<C: Clock + Clone>(
     Ok(bodies)
 }
 
+/// The copy made to measure an item holds its text: it is wiped.
 fn item_size(item: &RoomItem) -> usize {
-    ITEM_OVERHEAD
-        + match item {
-            RoomItem::Message(m) => wire::encode(m).len(),
-            RoomItem::Deletion(d) => d.encode().len(),
-        }
+    let encoded = zeroize::Zeroizing::new(match item {
+        RoomItem::Message(m) => wire::encode(m),
+        RoomItem::Deletion(d) => d.encode(),
+    });
+    ITEM_OVERHEAD + encoded.len()
 }
 
 /// The key an item answers.

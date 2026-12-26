@@ -3,7 +3,7 @@ mod common;
 use std::collections::BTreeSet;
 
 use akiba_mls::MlsError;
-use akiba_mls::branch::{Chain, ChainError, Verdict, Winner, compare};
+use akiba_mls::branch::{Chain, ChainError, Verdict, Winner, compare, continues};
 use akiba_mls::checks::Refusal;
 use akiba_mls::room::{LeaveRequest, OwnRoomCommit, RoomGroup, RoomOpened, context_extensions};
 use akiba_proto::chain::{CertFields, CommitCert, JoinInfo, LeaveNote, state_digest};
@@ -563,7 +563,8 @@ fn found(others: &[&'static str]) -> Vec<Member> {
     for nick in others {
         let everyone: Vec<usize> = (0..people.len()).collect();
         let id = Identity::generate();
-        let (pending, key_package) = RoomGroup::start_join(&id, card(nick)).unwrap();
+        let room = people[0].group.room();
+        let (pending, key_package) = RoomGroup::start_join(&id, card(nick), room).unwrap();
         let op = RoomOp::Add {
             who: id.public(),
             at: T0,
@@ -1468,4 +1469,44 @@ fn the_removed_member_accepts_the_certificate_of_its_removal() {
         incoming.check_cert(&other, &person.chain.head()),
         Err(MlsError::Refused(Refusal::CertMismatch))
     ));
+}
+
+/// The chain a newcomer gets from `chain`'s certs from `from` on.
+fn joined_from(chain: &Chain, from: u64) -> Chain {
+    let (certs, authorities) = chain.export(from);
+    Chain::from_join(chain.room(), certs, authorities).unwrap()
+}
+
+#[test]
+fn a_room_taken_back_continues_only_by_certs_that_follow() {
+    let c = cast();
+    let former = trunk(&c);
+    let mut real = former.clone();
+    for h in 0xB0..0xB6 {
+        grow(&mut real, &c.lina, hash(h), false, &authority(&c));
+    }
+    // Certs that follow on from where it left: taken back.
+    assert!(continues(&former, &joined_from(&real, 2)));
+    assert!(continues(&former, &joined_from(&real, 1)));
+
+    // sam, a plain member who left too, forges the room past the end of the
+    // chain kept, and writes in kenji as its owner: nothing signed by the
+    // room links the two.
+    let mut forged = Vec::new();
+    let mut parent = hash(0xEE);
+    for (epoch, h) in [(5, 0xC0), (6, 0xC1)] {
+        let cert = sign(
+            &c.sam,
+            (ROOM, epoch, parent),
+            hash(h),
+            false,
+            &authority(&c),
+        );
+        parent = cert.hash;
+        forged.push(cert);
+    }
+    let forged = Chain::from_join(ROOM, forged, vec![(5, authority(&c))]).unwrap();
+    assert!(!continues(&former, &forged), "a forged room past a gap");
+    // The real room past the same gap cannot be told from it: refused too.
+    assert!(!continues(&former, &joined_from(&real, 5)));
 }

@@ -8,13 +8,16 @@
 use std::collections::BTreeSet;
 
 use akiba_proto::identity::PublicIdentity;
+use akiba_proto::message::RoomId;
 use akiba_proto::room::{OpRecord, RoomOp, RoomState};
 use openmls::prelude::*;
 use openmls::treesync::RatchetTree;
 use openmls_traits::crypto::OpenMlsCrypto;
 
 use crate::MlsError;
-use crate::card::{CARD_EXTENSION, MemberCard, STATE_EXTENSION, leaf_card};
+use crate::card::{
+    BINDING_EXTENSION, CARD_EXTENSION, MemberCard, STATE_EXTENSION, check_binding, leaf_card,
+};
 use crate::checks::{
     ProposalKind, Refusal, TreeView, check_key_package, check_new_leaf, check_tree,
     identity_from_key, kind_of, sender_identity,
@@ -45,8 +48,24 @@ pub fn check_not_in_tree(who: &PublicIdentity, tree: &TreeView) -> Result<(), Re
     Ok(())
 }
 
-/// The required capabilities of a room: the state and card extensions.
+/// The required capabilities of a room made with version 3 or later: the
+/// state, card and binding extensions.
 pub fn required_capabilities() -> RequiredCapabilitiesExtension {
+    RequiredCapabilitiesExtension::new(
+        &[
+            ExtensionType::Unknown(STATE_EXTENSION),
+            ExtensionType::Unknown(CARD_EXTENSION),
+            ExtensionType::Unknown(BINDING_EXTENSION),
+        ],
+        &[],
+        &[],
+    )
+}
+
+/// Those of a room made before version 3, which it keeps: its leaves may not
+/// support the binding. Every member still checks the binding of each Add
+/// ([`check_proposals`]).
+pub fn legacy_required_capabilities() -> RequiredCapabilitiesExtension {
     RequiredCapabilitiesExtension::new(
         &[
             ExtensionType::Unknown(STATE_EXTENSION),
@@ -57,17 +76,74 @@ pub fn required_capabilities() -> RequiredCapabilitiesExtension {
     )
 }
 
-/// The group context of a room holding `state`.
+/// The group context of a new room holding `state`.
 pub fn admitted_context(state: &RoomState) -> Result<Extensions<GroupContext>, Refusal> {
+    context_with(required_capabilities(), state)
+}
+
+/// The group context of a room whose context is now `current`, holding
+/// `state`: the room keeps its required capabilities.
+pub fn next_context(
+    current: &Extensions<GroupContext>,
+    state: &RoomState,
+) -> Result<Extensions<GroupContext>, Refusal> {
+    context_with(requirements(current)?, state)
+}
+
+/// The group context a build before version 3 gave a room holding `state`.
+#[cfg(feature = "test-hooks")]
+pub fn legacy_context(state: &RoomState) -> Result<Extensions<GroupContext>, Refusal> {
+    context_with(legacy_required_capabilities(), state)
+}
+
+fn context_with(
+    required: RequiredCapabilitiesExtension,
+    state: &RoomState,
+) -> Result<Extensions<GroupContext>, Refusal> {
     Extensions::from_vec(vec![
-        Extension::RequiredCapabilities(required_capabilities()),
+        Extension::RequiredCapabilities(required),
         Extension::Unknown(STATE_EXTENSION, UnknownExtension(state.encode())),
     ])
     .map_err(|_| Refusal::BadState)
 }
 
+/// The required capabilities of an admitted context.
+fn requirements(
+    extensions: &Extensions<GroupContext>,
+) -> Result<RequiredCapabilitiesExtension, Refusal> {
+    check_context(extensions)?;
+    extensions
+        .iter()
+        .find_map(|e| match e {
+            Extension::RequiredCapabilities(c) => Some(c.clone()),
+            _ => None,
+        })
+        .ok_or(Refusal::UnexpectedContext)
+}
+
+/// A commit keeps the required capabilities of the room.
+fn check_same_requirements(
+    current: &Extensions<GroupContext>,
+    next: &Extensions<GroupContext>,
+) -> Result<(), Refusal> {
+    if requirements(current)?.extension_types() != requirements(next)?.extension_types() {
+        return Err(Refusal::UnexpectedContext);
+    }
+    Ok(())
+}
+
+/// The room of a group: [`RoomId::private`] of its group id.
+fn room_of(group: &MlsGroup) -> Result<RoomId, Refusal> {
+    let id: [u8; 32] = group
+        .group_id()
+        .as_slice()
+        .try_into()
+        .map_err(|_| Refusal::UnexpectedContext)?;
+    Ok(RoomId::private(&id))
+}
+
 /// The state of an admitted context: exactly the required capabilities of a
-/// room and a state that decodes.
+/// room, of this version or of one before, and a state that decodes.
 pub fn check_context(extensions: &Extensions<GroupContext>) -> Result<RoomState, Refusal> {
     let mut capabilities = None;
     let mut state = None;
@@ -83,8 +159,10 @@ pub fn check_context(extensions: &Extensions<GroupContext>) -> Result<RoomState,
     let (Some(capabilities), Some(state)) = (capabilities, state) else {
         return Err(Refusal::UnexpectedContext);
     };
-    let expected = required_capabilities();
-    if capabilities.extension_types() != expected.extension_types()
+    let known = [required_capabilities(), legacy_required_capabilities()]
+        .iter()
+        .any(|expected| capabilities.extension_types() == expected.extension_types());
+    if !known
         || !capabilities.proposal_types().is_empty()
         || !capabilities.credential_types().is_empty()
     {
@@ -213,6 +291,7 @@ pub fn check_room_commit(
         leaf_card(leaf)?;
     }
     let next = check_context(staged.group_context().extensions())?;
+    check_same_requirements(group.extensions(), staged.group_context().extensions())?;
 
     let change = match context_change {
         None => {
@@ -350,6 +429,7 @@ pub fn check_external_commit(
     }
 
     let next = check_context(staged.group_context().extensions())?;
+    check_same_requirements(group.extensions(), staged.group_context().extensions())?;
     if next != *state {
         return Err(Refusal::StateMismatch.into());
     }
@@ -387,6 +467,7 @@ fn check_proposals(
             if check_key_package(key_package)? != *who {
                 return Err(Refusal::WrongProposals.into());
             }
+            check_binding(key_package, room_of(group)?)?;
             leaf_card(key_package.leaf_node())?;
             check_not_in_table(who, state)?;
             check_not_in_tree(who, &TreeView::from_tree(&group.export_ratchet_tree())?)?;

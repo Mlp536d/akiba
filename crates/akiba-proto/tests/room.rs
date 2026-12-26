@@ -712,3 +712,33 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn room_types_never_print_names_or_addresses() {
+    let topic = Topic::parse("tides at dawn").unwrap();
+    let state = ok(&busy_room(), kenji(), RoomOp::Topic(topic.clone()));
+    let banned = ok(
+        &state,
+        kenji(),
+        RoomOp::Ban {
+            who: noor(),
+            nick: nick("noor"),
+        },
+    );
+    let printed = [
+        format!("{:?}", RoomName::parse("#tea").unwrap()),
+        format!("{topic:?}"),
+        format!("{state:?}"),
+        format!("{banned:?}"),
+        format!("{:?}", banned.last),
+    ];
+    for text in &printed {
+        for secret in ["tea", "tides", "orin", "noor"] {
+            assert!(!text.contains(secret), "{secret} in {text}");
+        }
+    }
+    assert_eq!(
+        printed[2],
+        "RoomState { members: 4, moderators: 1, bans: 1, .. }"
+    );
+}

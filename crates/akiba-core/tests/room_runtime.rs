@@ -660,6 +660,107 @@ async fn two_halves_of_a_room_meet_again() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_kick_on_the_losing_side_holds_after_the_halves_meet() {
+    let (net, mut nodes, room) = den(&["lina", "noor", "sam"]).await;
+    let ids: Vec<PublicIdentity> = nodes.iter().map(Node::me).collect();
+    let (kenji, lina, noor, sam) = (ids[0], ids[1], ids[2], ids[3]);
+    nodes[0]
+        .send(Command::ChangeRoom {
+            room,
+            op: RoomOp::Op(noor),
+        })
+        .await;
+    for node in nodes.iter_mut() {
+        node.room(room, "noor moderator", |r| r.moderators.contains(&noor))
+            .await;
+    }
+    // kenji and lina on one side, noor and sam on the other.
+    let mut homes = Vec::new();
+    for node in nodes {
+        homes.push(node.quit().await);
+    }
+    let apart = |net: &MemNetwork, homes: &[Home], apart: bool| {
+        for a in 0..2 {
+            for b in 2..4 {
+                net.set_apart(&homes[a].transport, &homes[b].transport, apart);
+            }
+        }
+    };
+    apart(&net, &homes, true);
+    let mut nodes: Vec<Node> = homes.into_iter().map(Home::start).collect();
+    nodes[0].linked(room, &[lina]).await;
+    nodes[1].linked(room, &[kenji]).await;
+    nodes[2].linked(room, &[sam]).await;
+    nodes[3].linked(room, &[noor]).await;
+
+    // The moderator removes sam on one side; the owner renews on the other,
+    // whose branch wins.
+    nodes[2]
+        .send(Command::ChangeRoom {
+            room,
+            op: RoomOp::Kick(sam),
+        })
+        .await;
+    nodes[3]
+        .room(room, "sam told", |r| {
+            matches!(r.status, RoomStatus::Removed { .. })
+        })
+        .await;
+    nodes[0].send(Command::SetNick(nick("kenjib"))).await;
+    nodes[1]
+        .room(room, "kenji renewed", |r| {
+            r.members
+                .iter()
+                .any(|m| m.identity == kenji && m.nick == nick("kenjib"))
+        })
+        .await;
+    let first = "from-the-winning-half";
+    let second = "from-the-losing-half";
+    nodes[1].say_in(room, MessageMode::Permanent, first).await;
+    nodes[0].message_in(room, first).await;
+    nodes[2].say_in(room, MessageMode::Permanent, second).await;
+
+    let mut homes = Vec::new();
+    for node in nodes {
+        homes.push(node.quit().await);
+    }
+    apart(&net, &homes, false);
+    let mut nodes: Vec<Node> = homes.into_iter().map(Home::start).collect();
+    for (i, wanted) in [(0, second), (1, second), (2, first)] {
+        nodes[i].message_in(room, wanted).await;
+    }
+    for node in nodes.iter_mut().take(3) {
+        let others: Vec<_> = [kenji, lina, noor]
+            .into_iter()
+            .filter(|o| *o != node.me())
+            .collect();
+        node.linked(room, &others).await;
+        node.room(room, "sam out", |r| {
+            r.members.len() == 3 && r.members.iter().all(|m| m.identity != sam)
+        })
+        .await;
+    }
+    nodes[2]
+        .room(room, "the owner's new name", |r| {
+            r.members
+                .iter()
+                .any(|m| m.identity == kenji && m.nick == nick("kenjib"))
+        })
+        .await;
+    // Some time after, sam is still out everywhere.
+    days(1).await;
+    for node in nodes.iter_mut() {
+        node.within(s(60), |_| None::<()>).await;
+    }
+    let view = nodes[3].room(room, "sam", |_| true).await;
+    assert!(matches!(view.status, RoomStatus::Removed { .. }));
+    for node in nodes.iter_mut().take(3) {
+        let view = node.room(room, "still three", |_| true).await;
+        assert!(view.members.iter().all(|m| m.identity != sam));
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_contact_and_co_member_removed_as_contact_stays_in_the_room() {
     let (_net, nodes, room) = den(&["lina"]).await;
     let [mut kenji, mut lina] = <[Node; 2]>::try_from(nodes).ok().unwrap();
@@ -1001,6 +1102,70 @@ async fn a_member_linking_again_at_once_is_refused() {
     assert!(again.is_none(), "linked again at once");
     tokio::time::sleep(s(11)).await;
     assert!(link_once(&transport, me, called, address).await.is_some());
+    drop(kenji);
+}
+
+/// lina's Akiba of version 2 calls the room service at `address`, and is closed.
+async fn call_in_version_2(
+    transport: &MemTransport,
+    claimed: PublicIdentity,
+    address: OnionAddress,
+) {
+    let mut stream = transport
+        .connect_once(&address, IsolationToken::fresh(), s(20))
+        .await
+        .unwrap();
+    let hello = akiba_proto::room_link::RoomOpening::Hello {
+        nonce: [7; 32],
+        identity: claimed,
+        kem: vec![1; 1216],
+    };
+    let old = postcard::to_allocvec(&(2u16, hello)).unwrap();
+    write_frame(&mut stream, &old).await.unwrap();
+    let answer = tokio::time::timeout(s(30), read_frame(&mut stream)).await;
+    assert!(!matches!(answer, Ok(Ok(_))), "answered a version 2 opening");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_version_2_member_is_told_to_update() {
+    let (net, nodes, room) = den(&["lina", "noor"]).await;
+    let [mut kenji, lina, mut noor] = <[Node; 3]>::try_from(nodes).ok().unwrap();
+    let lina_id = lina.me();
+    let (kenji_id, noor_id) = (kenji.me(), noor.me());
+    let home = lina.quit().await;
+    let (store, _) = Profile::unlock(home.dir.path(), PASSWORD).unwrap();
+    let book = RoomBook::load(&store).unwrap();
+    let mine = book.get(&room).unwrap();
+    let address_of = |who: PublicIdentity| {
+        (mine.addresses().into_iter())
+            .find(|(w, _)| *w == who)
+            .unwrap()
+            .1
+    };
+    let transport = net.transport();
+    for who in [kenji_id, noor_id] {
+        transport
+            .set_client_key(&address_of(who), Some(&mine.keys.client))
+            .unwrap();
+    }
+    let told = |e: &Event| match e {
+        Event::Error(UserError::OldVersion { name }) => Some(name.clone()),
+        _ => None,
+    };
+    // The identity of a caller is not proven yet: it is not named.
+    call_in_version_2(&transport, lina_id, address_of(kenji_id)).await;
+    assert_eq!(kenji.wait("older version", told).await, None);
+    call_in_version_2(&transport, lina_id, address_of(noor_id)).await;
+    assert_eq!(noor.wait("older version", told).await, None);
+    // Once per launch; someone who is not a member is not announced.
+    call_in_version_2(&transport, lina_id, address_of(noor_id)).await;
+    call_in_version_2(
+        &transport,
+        Identity::generate().public(),
+        address_of(noor_id),
+    )
+    .await;
+    assert!(noor.within(s(60), told).await.is_empty());
     drop(kenji);
 }
 
@@ -1398,7 +1563,7 @@ fn forge_member(home: &Home, room: RoomId, name: &str, onion: OnionAddress) -> P
     let id = Identity::generate();
     let mut card = RoomKeys::generate().card(nick(name));
     card.onion = onion.to_bytes();
-    let (_, key_package) = RoomGroup::start_join(&id, card).unwrap();
+    let (_, key_package) = RoomGroup::start_join(&id, card, room).unwrap();
     let now = home.clock.wall();
     let op = RoomOp::Add {
         who: id.public(),
@@ -1501,16 +1666,34 @@ async fn three_runtimes_in_a_room_over_real_tor() {
         "lina-over-tor-6120",
         "noor-over-tor-6120",
     ];
-    kenji.say_in(room, MessageMode::Permanent, words[0]).await;
-    lina.say_in(room, MessageMode::Ephemeral, words[1]).await;
-    noor.say_in(room, MessageMode::Permanent, words[2]).await;
-    for (i, node) in [&mut kenji, &mut lina, &mut noor].into_iter().enumerate() {
-        for (j, said) in words.iter().enumerate() {
-            if i != j {
-                assert_eq!(node.message_in(room, said).await.author, everyone[j]);
-            }
+    // Each message waited for by both others at once: the delay from the
+    // send to each reception is one hop over Tor (the hop of the mesh bench).
+    let modes = [
+        MessageMode::Permanent,
+        MessageMode::Ephemeral,
+        MessageMode::Permanent,
+    ];
+    let mut nodes = [kenji, lina, noor];
+    for (j, said) in words.iter().enumerate() {
+        let sent = std::time::Instant::now();
+        nodes[j].say_in(room, modes[j], said).await;
+        let [a, b, c] = &mut nodes;
+        let (x, y) = match j {
+            0 => (b, c),
+            1 => (a, c),
+            _ => (a, b),
+        };
+        let timed = async |node: &mut Node<ArtiTransport, SystemClock>| {
+            let author = node.message_in(room, said).await.author;
+            (author, sent.elapsed())
+        };
+        let (one, two) = tokio::join!(timed(x), timed(y));
+        for (author, delay) in [one, two] {
+            assert_eq!(author, everyone[j]);
+            println!("hop: message {j} received after {delay:?}");
         }
     }
+    let [mut kenji, mut lina, mut noor] = nodes;
     println!("messages after {:?}", start.elapsed());
 
     // kenji removes noor: noor is told, lina sees it, noor reads nothing more.
