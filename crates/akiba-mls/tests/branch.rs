@@ -1078,9 +1078,8 @@ struct Side {
     version: u16,
 }
 
-/// The state digest of a cert of `version`: SHA-256 of the domain and the
-/// state encoded as that version encodes it.
-/// As the cert of `version` names it: versions 2 and 3 in their own layout.
+/// The state digest as a cert of `version` names it: versions 2 and 3 in their
+/// own layout.
 fn digest_in(version: u16, state: &RoomState) -> [u8; 32] {
     state_digest(version, state)
 }

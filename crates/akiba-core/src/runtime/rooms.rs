@@ -1277,6 +1277,10 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         }
         match hub.room().group.state().apply(me, &op) {
             Ok(_) => {}
+            // Its author is told: the member stays muted as long as before.
+            Err(OpRefusal::NothingToDo) if matches!(op, RoomOp::Mute { .. }) => {
+                return Err(UserError::AlreadyMuted);
+            }
             Err(OpRefusal::NothingToDo) => return Ok(()),
             Err(refusal) => return Err(refused(hub.room().group.state(), &op, refusal)),
         }

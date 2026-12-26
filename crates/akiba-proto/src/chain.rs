@@ -54,6 +54,8 @@ pub enum CertError {
 /// of `version` says the room state is after its commit. A new cert uses
 /// [`PROTOCOL_VERSION`]; one received or kept is checked by
 /// [`CommitCert::names_state`], under its own version.
+/// It does not check that `version` can carry `state`: before version 4, what
+/// the version lacks is left out of the digest.
 pub fn state_digest(version: u16, state: &RoomState) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(STATE_DOMAIN);
@@ -145,12 +147,17 @@ impl CommitCert {
     }
 
     pub fn sign(by: &Identity, fields: CertFields) -> CommitCert {
-        Self::sign_as(PROTOCOL_VERSION, by, fields)
+        Self::signed_in(PROTOCOL_VERSION, by, fields)
     }
 
     /// A cert as `version` signed it: one kept from an earlier version, for
     /// tests. Its `state` must be [`state_digest`] in that version.
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn sign_as(version: u16, by: &Identity, fields: CertFields) -> CommitCert {
+        Self::signed_in(version, by, fields)
+    }
+
+    fn signed_in(version: u16, by: &Identity, fields: CertFields) -> CommitCert {
         let mut cert = CommitCert {
             version,
             room: fields.room,

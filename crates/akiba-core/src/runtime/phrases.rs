@@ -135,7 +135,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
     }
 
     /// A call closed without a hello: cut, hung up, or saying something else. To
-    /// count once per call. Past
+    /// count once per call. On reaching
     /// [`MAX_CUT_CALLERS`] the phrase is cancelled, unless it was spent already.
     pub(super) fn caller_cut(&mut self, invite: InviteId) {
         let Some(issued) = self.issued.get_mut(&invite).filter(|i| !i.spent) else {

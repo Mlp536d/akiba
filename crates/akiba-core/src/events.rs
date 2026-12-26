@@ -460,8 +460,12 @@ pub enum UserError {
     RoomClosed,
     /// Muted in this room by its owner or a moderator: nothing was sent. The
     /// interface says until when, by its own clock.
-    #[error("you are muted in this room")]
+    #[error("You are muted in this room")]
     Muted { until: Timestamp },
+    /// The member to mute is muted until later than the new mute would last:
+    /// a mute is never shortened.
+    #[error("Already muted for longer")]
+    AlreadyMuted,
 }
 
 impl From<StoreError> for UserError {

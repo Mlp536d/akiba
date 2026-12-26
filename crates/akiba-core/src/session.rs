@@ -887,7 +887,9 @@ impl DmSession {
                         }
                         Ok(())
                     }
-                    // Only stops the own permanent messages until the next session.
+                    // No room over there: this session sends no more permanent
+                    // messages. What stays unacknowledged is refused and dropped
+                    // when the contact goes offline (ADR 0016).
                     DmPayload::Full(key) => {
                         if key.author == self.pair.me {
                             self.in_flight.remove(&key);

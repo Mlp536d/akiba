@@ -19,7 +19,7 @@ use akiba_mls::room::RoomGroup;
 use akiba_proto::identity::{Identity, Nick, PublicIdentity};
 use akiba_proto::message::SignedMessage;
 use akiba_proto::message::{Body, Lifetime, MessageKey, MessageMode, RoomId, Timestamp};
-use akiba_proto::room::{Role, RoomName, RoomOp};
+use akiba_proto::room::{Role, RoomName, RoomOp, mute_until};
 use akiba_proto::room_link::RoomBody;
 use akiba_proto::session::RoomInviteId;
 use akiba_proto::wire;
@@ -1165,4 +1165,42 @@ async fn a_mute_and_a_closed_room_reach_the_interface_and_nothing_is_sent() {
         })
         .await;
     assert_eq!(refused.to_string(), "Closed: no owner or moderator online");
+}
+
+#[tokio::test(start_paused = true)]
+async fn muting_someone_muted_for_longer_is_said_to_its_author() {
+    let (_net, mut nodes, room) = room_with(&["mika"], 2).await;
+    let mika = 1;
+    let mika_id = nodes[mika].me();
+    // Ends a little later than any mute made from now: a clock a bit ahead.
+    let ahead = Timestamp(nodes[0].home.clock.wall().0 + 4 * 60_000);
+    let until = mute_until(ahead);
+    let longer = Command::ChangeRoom {
+        room,
+        op: RoomOp::Mute {
+            who: mika_id,
+            until,
+        },
+    };
+    nodes[0].send(longer).await;
+    nodes[mika]
+        .room(room, "muted", |r| r.muted_until == Some(until))
+        .await;
+    nodes[0].send(Command::Mute { room, who: mika_id }).await;
+    let refused = nodes[0]
+        .wait("refused", |e| match e {
+            Event::Error(e) => Some(e.clone()),
+            _ => None,
+        })
+        .await;
+    assert_eq!(refused.to_string(), "Already muted for longer");
+    // Nothing was committed: the mute ends when it did.
+    nodes[mika].seen.retain(|e| !matches!(e, Event::Rooms(_)));
+    let ends = nodes[mika]
+        .within(s(30), |e| match e {
+            Event::Rooms(list) => list.iter().find(|r| r.room == room).map(|r| r.muted_until),
+            _ => None,
+        })
+        .await;
+    assert!(ends.iter().all(|end| *end == Some(until)), "{ends:?}");
 }
