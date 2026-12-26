@@ -1,3 +1,4 @@
+use akiba_proto::PROTOCOL_VERSION;
 use akiba_proto::chain::{
     CertError, CertFields, CommitCert, JOIN_CERTS, JoinInfo, LeaveNote, MAX_CERT_BYTES,
     MAX_JOIN_INFO_BYTES, state_digest,
@@ -65,20 +66,61 @@ fn a_leave_note_is_bound_to_its_room_epoch_and_leaver() {
     assert_eq!(CommitCert::decode(&bytes), Ok(c));
 }
 
+/// A departure cert kept on disk from before version 4 is still replayed:
+/// its note, signed under the version of then, still verifies.
+#[test]
+fn a_leave_note_of_an_earlier_version_still_verifies() {
+    let lina = Identity::from_secret_bytes(&[2u8; 32]);
+    let signed_in = |version: u16| {
+        let bytes =
+            postcard::to_allocvec(&(version, ROOM, 7u64, lina.public().to_bytes())).unwrap();
+        LeaveNote(lina.sign(b"akiba/room/leave/v1", &bytes))
+    };
+    assert_eq!(
+        signed_in(akiba_proto::PROTOCOL_VERSION),
+        LeaveNote::sign(&lina, ROOM, 7)
+    );
+    for version in [2, 3, 4] {
+        assert!(
+            signed_in(version).verify(&lina.public(), ROOM, 7),
+            "v{version}"
+        );
+        assert!(
+            !signed_in(version).verify(&lina.public(), ROOM, 8),
+            "v{version}"
+        );
+    }
+    for version in [1, 5] {
+        assert!(
+            !signed_in(version).verify(&lina.public(), ROOM, 7),
+            "v{version}"
+        );
+    }
+}
+
 #[test]
 fn the_state_digest_follows_every_field_of_the_state() {
     let name = RoomName::parse("tea").unwrap();
     let a = RoomState::create(name.clone(), kenji().public(), Timestamp(1));
     let mut b = a.clone();
-    assert_eq!(state_digest(&a), state_digest(&b));
+    assert_eq!(
+        state_digest(PROTOCOL_VERSION, &a),
+        state_digest(PROTOCOL_VERSION, &b)
+    );
     b.rev += 1;
-    assert_ne!(state_digest(&a), state_digest(&b));
+    assert_ne!(
+        state_digest(PROTOCOL_VERSION, &a),
+        state_digest(PROTOCOL_VERSION, &b)
+    );
     let c = RoomState::create(
         name,
         Identity::from_secret_bytes(&[2u8; 32]).public(),
         Timestamp(1),
     );
-    assert_ne!(state_digest(&a), state_digest(&c));
+    assert_ne!(
+        state_digest(PROTOCOL_VERSION, &a),
+        state_digest(PROTOCOL_VERSION, &c)
+    );
 }
 
 #[test]
@@ -227,5 +269,98 @@ proptest! {
         if let Ok(c) = CommitCert::decode(&bytes) {
             let _ = c.verify();
         }
+    }
+}
+
+/// A room as plan 4 left it: kenji owner, lina moderator, a topic, history on.
+fn plan_four_room() -> RoomState {
+    use akiba_proto::room::{RoomOp, Topic};
+    let kenji = kenji().public();
+    let lina = Identity::from_secret_bytes(&[2u8; 32]).public();
+    let mut s = RoomState::create(RoomName::parse("tea").unwrap(), kenji, Timestamp(1));
+    for op in [
+        RoomOp::Add {
+            who: lina,
+            at: Timestamp(2),
+            by_phrase: false,
+        },
+        RoomOp::Op(lina),
+        RoomOp::Topic(Topic::parse("green").unwrap()),
+        RoomOp::History(true),
+    ] {
+        s = s.apply(kenji, &op).unwrap();
+    }
+    s
+}
+
+fn hex32(bytes: &[u8; 32]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[test]
+fn a_version_3_cert_still_names_its_state() {
+    use akiba_proto::message::Lifetime;
+    use akiba_proto::room::RoomOp;
+    let state = plan_four_room();
+    // Taken before the longest lifetime came: version 3 states keep their layout.
+    let digest = state_digest(3, &state);
+    assert_eq!(
+        hex32(&digest),
+        "f0c84f92da06450da5d7f223634ac9fcfaae41899b191647c24736ec406a330f"
+    );
+    let signed = |version: u16, state: &RoomState| {
+        let fields = CertFields {
+            state: state_digest(version, state),
+            ..fields()
+        };
+        CommitCert::sign_as(version, &kenji(), fields)
+    };
+    let old = signed(3, &state);
+    assert!(old.verify().is_ok());
+    assert!(old.names_state(&state));
+    assert_ne!(
+        state_digest(3, &state),
+        state_digest(PROTOCOL_VERSION, &state)
+    );
+
+    // A longest lifetime is a change version 3 cannot carry: no cert of it
+    // names a state that has one, or that it ends.
+    let capped = state
+        .apply(kenji().public(), &RoomOp::MaxLifetime(Lifetime::H4))
+        .unwrap();
+    assert!(!signed(3, &capped).names_state(&capped));
+    assert!(signed(PROTOCOL_VERSION, &capped).names_state(&capped));
+    let back = capped
+        .apply(kenji().public(), &RoomOp::MaxLifetime(Lifetime::H24))
+        .unwrap();
+    assert!(!signed(3, &back).names_state(&back));
+    assert!(signed(PROTOCOL_VERSION, &back).names_state(&back));
+}
+
+#[test]
+fn a_version_3_cert_names_no_state_with_a_mute_or_moderator_required() {
+    use akiba_proto::room::{RoomOp, mute_until};
+    let state = plan_four_room();
+    let lina = Identity::from_secret_bytes(&[2u8; 32]).public();
+    let signed = |version: u16, state: &RoomState| {
+        let fields = CertFields {
+            state: state_digest(version, state),
+            ..fields()
+        };
+        CommitCert::sign_as(version, &kenji(), fields)
+    };
+    for op in [
+        RoomOp::ModeratorRequired(true),
+        RoomOp::Mute {
+            who: lina,
+            until: mute_until(Timestamp(1_800_000_000_000)),
+        },
+    ] {
+        let mut next = state.apply(kenji().public(), &op).unwrap();
+        assert!(!signed(3, &next).names_state(&next), "{op:?}");
+        assert!(signed(PROTOCOL_VERSION, &next).names_state(&next), "{op:?}");
+        // What the change left, even once it is not the last one.
+        next.last = None;
+        assert!(!signed(3, &next).names_state(&next), "{op:?}");
     }
 }

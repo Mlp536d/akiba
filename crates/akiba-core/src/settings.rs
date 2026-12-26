@@ -1,5 +1,6 @@
 //! Choices kept in the encrypted profile.
 
+use akiba_proto::message::{MessageMode, RoomId};
 use akiba_store::record::Table;
 use akiba_store::store::EncryptedStore;
 use akiba_tor::{BridgeConfig, BridgeError, BridgeKind, bridges};
@@ -94,6 +95,44 @@ pub(crate) fn change_connection(
     })
 }
 
+/// The mode chosen in a conversation, by the room of its messages: this prefix,
+/// then the 32 bytes of the room.
+const MODE_PREFIX: &[u8] = b"mode/";
+
+fn mode_key(room: &RoomId) -> Vec<u8> {
+    [MODE_PREFIX, &room.0].concat()
+}
+
+/// The mode chosen in this conversation, if any. One that cannot be read is
+/// none: the default, ephemeral, keeps the least.
+pub(crate) fn load_mode(
+    store: &EncryptedStore,
+    room: &RoomId,
+) -> Result<Option<MessageMode>, UserError> {
+    let Some(stored) = store.get(Table::Settings, &mode_key(room))? else {
+        return Ok(None);
+    };
+    Ok(match postcard::take_from_bytes::<MessageMode>(&stored) {
+        Ok((mode, [])) => Some(mode),
+        _ => None,
+    })
+}
+
+pub(crate) fn save_mode(
+    store: &EncryptedStore,
+    room: &RoomId,
+    mode: MessageMode,
+) -> Result<(), UserError> {
+    let bytes = postcard::to_allocvec(&mode).map_err(|_| UserError::Internal)?;
+    store.put(Table::Settings, &mode_key(room), &bytes)?;
+    Ok(())
+}
+
+pub(crate) fn forget_mode(store: &EncryptedStore, room: &RoomId) -> Result<(), UserError> {
+    store.delete(Table::Settings, &mode_key(room))?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -177,5 +216,26 @@ mod tests {
             load_connection(&store),
             Ok(Some(Connection::Bridges(config)))
         );
+    }
+
+    #[test]
+    fn a_mode_is_kept_per_conversation_and_forgotten() {
+        use akiba_proto::message::Lifetime;
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(&dir);
+        let (one, two) = (RoomId([1u8; 32]), RoomId([2u8; 32]));
+        assert_eq!(load_mode(&store, &one), Ok(None));
+        let four = MessageMode::Ephemeral(Lifetime::H4);
+        save_mode(&store, &one, four).unwrap();
+        save_mode(&store, &two, MessageMode::Permanent).unwrap();
+        assert_eq!(load_mode(&store, &one), Ok(Some(four)));
+        assert_eq!(load_mode(&store, &two), Ok(Some(MessageMode::Permanent)));
+        forget_mode(&store, &one).unwrap();
+        assert_eq!(load_mode(&store, &one), Ok(None));
+        // Unreadable: the default.
+        for stored in [&b""[..], b"\x00", b"\x00\x09", b"\x01\x00", b"\x07"] {
+            store.put(Table::Settings, &mode_key(&two), stored).unwrap();
+            assert_eq!(load_mode(&store, &two), Ok(None), "{stored:?}");
+        }
     }
 }

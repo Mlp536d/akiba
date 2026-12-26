@@ -42,6 +42,8 @@ export component Field inherits VerticalLayout {
     // The label is only for screen readers; the placeholder says the rest.
     in property <bool> bare;
     in property <string> placeholder;
+    // Greyed, and nothing can be typed.
+    in property <bool> enabled: true;
     in-out property <string> text <=> input.text;
     callback edited(string);
     callback accepted;
@@ -59,13 +61,16 @@ export component Field inherits VerticalLayout {
         accessible-label: root.label;
         accessible-placeholder-text: root.placeholder;
         accessible-value: root.password ? "" : input.text;
+        accessible-enabled: root.enabled;
         accessible-action-set-value(value) => {
-            input.text = value;
-            root.edited(value);
+            if root.enabled {
+                input.text = value;
+                root.edited(value);
+            }
         }
 
         height: root.multi-line ? 76px : 28px;
-        background: Theme.field-bg;
+        background: root.enabled ? Theme.field-bg : transparent;
         border-width: input.has-focus ? 1.5px : 1px;
         border-color: input.has-focus ? Theme.amber : Theme.field-border;
 
@@ -95,6 +100,7 @@ export component Field inherits VerticalLayout {
                 y: max(min(0px, area.height - self.height), min(0px, self.scroll-y));
                 width: root.multi-line ? area.width : max(area.width, self.preferred-width + 2px);
                 height: max(area.height, self.preferred-height);
+                enabled: root.enabled;
                 single-line: !root.multi-line;
                 wrap: root.multi-line ? char-wrap : no-wrap;
                 input-type: root.password ? InputType.password : InputType.text;

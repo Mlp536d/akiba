@@ -1,14 +1,14 @@
 //! The private rooms' half of [`Conversations`]: who is in which room, with which role,
 //! how each one is named, and what the window says of a room.
 
-use akiba_core::events::{RoomMember, RoomView};
+use akiba_core::events::{RoomMember, RoomView, UserError};
 use akiba_core::rooms::RoomStatus;
 use akiba_proto::identity::{Nick, PublicIdentity};
-use akiba_proto::message::RoomId;
+use akiba_proto::message::{Lifetime, MessageMode, RoomId, Timestamp, clamp};
 use akiba_proto::room::{OpRecord, Role, RoomName, RoomOp};
 use slint::SharedString;
 
-use crate::conversations::{Conversations, Talk};
+use crate::conversations::{Conversations, LIFETIMES, Talk, day_and_time, spell_lifetime};
 use crate::{MemberRow, RoomRow};
 
 /// What the window says of a room the person cannot read.
@@ -29,6 +29,12 @@ impl Conversations {
                 self.nicks
                     .entry(ban.who)
                     .or_insert_with(|| ban.nick.clone());
+            }
+        }
+        for room in &rooms {
+            let max = room.settings.max_lifetime;
+            if max < self.max_lifetime(&room.room) {
+                self.shorten(room.room, max);
             }
         }
         self.rooms = rooms;
@@ -367,6 +373,18 @@ impl Conversations {
             RoomOp::EphemeralOnly(None) => "permanent messages allowed again".into(),
             RoomOp::History(true) => "new members will see the history".into(),
             RoomOp::History(false) => "new members will not see the history".into(),
+            RoomOp::MaxLifetime(max) => {
+                format!("ephemeral messages last {} at most", spell_lifetime(*max))
+            }
+            RoomOp::ModeratorRequired(true) => {
+                "the room now needs its owner or a moderator online".into()
+            }
+            RoomOp::ModeratorRequired(false) => {
+                "the room no longer needs its owner or a moderator online".into()
+            }
+            RoomOp::Mute { who: muted, .. } => {
+                format!("{} was muted for 12 h by {by}", who(muted))
+            }
         }
     }
 
@@ -420,6 +438,50 @@ impl Conversations {
     pub fn ephemeral_only(&self, id: &RoomId) -> bool {
         let room = self.room_view(id);
         room.is_some_and(|r| r.settings.ephemeral_since.is_some())
+    }
+
+    /// The longest an ephemeral message lives in this conversation: a room's
+    /// setting, or a day with a contact.
+    pub fn max_lifetime(&self, id: &RoomId) -> Lifetime {
+        self.room_view(id)
+            .map_or(Lifetime::MAX, |r| r.settings.max_lifetime)
+    }
+
+    /// What the next message written here goes as: the mode chosen, brought
+    /// down to the room's longest lifetime, ephemeral where the room wants it.
+    pub fn mode_of(&mut self, id: RoomId) -> MessageMode {
+        let mode = self.chat(id).mode;
+        let chosen = match mode {
+            MessageMode::Permanent if self.ephemeral_only(&id) => MessageMode::default(),
+            mode => mode,
+        };
+        clamp(chosen, self.max_lifetime(&id))
+    }
+
+    /// The modes offered here, in the order of the menu: the lifetimes up to the
+    /// room's longest, then permanent unless the room takes ephemeral only.
+    pub fn mode_choices(&self, id: &RoomId) -> Vec<MessageMode> {
+        let max = self.max_lifetime(id);
+        let lifetimes = LIFETIMES.into_iter().filter(|l| *l <= max);
+        let mut choices: Vec<_> = lifetimes.map(MessageMode::Ephemeral).collect();
+        if !self.ephemeral_only(id) {
+            choices.push(MessageMode::Permanent);
+        }
+        choices
+    }
+
+    /// Why this person cannot write in this room now, while still in it: closed
+    /// for want of its owner or a moderator online, or muted.
+    pub fn room_blocked(&self, id: &RoomId, now: Timestamp) -> Option<String> {
+        let room = self.room_view(id)?;
+        if room.status != RoomStatus::Active {
+            return None;
+        }
+        if let Some(until) = room.muted_until.filter(|until| now < *until) {
+            let (_, time) = day_and_time(until);
+            return Some(format!("You are muted until {time}"));
+        }
+        (!room.open).then(|| UserError::RoomClosed.to_string())
     }
 
     pub fn room_writable(&self, id: &RoomId) -> bool {

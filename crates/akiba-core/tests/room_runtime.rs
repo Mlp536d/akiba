@@ -19,7 +19,7 @@ use akiba_messages::clock::{Clock, SystemClock};
 use akiba_messages::permanent::PermanentLog;
 use akiba_mls::room::RoomGroup;
 use akiba_proto::identity::{Identity, Nick, PublicIdentity};
-use akiba_proto::message::{Body, MessageKey, MessageMode, RoomId, Timestamp};
+use akiba_proto::message::{Body, Lifetime, MessageKey, MessageMode, RoomId, Timestamp};
 use akiba_proto::room::{Role, RoomName, RoomOp, Topic};
 use akiba_proto::session::RoomInviteId;
 use akiba_store::kdf::KdfParams;
@@ -420,7 +420,9 @@ async fn create_invite_talk_restart() {
 
     let eph = "eph-in-the-den-4417";
     let perm = "perm-in-the-den-4417";
-    kenji.say_in(room, MessageMode::Ephemeral, eph).await;
+    kenji
+        .say_in(room, MessageMode::Ephemeral(Lifetime::DEFAULT), eph)
+        .await;
     kenji.say_in(room, MessageMode::Permanent, perm).await;
     assert_eq!(lina.message_in(room, eph).await.author, kenji.me());
     assert_eq!(lina.message_in(room, perm).await.author, kenji.me());
@@ -443,7 +445,8 @@ async fn create_invite_talk_restart() {
     lina.linked(room, &[me_kenji]).await;
     kenji.linked(room, &[me_lina]).await;
     let after = "after-the-restart-4417";
-    lina.say_in(room, MessageMode::Ephemeral, after).await;
+    lina.say_in(room, MessageMode::Ephemeral(Lifetime::DEFAULT), after)
+        .await;
     kenji.message_in(room, after).await;
     let shown = lina
         .within(s(5), |e| match e {
@@ -1041,7 +1044,8 @@ async fn room_commands_are_checked() {
     })
     .await;
     assert_eq!(lina.error().await, UserError::EphemeralOnly);
-    lina.say_in(room, MessageMode::Ephemeral, "fleeting").await;
+    lina.say_in(room, MessageMode::Ephemeral(Lifetime::DEFAULT), "fleeting")
+        .await;
     kenji.message_in(room, "fleeting").await;
     drop(noor);
 }
@@ -1670,7 +1674,7 @@ async fn three_runtimes_in_a_room_over_real_tor() {
     // send to each reception is one hop over Tor (the hop of the mesh bench).
     let modes = [
         MessageMode::Permanent,
-        MessageMode::Ephemeral,
+        MessageMode::Ephemeral(Lifetime::DEFAULT),
         MessageMode::Permanent,
     ];
     let mut nodes = [kenji, lina, noor];

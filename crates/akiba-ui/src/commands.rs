@@ -3,7 +3,10 @@
 
 use std::fmt;
 
-use akiba_proto::message::MessageMode;
+use akiba_proto::message::{Lifetime, MessageMode};
+
+/// What `/eph` takes after it.
+pub const LIFETIME_HINT: &str = "Use 1h, 4h, 8h, 12h or 24h";
 
 #[derive(Clone, PartialEq, Eq)]
 pub enum ParsedInput {
@@ -16,7 +19,10 @@ pub enum ParsedInput {
         text: String,
     },
     Nick(String),
+    /// `/eph 4h`, `/eph` alone for 12 h, or `/perm`.
     SetMode(MessageMode),
+    /// Typed wrong: what to write instead.
+    Wrong(&'static str),
     /// `/clear`: asks whether to erase the conversation.
     Clear,
     /// `/create -private #x`; without `-private`, a public room, which comes later.
@@ -34,6 +40,8 @@ pub enum ParsedInput {
     Ban(String),
     Unban(String),
     Owner(String),
+    /// `/mute sam`: for 12 h.
+    Mute(String),
     /// Empty: no topic any more.
     Topic(String),
     /// A command of the public rooms or of `/ignore`, still to come.
@@ -50,6 +58,7 @@ impl fmt::Debug for ParsedInput {
             ParsedInput::Msg { text, .. } => write!(f, "Msg(.., {} bytes)", text.len()),
             ParsedInput::Nick(_) => f.write_str("Nick(..)"),
             ParsedInput::SetMode(mode) => write!(f, "SetMode({mode:?})"),
+            ParsedInput::Wrong(hint) => write!(f, "Wrong({hint:?})"),
             ParsedInput::Clear => f.write_str("Clear"),
             ParsedInput::Create { private, .. } => write!(f, "Create {{ private: {private}, .. }}"),
             ParsedInput::Part => f.write_str("Part"),
@@ -62,6 +71,7 @@ impl fmt::Debug for ParsedInput {
             ParsedInput::Ban(_) => f.write_str("Ban(..)"),
             ParsedInput::Unban(_) => f.write_str("Unban(..)"),
             ParsedInput::Owner(_) => f.write_str("Owner(..)"),
+            ParsedInput::Mute(_) => f.write_str("Mute(..)"),
             ParsedInput::Topic(_) => f.write_str("Topic(..)"),
             ParsedInput::NotAvailableYet(name) => write!(f, "NotAvailableYet({name})"),
             ParsedInput::Unknown(_) => f.write_str("Unknown(..)"),
@@ -86,7 +96,11 @@ pub fn parse(input: &str) -> ParsedInput {
             }
         }
         "/nick" => ParsedInput::Nick(rest),
-        "/eph" => ParsedInput::SetMode(MessageMode::Ephemeral),
+        "/eph" if rest.is_empty() => ParsedInput::SetMode(MessageMode::default()),
+        "/eph" => match Lifetime::parse(&rest.to_ascii_lowercase()) {
+            Some(lifetime) => ParsedInput::SetMode(MessageMode::Ephemeral(lifetime)),
+            None => ParsedInput::Wrong(LIFETIME_HINT),
+        },
         "/perm" => ParsedInput::SetMode(MessageMode::Permanent),
         "/clear" => ParsedInput::Clear,
         "/create" => {
@@ -110,6 +124,7 @@ pub fn parse(input: &str) -> ParsedInput {
         "/ban" => ParsedInput::Ban(rest),
         "/unban" => ParsedInput::Unban(rest),
         "/owner" => ParsedInput::Owner(rest),
+        "/mute" => ParsedInput::Mute(rest),
         "/topic" => ParsedInput::Topic(rest),
         later @ ("/list" | "/join" | "/ignore" | "/unignore") => {
             ParsedInput::NotAvailableYet(later.to_owned())
@@ -176,6 +191,9 @@ mod tests {
             ("/topic spike results", Topic("spike results".into())),
             ("/topic", Topic("".into())),
             ("/owner lina", Owner("lina".into())),
+            ("/mute sam", Mute("sam".into())),
+            ("/MUTE sam#a3f9", Mute("sam#a3f9".into())),
+            ("/mute", Mute("".into())),
             ("/clear", Clear),
             ("/list", NotAvailableYet("/list".into())),
             ("/join #x", NotAvailableYet("/join".into())),
@@ -187,10 +205,39 @@ mod tests {
     }
 
     #[test]
+    fn eph_with_a_lifetime_parses() {
+        let ephemeral = |lifetime| ParsedInput::SetMode(MessageMode::Ephemeral(lifetime));
+        for (input, parsed) in [
+            ("/eph", ephemeral(Lifetime::H12)),
+            ("/eph 1h", ephemeral(Lifetime::H1)),
+            ("/eph 4h", ephemeral(Lifetime::H4)),
+            ("/eph  8H ", ephemeral(Lifetime::H8)),
+            ("/eph 12h", ephemeral(Lifetime::H12)),
+            ("/EPH 24h", ephemeral(Lifetime::H24)),
+            ("/perm", ParsedInput::SetMode(MessageMode::Permanent)),
+        ] {
+            assert_eq!(parse(input), parsed, "{input:?}");
+        }
+        for input in [
+            "/eph 3h",
+            "/eph 4",
+            "/eph 4 h",
+            "/eph 48h",
+            "/eph -1h",
+            "/eph 4h now",
+        ] {
+            assert_eq!(parse(input), ParsedInput::Wrong(LIFETIME_HINT), "{input:?}");
+        }
+        assert_eq!(LIFETIME_HINT, "Use 1h, 4h, 8h, 12h or 24h");
+    }
+
+    #[test]
     fn what_is_typed_stays_out_of_debug() {
         let shown = format!("{:?}", parse("/topic secret plans"));
         assert!(!shown.contains("secret"), "{shown}");
         let shown = format!("{:?}", parse("/kick secretnick"));
+        assert!(!shown.contains("secretnick"), "{shown}");
+        let shown = format!("{:?}", parse("/mute secretnick"));
         assert!(!shown.contains("secretnick"), "{shown}");
     }
 }

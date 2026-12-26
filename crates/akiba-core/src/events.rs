@@ -77,10 +77,19 @@ pub enum Command {
     CancelJoin,
     ConfirmCode(ExchangeId),
     RejectCode(ExchangeId),
+    /// `mode`, its lifetime brought down to the room's longest; refused if a
+    /// room takes ephemeral messages only and `mode` is permanent.
     Send {
         to: Target,
         mode: MessageMode,
         body: Body,
+    },
+    /// The mode chosen in a conversation (the room of a contact's messages, or a
+    /// room), kept with the profile until changed. Told back by [`Event::Mode`]
+    /// at each start; the interface keeps it meanwhile and sends with it.
+    SetMode {
+        conversation: RoomId,
+        mode: MessageMode,
     },
     /// A new private room, with this profile as its owner, alone in it.
     CreateRoom(RoomName),
@@ -98,6 +107,12 @@ pub enum Command {
     ChangeRoom {
         room: RoomId,
         op: RoomOp,
+    },
+    /// Mutes a member of the room for 12 h from now, as the owner or a
+    /// moderator: its messages are neither shown nor relayed meanwhile.
+    Mute {
+        room: RoomId,
+        who: PublicIdentity,
     },
     /// Asks to leave; another member commits it.
     LeaveRoom(RoomId),
@@ -176,6 +191,11 @@ pub struct RoomView {
     /// who leaves.
     pub moderators: Vec<PublicIdentity>,
     pub bans: Vec<Ban>,
+    /// It takes messages: false while it needs its owner or a moderator online
+    /// and none is ([`UserError::RoomClosed`]).
+    pub open: bool,
+    /// This member is muted here until then, if it is.
+    pub muted_until: Option<Timestamp>,
 }
 
 /// Sizes only: neither the name, the topic nor a nick.
@@ -212,7 +232,7 @@ pub enum MessageState {
     Pending,
     /// Ours, stored by the contact.
     Delivered,
-    /// Ours, not taken by the contact: it will not arrive.
+    /// Ours, not taken by the contact, or not acknowledged before it went offline.
     Refused,
     /// The contact's.
     Received,
@@ -229,6 +249,23 @@ pub struct MessageView {
     pub state: MessageState,
 }
 
+/// Why a phrase issued here was cancelled without the person asking.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CancelReason {
+    /// Too many calls were closed without a hello.
+    Contested,
+}
+
+impl fmt::Display for CancelReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            CancelReason::Contested => {
+                f.write_str("Someone else is using this passphrase. It was cancelled.")
+            }
+        }
+    }
+}
+
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug)]
 pub enum Event {
@@ -240,6 +277,11 @@ pub enum Event {
         id: InviteId,
         phrase: PhraseText,
         expires_at: Timestamp,
+    },
+    /// The phrase can no longer be used; nobody was added by it.
+    PhraseCancelled {
+        invite: InviteId,
+        reason: CancelReason,
     },
     /// Compare the code with the other person, then confirm or reject. Show the
     /// nick and the fingerprint as well.
@@ -261,6 +303,12 @@ pub enum Event {
     Nick(Nick),
     /// The whole list, at the start and after every change.
     Contacts(Vec<ContactView>),
+    /// The mode chosen in a conversation, at the start: one for each
+    /// conversation where one was chosen.
+    Mode {
+        conversation: RoomId,
+        mode: MessageMode,
+    },
     ContactOnline {
         id: PublicIdentity,
         online: bool,
@@ -269,7 +317,8 @@ pub enum Event {
     /// the start, then each new one.
     Message(MessageView),
     Delivered(MessageKey),
-    /// The contact did not take this ephemeral message: it will not arrive.
+    /// The contact did not take this message, or went offline before saying it
+    /// had it: it is not sent again.
     Refused(MessageKey),
     /// This room has older permanent messages than the ones shown.
     OlderMessages(RoomId),
@@ -288,7 +337,7 @@ pub enum Event {
         key: MessageKey,
     },
     /// No space left for permanent messages: the contact's here, or (`theirs`) the own
-    /// ones on the contact's side. They wait; ephemeral messages still pass.
+    /// ones on the contact's side. Ephemeral messages still pass.
     StorageFull {
         room: RoomId,
         theirs: bool,
@@ -350,6 +399,8 @@ pub enum UserError {
     /// The new contact gave an address or a key that belongs to this one.
     #[error("this person uses the address or key of {name}")]
     ContactConflict { name: Nick },
+    #[error("Offline: messages can't be delivered")]
+    ContactOffline,
     #[error("not one of your contacts")]
     UnknownContact,
     /// Not in this room, or not owner or moderator of it to invite.
@@ -403,6 +454,18 @@ pub enum UserError {
     OnionService,
     #[error("internal error")]
     Internal,
+    /// The room needs its owner or a moderator online, and none is: nothing
+    /// was sent.
+    #[error("Closed: no owner or moderator online")]
+    RoomClosed,
+    /// Muted in this room by its owner or a moderator: nothing was sent. The
+    /// interface says until when, by its own clock.
+    #[error("You are muted in this room")]
+    Muted { until: Timestamp },
+    /// The member to mute is muted until later than the new mute would last:
+    /// a mute is never shortened.
+    #[error("Already muted for longer")]
+    AlreadyMuted,
 }
 
 impl From<StoreError> for UserError {
@@ -538,6 +601,8 @@ impl From<RoomError> for UserError {
             RoomError::Mls(MlsError::Refused(Refusal::Op(e))) => e.into(),
             RoomError::Mls(e) => e.into(),
             RoomError::Store(e) => e.into(),
+            RoomError::RoomClosed => UserError::RoomClosed,
+            RoomError::Muted { until } => UserError::Muted { until },
             RoomError::Unstaged | RoomError::TooFast | RoomError::Broken | RoomError::Chain(_) => {
                 UserError::Internal
             }

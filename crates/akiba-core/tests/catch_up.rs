@@ -19,7 +19,9 @@ use akiba_mls::branch::Chain;
 use akiba_mls::room::RoomGroup;
 use akiba_proto::deletion::SignedDeletion;
 use akiba_proto::identity::{Identity, Nick, PublicIdentity};
-use akiba_proto::message::{Body, MessageKey, MessageMode, RoomId, SignedMessage, Timestamp};
+use akiba_proto::message::{
+    Body, Lifetime, MessageKey, MessageMode, RoomId, SignedMessage, Timestamp,
+};
 use akiba_proto::room::{RoomName, RoomOp};
 use akiba_proto::room_link::{
     Bucket, BucketSum, Held, KeyEntry, MAX_BATCH, Parts, RoomBody, RoomDigest, RoomItem,
@@ -571,7 +573,11 @@ fn equal_rooms_exchange_only_the_digest() {
     let (kenji, lina, noor) = (0, 1, 2);
     for n in 0..3 {
         bench.say(kenji, MessageMode::Permanent, &format!("kenji {n}"));
-        bench.say(lina, MessageMode::Ephemeral, &format!("lina {n}"));
+        bench.say(
+            lina,
+            MessageMode::Ephemeral(Lifetime::DEFAULT),
+            &format!("lina {n}"),
+        );
         bench.say(noor, MessageMode::Permanent, &format!("noor {n}"));
         bench.pass(secs(5));
     }
@@ -598,10 +604,18 @@ fn a_member_absent_10_hours_gets_live_ephemerals_and_missed_permanents() {
     let mut bench = Bench::with(&["lina", "noor"]);
     let (kenji, lina, noor) = (0, 1, 2);
     bench.isolate(lina);
-    let gone = bench.say(kenji, MessageMode::Ephemeral, "gone by then");
+    let gone = bench.say(
+        kenji,
+        MessageMode::Ephemeral(Lifetime::DEFAULT),
+        "gone by then",
+    );
     bench.settle();
     bench.pass(Duration::from_secs(3 * 3600));
-    let live = bench.say(kenji, MessageMode::Ephemeral, "still alive");
+    let live = bench.say(
+        kenji,
+        MessageMode::Ephemeral(Lifetime::DEFAULT),
+        "still alive",
+    );
     let kept: Vec<_> = (0..3)
         .map(|n| bench.say(noor, MessageMode::Permanent, &format!("missed {n}")))
         .collect();
@@ -631,12 +645,93 @@ fn a_member_absent_10_hours_gets_live_ephemerals_and_missed_permanents() {
 }
 
 #[test]
+fn catch_up_serves_ephemerals_up_to_24h() {
+    let mut bench = Bench::with(&["lina", "noor"]);
+    let (kenji, lina, noor) = (0, 1, 2);
+    bench.isolate(lina);
+    let day = bench.say(kenji, MessageMode::Ephemeral(Lifetime::H24), "all day");
+    let half = bench.say(noor, MessageMode::Ephemeral(Lifetime::H12), "half a day");
+    let hour = bench.say(noor, MessageMode::Ephemeral(Lifetime::H1), "an hour");
+    bench.settle();
+    for _ in 0..20 {
+        bench.pass(Duration::from_secs(3600));
+    }
+    let late = bench.say(noor, MessageMode::Ephemeral(Lifetime::H4), "late");
+    bench.settle();
+    let start = bench.sent.len();
+    bench.link(lina, kenji);
+    bench.link(lina, noor);
+    bench.settle();
+
+    // 20 h old: past the 12 h of before, within its own day.
+    assert!(bench.ephemeral_has(lina, &day));
+    assert!(bench.ephemeral_has(lina, &late));
+    assert!(!bench.ephemeral_has(lina, &half));
+    assert!(!bench.ephemeral_has(lina, &hour));
+    let heard = bench.heard(lina);
+    assert!(heard.contains(&"all day".to_owned()));
+    assert!(!heard.contains(&"half a day".to_owned()));
+    assert!(!heard.contains(&"an hour".to_owned()));
+    let served = bench
+        .catch_up_since(start)
+        .iter()
+        .any(|(_, to, body)| *to == lina && matches!(body, RoomBody::Items(i) if !i.is_empty()));
+    assert!(served, "by catch-up, not from an outbox");
+    // It ends with its day, everywhere.
+    for _ in 0..4 {
+        bench.pass(Duration::from_secs(3600));
+    }
+    for i in [kenji, lina, noor] {
+        assert!(!bench.ephemeral_has(i, &day), "{i}");
+    }
+}
+
+/// The same message served by catch-up with another lifetime: its signature
+/// breaks, the link is cut, and the real one, served by another, is taken.
+#[test]
+fn a_lifetime_changed_in_catch_up_is_refused_and_the_real_one_passes() {
+    let mut bench = Bench::with(&["lina", "sam"]);
+    let (kenji, lina, sam) = (0, 1, 2);
+    let mika = bench.add_raw(kenji, "mika");
+    bench.isolate(sam);
+    let key = bench.say(kenji, MessageMode::Ephemeral(Lifetime::H1), "for an hour");
+    bench.settle();
+    let real = bench.nodes[lina].ephemeral.get(&key).unwrap().clone();
+    let mut longer = real.clone();
+    longer.message.mode = MessageMode::Ephemeral(Lifetime::H24);
+    let entries = vec![KeyEntry {
+        key,
+        at: real.message.sent_at,
+        held: Held::Ephemeral,
+    }];
+    let bucket = Bucket::of(real.message.mode, real.message.sent_at);
+    bench.link(sam, mika);
+    let asked = bench.serve_forged(mika, sam, bucket, entries, vec![RoomItem::Message(longer)]);
+    assert!(asked);
+    assert_eq!(bench.hung_up(sam, mika), Some(CloseReason::Protocol));
+    assert!(!bench.ephemeral_has(sam, &key));
+
+    bench.link(sam, lina);
+    bench.settle();
+    assert!(bench.ephemeral_has(sam, &key));
+    assert_eq!(bench.nodes[sam].ephemeral.get(&key), Some(&real));
+    assert_eq!(
+        bench.nodes[sam].ephemeral.remaining(&key),
+        bench.nodes[lina].ephemeral.remaining(&key)
+    );
+}
+
+#[test]
 fn without_history_a_newcomer_gets_nothing_older_even_from_a_modified_member() {
     let mut bench = Bench::with(&["lina"]);
     let (kenji, lina) = (0, 1);
     let mallory = bench.add_raw(kenji, "mallory");
     let old_permanent = bench.say(lina, MessageMode::Permanent, "old permanent");
-    let old_ephemeral = bench.say(lina, MessageMode::Ephemeral, "old ephemeral");
+    let old_ephemeral = bench.say(
+        lina,
+        MessageMode::Ephemeral(Lifetime::DEFAULT),
+        "old ephemeral",
+    );
     bench.settle();
     bench.pass(minutes(2));
     let sam = bench.add(kenji, "sam");
@@ -691,7 +786,11 @@ fn with_history_a_newcomer_gets_the_permanent_log_from_anyone() {
     let old: Vec<_> = (0..5)
         .map(|n| bench.say(lina, MessageMode::Permanent, &format!("old {n}")))
         .collect();
-    let ephemeral = bench.say(lina, MessageMode::Ephemeral, "old ephemeral");
+    let ephemeral = bench.say(
+        lina,
+        MessageMode::Ephemeral(Lifetime::DEFAULT),
+        "old ephemeral",
+    );
     bench.settle();
     // The author is away when the newcomer comes.
     bench.isolate(lina);
@@ -846,7 +945,11 @@ fn ephemeral_only_refuses_new_permanents_and_keeps_old_ones() {
         let sent = bench.try_call(i, |hub, env| hub.send(env, MessageMode::Permanent, body));
         assert!(matches!(sent, Err(RoomError::EphemeralOnly)));
     }
-    bench.say(lina, MessageMode::Ephemeral, "still possible");
+    bench.say(
+        lina,
+        MessageMode::Ephemeral(Lifetime::DEFAULT),
+        "still possible",
+    );
     bench.settle();
     assert!(bench.heard(kenji).contains(&"still possible".to_owned()));
 
@@ -1013,12 +1116,15 @@ fn what_a_banned_person_writes_is_never_taken() {
     bench.settle();
 
     // sam writes on, and a member on sam's side serves it.
-    for mode in [MessageMode::Permanent, MessageMode::Ephemeral] {
+    for mode in [
+        MessageMode::Permanent,
+        MessageMode::Ephemeral(Lifetime::DEFAULT),
+    ] {
         let after = bench.sign(sam, mode, "after the ban");
         let at = after.message.sent_at;
         let held = match mode {
             MessageMode::Permanent => Held::Permanent,
-            MessageMode::Ephemeral => Held::Ephemeral,
+            MessageMode::Ephemeral(_) => Held::Ephemeral,
         };
         let entry = KeyEntry {
             key: after.key(),
@@ -1045,7 +1151,11 @@ fn an_erased_room_does_not_fill_again() {
     let old: Vec<_> = (0..3)
         .map(|n| bench.say(kenji, MessageMode::Permanent, &format!("old {n}")))
         .collect();
-    let old_ephemeral = bench.say(kenji, MessageMode::Ephemeral, "old ephemeral");
+    let old_ephemeral = bench.say(
+        kenji,
+        MessageMode::Ephemeral(Lifetime::DEFAULT),
+        "old ephemeral",
+    );
     bench.settle();
     assert!(old.iter().all(|k| bench.logged(lina, k)));
 
@@ -1084,7 +1194,11 @@ fn a_wrong_clock_is_reported_and_does_not_open_the_past() {
     bench.skew(noor, 10 * MINUTE_MS);
     // Half an hour before sam comes, by the right clock.
     let before = bench.say(lina, MessageMode::Permanent, "before, permanent");
-    let before_ephemeral = bench.say(lina, MessageMode::Ephemeral, "before, ephemeral");
+    let before_ephemeral = bench.say(
+        lina,
+        MessageMode::Ephemeral(Lifetime::DEFAULT),
+        "before, ephemeral",
+    );
     bench.settle();
     bench.pass(minutes(30));
 
@@ -1106,7 +1220,11 @@ fn a_wrong_clock_is_reported_and_does_not_open_the_past() {
     assert!(bench.heard(sam).is_empty(), "the past is not shown");
 
     // A clock ten minutes ahead: its ephemeral messages are refused, and said so.
-    bench.say(noor, MessageMode::Ephemeral, "from ahead");
+    bench.say(
+        noor,
+        MessageMode::Ephemeral(Lifetime::DEFAULT),
+        "from ahead",
+    );
     bench.settle();
     for i in [lina, sam] {
         assert!(!bench.heard(i).contains(&"from ahead".to_owned()));
@@ -1213,7 +1331,11 @@ fn written_while_away(bench: &mut Bench, sam: usize) -> (MessageKey, MessageKey)
     let lina = 1;
     bench.isolate(sam);
     let permanent = bench.say(lina, MessageMode::Permanent, "after you came");
-    let ephemeral = bench.say(lina, MessageMode::Ephemeral, "still after");
+    let ephemeral = bench.say(
+        lina,
+        MessageMode::Ephemeral(Lifetime::DEFAULT),
+        "still after",
+    );
     bench.settle();
     bench.link(sam, lina);
     bench.link(sam, 0);

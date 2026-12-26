@@ -872,9 +872,122 @@ fn room_types_never_print_names_or_addresses() {
             who: orin,
             nick: nick("orin"),
         }],
+        open: true,
+        muted_until: None,
     };
     let printed = format!("{view:?}");
     for secret in ["tea", "tides", "kenji", "orin"] {
         assert!(!printed.contains(secret), "{secret} in {printed}");
     }
+}
+
+#[test]
+fn a_room_is_open_as_its_kind_and_the_presences_say() {
+    use akiba_core::rooms::{RoomKind, is_open};
+    use akiba_proto::room::RoomState;
+    let kenji = Identity::from_secret_bytes(&[1; 32]).public();
+    let plain = RoomState::create(RoomName::parse("#tea").unwrap(), kenji, T0);
+    let required = plain
+        .apply(kenji, &RoomOp::ModeratorRequired(true))
+        .unwrap();
+    let now = after(DAY);
+    let minute = 60_000;
+    let seen = |ago: u64| Some(Timestamp(now.0 - ago));
+    for state in [&plain, &required] {
+        for kind in [RoomKind::Public, RoomKind::Listed] {
+            // Always a presence of the owner or a moderator: 3 min at most.
+            assert!(!is_open(state, kind, None, now), "{kind:?}");
+            assert!(is_open(state, kind, seen(0), now), "{kind:?}");
+            assert!(is_open(state, kind, seen(3 * minute - 1), now), "{kind:?}");
+            assert!(!is_open(state, kind, seen(3 * minute), now), "{kind:?}");
+            assert!(!is_open(state, kind, seen(DAY), now), "{kind:?}");
+            // Dated ahead by more than the clocks may differ: not counted.
+            let ahead = |ms: u64| Some(Timestamp(now.0 + ms));
+            assert!(is_open(state, kind, ahead(5 * minute), now), "{kind:?}");
+            assert!(
+                !is_open(state, kind, ahead(5 * minute + 1), now),
+                "{kind:?}"
+            );
+        }
+    }
+    // Unlisted: only with "Moderator required".
+    for last in [None, seen(DAY)] {
+        assert!(is_open(&plain, RoomKind::Unlisted, last, now));
+        assert!(!is_open(&required, RoomKind::Unlisted, last, now));
+    }
+    assert!(is_open(&required, RoomKind::Unlisted, seen(minute), now));
+    assert!(!is_open(
+        &required,
+        RoomKind::Unlisted,
+        seen(3 * minute),
+        now
+    ));
+}
+
+#[test]
+fn a_mute_holds_12_h_from_its_date_by_this_clock() {
+    use akiba_core::rooms::{muted_until, silenced};
+    use akiba_proto::room::{RoomState, mute_until};
+    let kenji = Identity::from_secret_bytes(&[1; 32]).public();
+    let mika = Identity::from_secret_bytes(&[7; 32]).public();
+    let tao = Identity::from_secret_bytes(&[8; 32]).public();
+    let mut state = RoomState::create(RoomName::parse("#tea").unwrap(), kenji, T0);
+    for who in [mika, tao] {
+        let add = RoomOp::Add {
+            who,
+            at: T0,
+            by_phrase: false,
+        };
+        state = state.apply(kenji, &add).unwrap();
+    }
+    let made = after(DAY);
+    let end = mute_until(made);
+    let muted = state
+        .apply(
+            kenji,
+            &RoomOp::Mute {
+                who: mika,
+                until: end,
+            },
+        )
+        .unwrap();
+    let hour = 3_600_000;
+    assert_eq!(muted_until(&muted, &mika, made), Some(end));
+    assert_eq!(muted_until(&muted, &mika, Timestamp(end.0 - 1)), Some(end));
+    assert_eq!(muted_until(&muted, &mika, end), None);
+    assert_eq!(muted_until(&muted, &tao, made), None);
+    assert_eq!(muted_until(&state, &mika, made), None);
+    // Written during the mute: never taken, even later; before or after it is.
+    assert!(silenced(&muted, &mika, made, made));
+    assert!(silenced(
+        &muted,
+        &mika,
+        Timestamp(made.0 + hour),
+        after(3 * DAY)
+    ));
+    assert!(!silenced(
+        &muted,
+        &mika,
+        Timestamp(made.0 - 1),
+        after(3 * DAY)
+    ));
+    assert!(!silenced(&muted, &mika, end, end));
+    // Coming while it holds: not taken, whatever its date says.
+    assert!(silenced(&muted, &mika, Timestamp(made.0 - DAY), made));
+    assert!(!silenced(&muted, &tao, made, made));
+    // A mute dated further ahead than the clocks differ counts for nothing.
+    let far = mute_until(after(30 * DAY));
+    let bogus = state
+        .apply(
+            kenji,
+            &RoomOp::Mute {
+                who: mika,
+                until: far,
+            },
+        )
+        .unwrap();
+    assert_eq!(muted_until(&bogus, &mika, made), None);
+    assert!(!silenced(&bogus, &mika, made, made));
+    let soon = Timestamp(after(30 * DAY).0 - 5 * 60_000);
+    assert_eq!(muted_until(&bogus, &mika, soon), Some(far));
 }

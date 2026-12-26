@@ -4,7 +4,9 @@
 
 use std::time::Duration;
 
-use akiba_core::events::{Command, ExchangeId, ExchangeOutcome, PhraseText, UserError};
+use akiba_core::events::{
+    CancelReason, Command, ExchangeId, ExchangeOutcome, PhraseText, UserError,
+};
 use akiba_core::handshake::InviteId;
 use akiba_core::phrase::{PHRASE_TTL, VerificationCode};
 use akiba_proto::identity::{Nick, PublicIdentity};
@@ -145,6 +147,13 @@ impl PhrasePanel {
             left: PHRASE_TTL,
         });
         None
+    }
+
+    /// The core gave up the phrase on screen: its words are not shown any longer.
+    pub fn cancelled(&mut self, invite: InviteId, reason: CancelReason) {
+        if matches!(&self.step, Step::Issued(issued) if issued.id == invite) {
+            self.step = Step::Failed(reason.to_string());
+        }
     }
 
     /// Counts down. Once the first of the two ends has passed, the phrase is given up.

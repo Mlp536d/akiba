@@ -41,12 +41,18 @@ export global RoomPanelView {
     in property <bool> settings-open;
     in property <bool> ephemeral-only;
     in property <bool> history;
+    in property <bool> moderator-required;
     in property <string> topic;
     in property <[string]> bans;
     callback open-settings();
     callback close-settings();
     callback toggle-ephemeral();
     callback toggle-history();
+    callback toggle-moderator-required();
+    // The longest an ephemeral message lives in the room: "24 h".
+    in property <string> max-lifetime;
+    // 0 for 1 h, up to 4 for 24 h.
+    callback set-max-lifetime(int);
     // False: refused, with a notice.
     callback save-topic(string) -> bool;
     callback unban(int);
@@ -179,9 +185,10 @@ component Setting inherits VerticalLayout {
     }
 }
 
-// "Room settings": its two settings, its topic, the people banned from it.
+// "Room settings": its three settings, its topic, the people banned from it.
 export component RoomSettingsPanel inherits VerticalLayout {
-    spacing: 8px;
+    // Tight enough for all of it to fit a 640 x 480 window.
+    spacing: 6px;
     alignment: start;
 
     anchor := FocusScope {
@@ -210,6 +217,42 @@ export component RoomSettingsPanel inherits VerticalLayout {
         changeable: RoomPanelView.owner;
         about: "On, a new member also sees the messages written before. Off, a new member only sees what is written after they join.";
         toggled => { RoomPanelView.toggle-history(); }
+    }
+    Setting {
+        name: "Moderator required";
+        on: RoomPanelView.moderator-required;
+        changeable: RoomPanelView.owner;
+        about: "On, members write only while you or a moderator is online.";
+        toggled => { RoomPanelView.toggle-moderator-required(); }
+    }
+    VerticalLayout {
+        spacing: 2px;
+        if RoomPanelView.owner: HorizontalLayout {
+            alignment: start;
+            spacing: 4px;
+            Text {
+                text: "Longest lifetime:";
+                color: Theme.fg;
+                vertical-alignment: center;
+            }
+            for hours[i] in ["1 h", "4 h", "8 h", "12 h", "24 h"]: Btn {
+                text: hours;
+                label: "Longest lifetime " + hours;
+                accessible-description: hours == RoomPanelView.max-lifetime ? "Chosen" : "";
+                framed: true;
+                strong: hours == RoomPanelView.max-lifetime;
+                pad-y: 3px;
+                clicked => { RoomPanelView.set-max-lifetime(i); }
+            }
+        }
+        if !RoomPanelView.owner: Text {
+            text: "Longest lifetime: " + RoomPanelView.max-lifetime;
+            color: Theme.fg;
+        }
+        Paragraph {
+            text: "An ephemeral message lives here " + RoomPanelView.max-lifetime + " at most, whatever its author chose.";
+            font-size: 12px;
+        }
     }
     Separator { }
     if RoomPanelView.staff: HorizontalLayout {

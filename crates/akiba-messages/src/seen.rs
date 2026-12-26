@@ -2,15 +2,16 @@
 //! so a purged ephemeral message cannot be replayed as new.
 
 use crate::clock::Clock;
-use crate::ephemeral::{EPHEMERAL_TTL, MAX_FUTURE_SKEW};
+use crate::ephemeral::{MAX_FUTURE_SKEW, MAX_LIFETIME};
 use akiba_proto::message::MessageKey;
 use std::collections::HashMap;
 use std::time::Duration;
 
 /// How long a key is remembered: an accepted message is at most `MAX_FUTURE_SKEW`
-/// ahead of the local clock and stays acceptable `EPHEMERAL_TTL` after its date.
+/// ahead of the local clock and stays acceptable at most `MAX_LIFETIME` after its
+/// date.
 pub const SEEN_RETENTION: Duration =
-    Duration::from_secs(EPHEMERAL_TTL.as_secs() + MAX_FUTURE_SKEW.as_secs());
+    Duration::from_secs(MAX_LIFETIME.as_secs() + MAX_FUTURE_SKEW.as_secs());
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SeenOutcome {

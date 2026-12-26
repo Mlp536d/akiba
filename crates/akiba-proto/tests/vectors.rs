@@ -2,7 +2,8 @@
 
 use akiba_proto::identity::Identity;
 use akiba_proto::message::{
-    AuthoredMessage, Body, MessageError, MessageId, MessageMode, RoomId, SignedMessage, Timestamp,
+    AuthoredMessage, Body, Lifetime, MessageError, MessageId, MessageMode, RoomId, SignedMessage,
+    Timestamp,
 };
 use akiba_proto::wire;
 use sha2::{Digest, Sha256};
@@ -15,6 +16,9 @@ const EXPECTED_SIGNATURE: &str = "ec48c05ecc5c2aedc787fe80b0c5c19db4e407f2ec3736
 
 /// The same message in version 2, frozen at first run too.
 const EXPECTED_SIGNATURE_V2: &str = "ad36032068c8303320a1986348844764d44a39832b7dc69526b596a804269cb021cf02435d7764b7153630c65fcafdfdf9a4f5b341d750b760c67b70891d8d0b";
+
+/// And in version 4, with its lifetime, frozen at first run too.
+const EXPECTED_SIGNATURE_V4: &str = "00d74850c348be1676bf0f36c38dab28314956ff459c69bad24d083df56b3faec6a0ebc6c9da7f382a3ee109f6f28009839c453691583ac5546699e861de7006";
 
 /// And in version 3, frozen at first run too.
 const EXPECTED_SIGNATURE_V3: &str = "e4a02342ab9431d80c9b1e6affe6295dbeff757d0ed2aeef78eb97ac06519e55955d3cb85112c317101de933f566ff6b4bc330bb3962b68293d9d7064efbb907";
@@ -30,7 +34,7 @@ fn vector_message_of(version: u16) -> AuthoredMessage {
         id: MessageId([3u8; 16]),
         author: Identity::from_secret_bytes(&SECRET).public(),
         sent_at: Timestamp(SENT_AT),
-        mode: MessageMode::Ephemeral,
+        mode: MessageMode::Ephemeral(Lifetime::DEFAULT),
         body: Body::Text("hello".into()),
     }
 }
@@ -203,4 +207,55 @@ fn version_3_vector_is_stable() {
     };
     assert_eq!(signed.verify(), Ok(()));
     assert_eq!(wire::decode(&wire::encode(&signed)).unwrap(), signed);
+}
+
+/// Version 4 signs the lifetime after the mode: `0x00` (ephemeral), then its
+/// tag (H1 = 0 to H24 = 4). Permanent stays `0x01` alone.
+#[test]
+fn version_4_vector_is_stable() {
+    let mut m = vector_message_of(4);
+    let mut expected = vec![0x04];
+    expected.extend([0x09; 32]);
+    expected.extend([0x03; 16]);
+    expected.extend(m.author.to_bytes());
+    expected.extend(varint(SENT_AT));
+    expected.extend([0x00, 0x03]);
+    let body: Vec<u8> = [&[0x00, 0x05][..], b"hello"].concat();
+    expected.extend(Sha256::digest(&body));
+    assert_eq!(hex(&m.signing_bytes()), hex(&expected));
+    let signature = Identity::from_secret_bytes(&SECRET).sign(b"akiba/msg/v1", &expected);
+    assert_eq!(hex(&signature), EXPECTED_SIGNATURE_V4);
+    let signed = SignedMessage {
+        message: m.clone(),
+        signature,
+    };
+    assert_eq!(signed.verify(), Ok(()));
+    assert_eq!(wire::decode(&wire::encode(&signed)).unwrap(), signed);
+
+    let at = expected.len() - 33;
+    for (lifetime, tag) in [
+        (Lifetime::H1, 0u8),
+        (Lifetime::H4, 1),
+        (Lifetime::H8, 2),
+        (Lifetime::H12, 3),
+        (Lifetime::H24, 4),
+    ] {
+        m.mode = MessageMode::Ephemeral(lifetime);
+        assert_eq!(m.signing_bytes()[at], tag, "{lifetime:?}");
+    }
+    m.mode = MessageMode::Permanent;
+    assert_eq!(m.signing_bytes()[at - 1..at + 1], [0x01, expected[at + 1]]);
+}
+
+/// The vector of version 3 still verifies with this build, and reads as 12 h.
+#[test]
+fn version_3_vector_reads_as_twelve_hours() {
+    let signed = SignedMessage {
+        message: vector_message_of(3),
+        signature: unhex(EXPECTED_SIGNATURE_V3),
+    };
+    let read = wire::decode(&wire::encode(&signed)).unwrap();
+    assert_eq!(read.message.mode, MessageMode::Ephemeral(Lifetime::H12));
+    assert_eq!(read.verify(), Ok(()));
+    assert_eq!(read.expires_at(), Some(Timestamp(SENT_AT + 12 * 3_600_000)));
 }

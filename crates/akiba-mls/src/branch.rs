@@ -37,7 +37,7 @@
 //! ([`crate::room::RoomGroup::rejoin`], into the state replayed) and
 //! [`Chain::adopt`] the winning branch.
 
-use akiba_proto::chain::{CommitCert, JOIN_CERTS, JoinInfo, state_digest};
+use akiba_proto::chain::{CommitCert, JOIN_CERTS, JoinInfo};
 use akiba_proto::message::RoomId;
 use akiba_proto::room::{Authority, Rank, RoomOp, RoomState};
 
@@ -310,7 +310,7 @@ impl Chain {
         if self
             .certs
             .last()
-            .is_some_and(|last| last.state != state_digest(state))
+            .is_some_and(|last| !last.names_state(state))
         {
             return Err(ChainError::BadState);
         }
@@ -434,7 +434,7 @@ impl Chain {
     fn state_at_fork(&self, fork: u64) -> Option<&RoomState> {
         let state = self.state_at(fork)?;
         let named = match fork.checked_sub(1).and_then(|e| self.at(e)) {
-            Some(before) => before.state == state_digest(state),
+            Some(before) => before.names_state(state),
             None => self.states.iter().any(|(e, _)| *e == fork),
         };
         named.then_some(state)
@@ -492,7 +492,7 @@ fn replay<'a>(
     if cert.rank != rank {
         return Err(ChainError::BadBranch);
     }
-    if cert.state == state_digest(state) {
+    if cert.names_state(state) {
         return if cert.leave.is_none() {
             Ok(None)
         } else {
@@ -520,7 +520,7 @@ fn replay<'a>(
     let expected = state
         .apply(record.author, &record.op)
         .map_err(|_| ChainError::BadBranch)?;
-    if expected != *next || state_digest(next) != cert.state {
+    if expected != *next || !cert.names_state(next) {
         return Err(ChainError::BadBranch);
     }
     Ok(Some(expected))

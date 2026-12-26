@@ -13,7 +13,8 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::chain::{CommitCert, LeaveNote};
 use crate::deletion::SignedDeletion;
 use crate::identity::PublicIdentity;
-use crate::message::{MessageKey, MessageMode, SignedMessage, Timestamp, sig_bytes};
+use crate::message::{Lifetime, MessageKey, MessageMode, SignedMessage, Timestamp, sig_bytes};
+use crate::presence::SignedPresence;
 use crate::room::RoomState;
 use crate::wire::{WireError, peek_version};
 use crate::{PROTOCOL_VERSION, SESSION_VERSIONS};
@@ -75,15 +76,16 @@ impl Bucket {
     /// The period of a message of `mode` dated `at`.
     pub fn of(mode: MessageMode, at: Timestamp) -> Bucket {
         match mode {
-            MessageMode::Ephemeral => Bucket::Hour(at.0 / HOUR_MS),
+            MessageMode::Ephemeral(_) => Bucket::Hour(at.0 / HOUR_MS),
             MessageMode::Permanent => Bucket::Day(at.0 / DAY_MS),
         }
     }
 
-    /// The mode of the messages counted in it.
+    /// The mode of the messages counted in it: ephemeral ones of any
+    /// lifetime are counted by the hour, so the one given here says nothing.
     pub fn mode(&self) -> MessageMode {
         match self {
-            Bucket::Hour(_) => MessageMode::Ephemeral,
+            Bucket::Hour(_) => MessageMode::Ephemeral(Lifetime::DEFAULT),
             Bucket::Day(_) => MessageMode::Permanent,
         }
     }
@@ -237,6 +239,10 @@ pub enum RoomBody {
     },
     /// The member called has all the links it takes: call another.
     Busy,
+    /// The owner or a moderator is online: relayed like a message, once
+    /// checked. From version 4; last, so that the tags of the others do not
+    /// move.
+    Presence(SignedPresence),
 }
 
 /// Never the content: only what kind of body, and how much.
@@ -265,6 +271,7 @@ impl fmt::Debug for RoomBody {
             RoomBody::Close => f.write_str("Close"),
             RoomBody::Part { index, total, .. } => write!(f, "Part({index} of {total})"),
             RoomBody::Busy => f.write_str("Busy"),
+            RoomBody::Presence(_) => f.write_str("Presence(..)"),
         }
     }
 }
@@ -302,7 +309,8 @@ impl RoomBody {
             | RoomBody::Ping
             | RoomBody::Pong
             | RoomBody::Close
-            | RoomBody::Busy => true,
+            | RoomBody::Busy
+            | RoomBody::Presence(_) => true,
         }
     }
 }

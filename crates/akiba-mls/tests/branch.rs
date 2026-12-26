@@ -6,6 +6,7 @@ use akiba_mls::MlsError;
 use akiba_mls::branch::{Chain, ChainError, Verdict, Winner, compare, continues};
 use akiba_mls::checks::Refusal;
 use akiba_mls::room::{LeaveRequest, OwnRoomCommit, RoomGroup, RoomOpened, context_extensions};
+use akiba_proto::PROTOCOL_VERSION;
 use akiba_proto::chain::{CertFields, CommitCert, JoinInfo, LeaveNote, state_digest};
 use akiba_proto::identity::{Identity, Nick, PublicIdentity};
 use akiba_proto::message::RoomId;
@@ -956,7 +957,7 @@ fn a_forged_branch_cannot_hand_the_room_to_a_plain_member() {
         )
     };
     // His tiny hash wins the tie against lina's renewal.
-    let says_kenji = cert(state_digest(&forged));
+    let says_kenji = cert(state_digest(PROTOCOL_VERSION, &forged));
     for i in [kenji, lina] {
         assert_eq!(
             compare(&p[i].chain, std::slice::from_ref(&says_kenji)),
@@ -980,7 +981,7 @@ fn a_forged_branch_cannot_hand_the_room_to_a_plain_member() {
             author: sam_id.public(),
             op: transfer.clone(),
         });
-        let says_sam = cert(state_digest(&his));
+        let says_sam = cert(state_digest(PROTOCOL_VERSION, &his));
         assert_eq!(
             chain.check_winner(&[says_sam], &[his]),
             Err(ChainError::BadBranch)
@@ -992,7 +993,7 @@ fn a_forged_branch_cannot_hand_the_room_to_a_plain_member() {
         );
         // He says nothing changed: the branch replays to the state of the
         // fork, and his group info, whose state differs, is refused.
-        let says_nothing = cert(state_digest(&before));
+        let says_nothing = cert(state_digest(PROTOCOL_VERSION, &before));
         let winner = chain.check_winner(&[says_nothing], &[]).unwrap();
         assert_eq!(winner.state(), &before);
         assert!(matches!(
@@ -1068,20 +1069,37 @@ fn a_departure_needs_the_leavers_note() {
     incoming.check_cert(&cert, &head).unwrap();
 }
 
-/// One side of a split room, its certs signed by hand: its chain and state.
+/// One side of a split room, its certs signed by hand: its chain and state,
+/// and the version its next certs are signed in.
 #[derive(Clone)]
 struct Side {
     chain: Chain,
     state: RoomState,
+    version: u16,
+}
+
+/// The state digest as a cert of `version` names it: versions 2 and 3 in their
+/// own layout.
+fn digest_in(version: u16, state: &RoomState) -> [u8; 32] {
+    state_digest(version, state)
 }
 
 impl Side {
     /// kenji's room: lina, noor and sam added, noor a moderator.
     fn new(c: &Cast) -> Side {
+        Side::new_in(c, PROTOCOL_VERSION)
+    }
+
+    /// The same, its certs signed in `version`.
+    fn new_in(c: &Cast, version: u16) -> Side {
         let state = RoomState::create(RoomName::parse("#den").unwrap(), c.kenji.public(), T0);
         let mut chain = Chain::new(ROOM);
         chain.set_state(&state).unwrap();
-        let mut side = Side { chain, state };
+        let mut side = Side {
+            chain,
+            state,
+            version,
+        };
         for who in [&c.lina, &c.noor, &c.sam] {
             let add = RoomOp::Add {
                 who: who.public(),
@@ -1107,7 +1125,8 @@ impl Side {
         rank: Rank,
         leave: Option<LeaveNote>,
     ) -> CommitCert {
-        CommitCert::sign(
+        CommitCert::sign_as(
+            self.version,
             by,
             CertFields {
                 room: ROOM,
@@ -1115,7 +1134,7 @@ impl Side {
                 parent: self.chain.head(),
                 hash: hash(h),
                 context: [0u8; 32],
-                state: state_digest(after),
+                state: digest_in(self.version, after),
                 rank,
                 external: false,
                 leave,
@@ -1220,6 +1239,69 @@ fn a_winning_branch_must_follow_the_rules_of_the_room() {
     assert_eq!(taken.head(), winner.head().hash);
     assert_eq!(taken.changes(fork), vec![gone.clone()]);
     assert_eq!(taken.authority_at(fork + 1), Some(&gone.authority()));
+}
+
+/// Certs kept from version 3, before the fork and in the winning branch, are
+/// still checked after the bump to 4: a state digest is taken under the
+/// version signed with its cert.
+#[test]
+fn a_branch_with_v3_certs_still_verifies_after_the_bump() {
+    let c = cast();
+    // Written by version 3, its states kept as each cert named them.
+    let trunk = Side::new_in(&c, 3);
+    assert!(trunk.chain.since(0).iter().all(|cert| cert.version == 3));
+    let fork = trunk.chain.next_epoch();
+    let at_fork = trunk.state.clone();
+    // Mine, after the bump: sam renews, with a large hash.
+    let mut mine = trunk.clone();
+    mine.version = PROTOCOL_VERSION;
+    mine.step(&c.sam, 0xF0, None);
+    assert_eq!(mine.chain.last().map(|h| h.version), Some(PROTOCOL_VERSION));
+
+    // Theirs, begun before the bump: noor's departure committed by sam with
+    // noor's note, both of version 3, then a renewal of version 4.
+    let gone = at_fork
+        .apply(c.noor.public(), &RoomOp::Leave(c.noor.public()))
+        .unwrap();
+    let note_bytes =
+        postcard::to_allocvec(&(3u16, ROOM, fork, c.noor.public().to_bytes())).unwrap();
+    let note = LeaveNote(c.noor.sign(b"akiba/room/leave/v1", &note_bytes));
+    let departure = trunk.cert(&c.sam, 0x01, &gone, Rank::Member, Some(note));
+    assert_eq!(departure.version, 3);
+    let mut after = trunk.clone();
+    after
+        .chain
+        .push(departure.clone(), &at_fork.authority())
+        .unwrap();
+    after.chain.set_state(&gone).unwrap();
+    after.state = gone.clone();
+    after.version = PROTOCOL_VERSION;
+    let rank = gone.authority().rank(&c.lina.public());
+    let renewal = after.cert(&c.lina, 0x02, &gone, rank, None);
+    let theirs = [departure.clone(), renewal.clone()];
+    let winner = mine
+        .chain
+        .check_winner(&theirs, std::slice::from_ref(&gone))
+        .unwrap();
+    assert_eq!(winner.state(), &gone);
+    assert_eq!(winner.head(), &renewal);
+    assert_eq!(winner.fork(), fork);
+
+    // The digest is bound to the version signed with it: a cert of version 3
+    // naming the state as version 4 hashes it is refused.
+    let misnamed = CommitCert::sign_as(
+        3,
+        &c.sam,
+        CertFields {
+            state: digest_in(PROTOCOL_VERSION, &gone),
+            ..fields_of(&departure)
+        },
+    );
+    assert_eq!(
+        mine.chain
+            .check_winner(&[misnamed], std::slice::from_ref(&gone)),
+        Err(ChainError::BadBranch)
+    );
 }
 
 /// The commits are gone (too old): a member behind comes back by an external

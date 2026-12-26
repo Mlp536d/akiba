@@ -2,10 +2,11 @@ use akiba_proto::chain::MAX_JOIN_INFO_BYTES;
 use akiba_proto::deletion::SignedDeletion;
 use akiba_proto::identity::Identity;
 use akiba_proto::message::{
-    Body, MessageId, MessageKey, MessageMode, RoomId, SignedMessage, Timestamp,
+    Body, Lifetime, MessageId, MessageKey, MessageMode, RoomId, SignedMessage, Timestamp,
 };
 use akiba_proto::phrase::MAX_KEY_PACKAGE_BYTES;
 use akiba_proto::room::{MAX_MEMBERS, RoomName};
+use akiba_proto::room_link::{self, RoomBody};
 use akiba_proto::session::{
     DmPayload, MAX_MLS_BYTES, MAX_PAYLOAD_BYTES, MAX_SESSION_FRAME_BYTES, MAX_WELCOME_PIECE_BYTES,
     MAX_WELCOME_PIECES, RoomInviteId, SessionBody, SessionFrame, claimed_identity, decode_frame,
@@ -54,7 +55,7 @@ fn message(text: String) -> SignedMessage {
         &identity(1),
         RoomId([9; 32]),
         Timestamp(1_800_000_000_000),
-        MessageMode::Ephemeral,
+        MessageMode::Ephemeral(Lifetime::DEFAULT),
         Body::Text(text),
     )
     .unwrap()
@@ -69,7 +70,7 @@ fn frames_roundtrip_strictly() {
         assert!(decode_frame(&[bytes.as_slice(), &[0]].concat()) == Err(WireError::TrailingBytes));
         assert!(decode_frame(&bytes[..bytes.len() - 1]).is_err());
     }
-    assert!(decode_frame(&[4, 0xff]) == Err(WireError::UnsupportedVersion(4)));
+    assert!(decode_frame(&[5, 0xff]) == Err(WireError::UnsupportedVersion(5)));
     assert!(decode_frame(&vec![1; MAX_SESSION_FRAME_BYTES + 1]) == Err(WireError::TooLarge));
 }
 
@@ -242,11 +243,11 @@ proptest! {
 }
 
 #[test]
-fn sessions_of_versions_1_and_2_are_refused() {
-    assert_eq!(PROTOCOL_VERSION, 3);
-    assert_eq!(SESSION_VERSIONS, 3..=3);
-    assert_eq!(SUPPORTED_VERSIONS, 1..=3);
-    for version in [1, 2] {
+fn a_session_below_version_4_is_refused() {
+    assert_eq!(PROTOCOL_VERSION, 4);
+    assert_eq!(SESSION_VERSIONS, 4..=4);
+    assert_eq!(SUPPORTED_VERSIONS, 1..=4);
+    for version in [1, 2, 3] {
         let hello = SessionBody::Hello {
             nonce: [1; 32],
             identity: identity(1).public(),
@@ -271,14 +272,22 @@ fn sessions_of_versions_1_and_2_are_refused() {
         None
     );
 
-    let frame = phrase::PhraseFrame {
-        version: 1,
-        seq: 0,
-        nonce: [9; 24],
-        ciphertext: vec![1; 16],
-    };
-    let bytes = phrase::encode_frame(&frame);
-    assert!(phrase::decode_frame(&bytes) == Err(WireError::UnsupportedVersion(1)));
+    for version in [1, 2, 3] {
+        let frame = phrase::PhraseFrame {
+            version,
+            seq: 0,
+            nonce: [9; 24],
+            ciphertext: vec![1; 16],
+        };
+        let bytes = phrase::encode_frame(&frame);
+        assert!(phrase::decode_frame(&bytes) == Err(WireError::UnsupportedVersion(version)));
+        // Nor a room link frame.
+        let ping = postcard::to_allocvec(&(version, &RoomBody::Ping)).unwrap();
+        assert_eq!(
+            room_link::decode_body(&ping).err(),
+            Some(WireError::UnsupportedVersion(version))
+        );
+    }
 }
 
 proptest! {

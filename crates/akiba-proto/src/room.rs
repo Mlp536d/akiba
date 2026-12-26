@@ -5,12 +5,13 @@
 //! the same change gives the same answer everywhere.
 
 use std::fmt;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
 use crate::PROTOCOL_VERSION;
 use crate::identity::{Nick, NickError, PublicIdentity, name_rules};
-use crate::message::Timestamp;
+use crate::message::{Lifetime, Timestamp};
 use crate::wire::{WireError, peek_version};
 
 /// Members of a room, owner included.
@@ -19,6 +20,11 @@ pub const MAX_MODERATORS: usize = 32;
 pub const MAX_BANS: usize = 128;
 /// Former members kept: the most recent.
 pub const MAX_FORMER: usize = 256;
+/// Members muted at once: only members are, never the owner.
+pub const MAX_MUTES: usize = MAX_MEMBERS - 1;
+/// How long a mute lasts, from its date (plan 5, decision 10).
+pub const MUTE_DURATION: Duration = Duration::from_secs(12 * 3600);
+const MUTE_MS: u64 = 12 * 3_600_000;
 /// Largest encoded state. A full room takes about half.
 pub const MAX_STATE_BYTES: usize = 65_536;
 
@@ -27,6 +33,14 @@ const MAX_TOPIC_CHARS: usize = 200;
 
 /// Versions of room states this build reads: they appeared with version 2.
 const STATE_VERSIONS: std::ops::RangeInclusive<u16> = 2..=PROTOCOL_VERSION;
+/// The first version whose states carry the longest lifetime of the room,
+/// "Moderator required" and the mutes.
+const VERSION_4: u16 = 4;
+
+/// The end of a mute made at `at`: 12 h later.
+pub fn mute_until(at: Timestamp) -> Timestamp {
+    Timestamp(at.0.saturating_add(MUTE_MS))
+}
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq, Clone, Copy)]
 pub enum RoomNameError {
@@ -151,12 +165,45 @@ pub struct Ban {
     pub nick: Nick,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// A member whose messages are neither shown nor relayed until `until`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Mute {
+    pub who: PublicIdentity,
+    pub until: Timestamp,
+}
+
+impl Mute {
+    /// When it was made: 12 h before its end.
+    pub fn since(&self) -> Timestamp {
+        Timestamp(self.until.0.saturating_sub(MUTE_MS))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoomSettings {
     /// "Ephemeral only", since that time. Permanent messages written before stay.
     pub ephemeral_since: Option<Timestamp>,
     /// "History for new members".
     pub history: bool,
+    /// The longest an ephemeral message lives here: each member brings a longer
+    /// one down to it, for its own expiry (ADR 0016, section 3). From version 4;
+    /// a state of an earlier version has [`Lifetime::MAX`].
+    pub max_lifetime: Lifetime,
+    /// "Moderator required": the room is closed while neither its owner nor a
+    /// moderator is online (ADR 0017, section 4). Off by default; from
+    /// version 4.
+    pub moderator_required: bool,
+}
+
+impl Default for RoomSettings {
+    fn default() -> RoomSettings {
+        RoomSettings {
+            ephemeral_since: None,
+            history: false,
+            max_lifetime: Lifetime::MAX,
+            moderator_required: false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -181,6 +228,41 @@ pub enum RoomOp {
     EphemeralOnly(Option<Timestamp>),
     History(bool),
     Leave(PublicIdentity),
+    /// From version 4. Last, so that the tags of the others do not move.
+    MaxLifetime(Lifetime),
+    /// From version 4: "Moderator required", by the owner.
+    ModeratorRequired(bool),
+    /// From version 4: `who` is muted until `until`, the date of the change
+    /// and [`MUTE_DURATION`]. By the owner and the moderators, never against
+    /// the owner. The state has no clock: the reader checks the date.
+    Mute {
+        who: PublicIdentity,
+        until: Timestamp,
+    },
+}
+
+impl RoomOp {
+    /// The first version whose states can carry this change. No wildcard: a
+    /// new change does not compile until it says.
+    fn since_version(&self) -> u16 {
+        match self {
+            RoomOp::Add { .. }
+            | RoomOp::Kick(_)
+            | RoomOp::Ban { .. }
+            | RoomOp::Unban(_)
+            | RoomOp::Op(_)
+            | RoomOp::Deop(_)
+            | RoomOp::Transfer(_)
+            | RoomOp::Abandon
+            | RoomOp::Topic(_)
+            | RoomOp::EphemeralOnly(_)
+            | RoomOp::History(_)
+            | RoomOp::Leave(_) => *STATE_VERSIONS.start(),
+            RoomOp::MaxLifetime(_) | RoomOp::ModeratorRequired(_) | RoomOp::Mute { .. } => {
+                VERSION_4
+            }
+        }
+    }
 }
 
 /// The last change applied, and who made it.
@@ -206,6 +288,9 @@ impl fmt::Debug for OpRecord {
             RoomOp::EphemeralOnly(_) => "EphemeralOnly",
             RoomOp::History(_) => "History",
             RoomOp::Leave(_) => "Leave",
+            RoomOp::MaxLifetime(_) => "MaxLifetime",
+            RoomOp::ModeratorRequired(_) => "ModeratorRequired",
+            RoomOp::Mute { .. } => "Mute",
         };
         write!(f, "OpRecord {{ op: {kind}, .. }}")
     }
@@ -281,6 +366,8 @@ pub struct RoomState {
     pub former: Vec<PublicIdentity>,
     /// Sorted by identity bytes.
     pub bans: Vec<Ban>,
+    /// Sorted by identity bytes; members only, never the owner. From version 4.
+    pub mutes: Vec<Mute>,
     pub settings: RoomSettings,
     pub rev: u64,
     pub last: Option<OpRecord>,
@@ -316,6 +403,7 @@ impl RoomState {
             }],
             former: Vec::new(),
             bans: Vec::new(),
+            mutes: Vec::new(),
             settings,
             rev: 0,
             last: None,
@@ -360,6 +448,17 @@ impl RoomState {
         self.bans.binary_search_by(|b| b.who.to_bytes().cmp(&key))
     }
 
+    fn mute_index(&self, who: &PublicIdentity) -> Result<usize, usize> {
+        let key = who.to_bytes();
+        self.mutes.binary_search_by(|m| m.who.to_bytes().cmp(&key))
+    }
+
+    /// The end of the last mute of `who`, over or not: whether it holds now is
+    /// for the reader's clock.
+    pub fn mute_of(&self, who: &PublicIdentity) -> Option<Timestamp> {
+        self.mute_index(who).ok().map(|i| self.mutes[i].until)
+    }
+
     /// The state after `op` by `author`, or why it is refused. `self` is unchanged.
     pub fn apply(&self, author: PublicIdentity, op: &RoomOp) -> Result<RoomState, OpRefusal> {
         let role = self.role(&author).ok_or(OpRefusal::NotAllowed)?;
@@ -370,13 +469,16 @@ impl RoomState {
             | RoomOp::Kick(_)
             | RoomOp::Ban { .. }
             | RoomOp::Unban(_)
-            | RoomOp::Topic(_) => staff,
+            | RoomOp::Topic(_)
+            | RoomOp::Mute { .. } => staff,
             RoomOp::Op(_)
             | RoomOp::Deop(_)
             | RoomOp::Transfer(_)
             | RoomOp::Abandon
             | RoomOp::EphemeralOnly(_)
-            | RoomOp::History(_) => owner,
+            | RoomOp::History(_)
+            | RoomOp::MaxLifetime(_)
+            | RoomOp::ModeratorRequired(_) => owner,
             RoomOp::Leave(who) => *who == author,
         };
         if !needed {
@@ -471,6 +573,7 @@ impl RoomState {
                 }
                 next.moderators.push(author);
                 next.owner = Some(*who);
+                next.mutes.retain(|m| m.who != *who);
             }
             RoomOp::Abandon => {
                 if self.successor().is_some() {
@@ -496,6 +599,61 @@ impl RoomState {
                 }
                 next.settings.history = *on;
             }
+            RoomOp::MaxLifetime(max) => {
+                if *max == self.settings.max_lifetime {
+                    return Err(OpRefusal::NothingToDo);
+                }
+                next.settings.max_lifetime = *max;
+            }
+            RoomOp::ModeratorRequired(on) => {
+                if *on == self.settings.moderator_required {
+                    return Err(OpRefusal::NothingToDo);
+                }
+                next.settings.moderator_required = *on;
+            }
+            RoomOp::Mute { who, until } => {
+                if self.owner.as_ref() == Some(who) {
+                    return Err(OpRefusal::OwnerIsProtected);
+                }
+                if !self.is_member(who) {
+                    return Err(OpRefusal::NotAMember);
+                }
+                // Nobody mutes themselves, nor dates a mute before the epoch.
+                if *who == author || until.0 < MUTE_MS {
+                    return Err(OpRefusal::NotAllowed);
+                }
+                let entry = Mute {
+                    who: *who,
+                    until: *until,
+                };
+                // Made longer only: never shortened, never lifted early. Except
+                // a mute that begins only after this one is over: dated ahead
+                // by a wrong clock, believed by nobody yet, it gives way, or it
+                // would keep every honest mute of this member out.
+                if let Some(end) = self.mute_of(who)
+                    && end >= *until
+                {
+                    let kept = Mute {
+                        who: *who,
+                        until: end,
+                    };
+                    if kept.since() <= *until {
+                        return Err(OpRefusal::NothingToDo);
+                    }
+                }
+                // No other mute goes by the date of this one: a date is only
+                // what its author says. The list stays bounded by the members,
+                // a mute leaving with its member.
+                match next.mute_index(who) {
+                    Ok(i) => next.mutes[i] = entry,
+                    Err(slot) => {
+                        if next.mutes.len() >= MAX_MUTES {
+                            return Err(OpRefusal::TooMany);
+                        }
+                        next.mutes.insert(slot, entry);
+                    }
+                }
+            }
             RoomOp::Leave(who) => {
                 if role == Role::Owner {
                     return Err(OpRefusal::OwnerMustHandOver);
@@ -517,6 +675,7 @@ impl RoomState {
         let i = self.member_index(who).map_err(|_| OpRefusal::NotAMember)?;
         self.members.remove(i);
         self.moderators.retain(|m| m != who);
+        self.mutes.retain(|m| m.who != *who);
         self.former.retain(|f| f != who);
         self.former.push(*who);
         if self.former.len() > MAX_FORMER {
@@ -528,7 +687,34 @@ impl RoomState {
 
     /// Version, then the state. Does not check the state: see [`RoomState::decode`].
     pub fn encode(&self) -> Vec<u8> {
-        postcard::to_allocvec(&(PROTOCOL_VERSION, self)).expect("room state encoding cannot fail")
+        self.encode_in(PROTOCOL_VERSION)
+    }
+
+    /// The state as `version` encodes it: what a cert of that version hashes.
+    /// Versions 2 and 3 keep the layout plan 4 wrote, without the longest
+    /// lifetime: see [`RoomState::fits`].
+    pub(crate) fn encode_in(&self, version: u16) -> Vec<u8> {
+        let encoded = if version < VERSION_4 {
+            postcard::to_allocvec(&(version, LegacyStateRef::of(self)))
+        } else {
+            postcard::to_allocvec(&(version, self))
+        };
+        encoded.expect("room state encoding cannot fail")
+    }
+
+    /// Whether `version` can carry this state: before version 4, neither a
+    /// longest lifetime other than [`Lifetime::MAX`], "Moderator required", a
+    /// mute, nor a change it lacks.
+    pub(crate) fn fits(&self, version: u16) -> bool {
+        let last_fits = self
+            .last
+            .as_ref()
+            .is_none_or(|last| last.op.since_version() <= version);
+        let settings_fit = version >= VERSION_4
+            || (self.settings.max_lifetime == Lifetime::MAX
+                && !self.settings.moderator_required
+                && self.mutes.is_empty());
+        last_fits && settings_fit
     }
 
     /// Strict parse: bounded size, known version read first, no trailing bytes,
@@ -542,12 +728,19 @@ impl RoomState {
         if !STATE_VERSIONS.contains(&version) {
             return Err(WireError::UnsupportedVersion(version));
         }
-        let ((_, state), rest) = postcard::take_from_bytes::<(u16, RoomState)>(bytes)
-            .map_err(|_| WireError::Malformed)?;
+        let (state, rest) = if version < VERSION_4 {
+            let ((_, old), rest) = postcard::take_from_bytes::<(u16, LegacyState)>(bytes)
+                .map_err(|_| WireError::Malformed)?;
+            (RoomState::from(old), rest)
+        } else {
+            let ((_, state), rest) = postcard::take_from_bytes::<(u16, RoomState)>(bytes)
+                .map_err(|_| WireError::Malformed)?;
+            (state, rest)
+        };
         if !rest.is_empty() {
             return Err(WireError::TrailingBytes);
         }
-        if !state.is_valid() {
+        if !state.fits(version) || !state.is_valid() {
             return Err(WireError::Malformed);
         }
         Ok(state)
@@ -582,7 +775,104 @@ impl RoomState {
             .enumerate()
             .all(|(i, f)| !self.is_member(f) && !self.former[..i].contains(f));
         let bans_ok = self.bans.iter().all(|b| !self.is_member(&b.who));
-        sorted_members && sorted_bans && bounds && owner_ok && moderators_ok && former_ok && bans_ok
+        let mutes_ok = self.mutes.len() <= MAX_MUTES
+            && self
+                .mutes
+                .windows(2)
+                .all(|w| w[0].who.to_bytes() < w[1].who.to_bytes())
+            && self
+                .mutes
+                .iter()
+                .all(|m| self.is_member(&m.who) && self.owner != Some(m.who));
+        sorted_members
+            && sorted_bans
+            && bounds
+            && owner_ok
+            && moderators_ok
+            && former_ok
+            && bans_ok
+            && mutes_ok
+    }
+}
+
+/// The settings as versions 2 and 3 encode them.
+#[derive(Serialize, Deserialize)]
+struct LegacySettings {
+    ephemeral_since: Option<Timestamp>,
+    history: bool,
+}
+
+/// A state as versions 2 and 3 encode it, read: the fields of [`RoomState`]
+/// in order, with [`LegacySettings`].
+#[derive(Deserialize)]
+struct LegacyState {
+    name: RoomName,
+    topic: Topic,
+    owner: Option<PublicIdentity>,
+    moderators: Vec<PublicIdentity>,
+    members: Vec<MemberEntry>,
+    former: Vec<PublicIdentity>,
+    bans: Vec<Ban>,
+    settings: LegacySettings,
+    rev: u64,
+    last: Option<OpRecord>,
+}
+
+impl From<LegacyState> for RoomState {
+    fn from(old: LegacyState) -> RoomState {
+        RoomState {
+            name: old.name,
+            topic: old.topic,
+            owner: old.owner,
+            moderators: old.moderators,
+            members: old.members,
+            former: old.former,
+            bans: old.bans,
+            mutes: Vec::new(),
+            settings: RoomSettings {
+                ephemeral_since: old.settings.ephemeral_since,
+                history: old.settings.history,
+                max_lifetime: Lifetime::MAX,
+                moderator_required: false,
+            },
+            rev: old.rev,
+            last: old.last,
+        }
+    }
+}
+
+/// The same layout, written from a state without a copy.
+#[derive(Serialize)]
+struct LegacyStateRef<'a> {
+    name: &'a RoomName,
+    topic: &'a Topic,
+    owner: &'a Option<PublicIdentity>,
+    moderators: &'a [PublicIdentity],
+    members: &'a [MemberEntry],
+    former: &'a [PublicIdentity],
+    bans: &'a [Ban],
+    settings: LegacySettings,
+    rev: u64,
+    last: &'a Option<OpRecord>,
+}
+
+impl<'a> LegacyStateRef<'a> {
+    fn of(state: &'a RoomState) -> LegacyStateRef<'a> {
+        LegacyStateRef {
+            name: &state.name,
+            topic: &state.topic,
+            owner: &state.owner,
+            moderators: &state.moderators,
+            members: &state.members,
+            former: &state.former,
+            bans: &state.bans,
+            settings: LegacySettings {
+                ephemeral_since: state.settings.ephemeral_since,
+                history: state.settings.history,
+            },
+            rev: state.rev,
+            last: &state.last,
+        }
     }
 }
 

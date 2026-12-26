@@ -9,7 +9,7 @@ use akiba_mls::branch::Chain;
 use akiba_mls::room::RoomGroup;
 use akiba_proto::chain::JoinInfo;
 use akiba_proto::phrase::PhraseRoom;
-use akiba_proto::room::{OpRefusal, Role, RoomName, RoomOp, RoomState};
+use akiba_proto::room::{OpRefusal, Role, RoomName, RoomOp, RoomState, mute_until};
 use akiba_proto::room_link::{RoomBody, claimed_opening_identity};
 use akiba_proto::session::{DmPayload, RoomInviteId};
 use akiba_tor::AuthorizedClients;
@@ -289,6 +289,45 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         self.run_index(room).is_some()
     }
 
+    /// The modes chosen in the conversations still here.
+    pub(super) fn show_modes(&mut self) {
+        let contacts = self.local.book.iter().map(|c| c.room);
+        let rooms: Vec<RoomId> = contacts.chain(self.rooms.iter().map(RoomRun::id)).collect();
+        for conversation in rooms {
+            match settings::load_mode(&self.local.store, &conversation) {
+                Ok(Some(mode)) => self.out.push_back(Event::Mode { conversation, mode }),
+                Ok(None) => {}
+                Err(e) => self.out.push_back(Event::Error(e)),
+            }
+        }
+    }
+
+    /// Kept for the next start: the interface holds it until then. Nothing is
+    /// written any more in a room left for good: its choice is not kept.
+    pub(super) fn set_mode(
+        &mut self,
+        conversation: RoomId,
+        mode: MessageMode,
+    ) -> Result<(), UserError> {
+        match self.run_index(&conversation).map(|i| &self.rooms[i]) {
+            Some(run) => {
+                let state = run.hub.room().group.state();
+                let wall = self.local.clock.wall();
+                let refused = run.active()
+                    && mode == MessageMode::Permanent
+                    && crate::catch_up::ephemeral_only(state, wall);
+                if refused {
+                    return Err(UserError::EphemeralOnly);
+                }
+            }
+            None if self.formers.iter().any(|f| f.id == conversation) => return Ok(()),
+            None => {
+                self.contact_of(&conversation)?;
+            }
+        }
+        settings::save_mode(&self.local.store, &conversation, mode)
+    }
+
     fn add_run(&mut self, room: Room, service: Option<RoomService>) {
         let id = self.push_run(room, service);
         self.sync_room(&id);
@@ -562,6 +601,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
                 RoomOut::Joined { who, info } => {
                     invites.extend(self.on_joined_room(room, who, &info));
                 }
+                RoomOut::OpenChanged(_) => changed = true,
                 RoomOut::MeRemoved { .. } | RoomOut::AccessChanged => {
                     changed = true;
                     access = true;
@@ -1237,10 +1277,24 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         }
         match hub.room().group.state().apply(me, &op) {
             Ok(_) => {}
+            // Its author is told: the member stays muted as long as before.
+            Err(OpRefusal::NothingToDo) if matches!(op, RoomOp::Mute { .. }) => {
+                return Err(UserError::AlreadyMuted);
+            }
             Err(OpRefusal::NothingToDo) => return Ok(()),
             Err(refusal) => return Err(refused(hub.room().group.state(), &op, refusal)),
         }
         self.with_hub(room, |hub, env| hub.request(env, op, None))
+    }
+
+    /// For 12 h from now, by this clock.
+    pub(super) fn mute_in_room(
+        &mut self,
+        room: RoomId,
+        who: PublicIdentity,
+    ) -> Result<(), UserError> {
+        let until = mute_until(self.local.clock.wall());
+        self.change_room(room, RoomOp::Mute { who, until })
     }
 
     /// Alone in the room, it is left at once: nobody else would commit it.
@@ -1284,6 +1338,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         PermanentLog::new(store).forget(&room, now)?;
         RoomBook::load(store)?.forget_unreadable(store, &room)?;
         store.request_compaction()?;
+        settings::forget_mode(store, &room)?;
         self.unreadable.retain(|u| *u != room);
         self.local.oldest.remove(&room);
         self.forget_ephemeral(&room, false);
@@ -1298,6 +1353,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         let (store, now) = (&self.local.store, self.local.clock.wall());
         PermanentLog::new(store).forget(room, now)?;
         RoomBook::load(store)?.drop_former(store, room)?;
+        settings::forget_mode(store, room)?;
         store.request_compaction()?;
         self.formers.retain(|f| f.id != *room);
         self.local.oldest.remove(room);
@@ -1476,6 +1532,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
                 by_phrase: m.by_phrase,
             })
             .collect();
+        let wall = self.local.clock.wall();
         RoomView {
             room: room.id,
             name: state.name.clone(),
@@ -1487,6 +1544,8 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
             members,
             moderators: state.moderators.clone(),
             bans: state.bans.clone(),
+            open: run.hub.is_open(wall),
+            muted_until: run.hub.muted_until(wall),
         }
     }
 
@@ -1541,5 +1600,7 @@ fn former_view(former: &FormerRoom, me: PublicIdentity) -> RoomView {
         members: Vec::new(),
         moderators: Vec::new(),
         bans: Vec::new(),
+        open: true,
+        muted_until: None,
     }
 }

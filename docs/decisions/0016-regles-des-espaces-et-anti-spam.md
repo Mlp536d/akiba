@@ -85,3 +85,14 @@ Les paliers 1 à 3 s'appliquent dans le lobby et les salons publics. Les salons 
 - **Tests** : un test par règle (durée ramenée à la limite du salon, durée non modifiable en route, 301 caractères refusés dans le lobby, annonce d'image refusée dans un salon public, silence de 12 h, `/mute` signé, ban jamais automatique, MLS toujours relayé malgré `/ignore`, salon public fermé sans présence, lobby toujours ouvert, contact autorisé jamais écrit sur le disque).
 - **Mémoire** : un éphémère peut vivre 24 h au lieu de 12 h. Les quotas par salon tiennent la mémoire, mais un salon actif garde plus longtemps ses 5 000 messages.
 - **Limites acceptées** : le silence automatique n'est pas identique partout. Un banni peut revenir avec une nouvelle identité. Un salon public reste fermé tant que personne de l'équipe de modération n'est en ligne.
+
+## Fait par la partie A du plan 5 (26/12/2026)
+
+Sur la branche `plan-5a-rules`. Le lobby et les salons publics de ce texte sont revus par l'[ADR 0017](0017-lobby-liste-des-salons.md). Les tests de chaque règle sont dans le [plan de réalisation](../plan-realisation.md).
+
+- [x] Section 1 : plus de file d'attente des messages, saisie grisée hors ligne.
+- [x] Section 3 : durée signée par message, protocole version 4, durée maximale du salon, rattrapage sur 24 h. La durée du lobby est sans objet (ADR 0017).
+- [x] Section 4, dans les salons privés : `/mute` signé. Les paliers 1 à 3 des espaces publics et la suggestion de ban : partie B.
+- [x] Section 6, dans les salons privés : présence signée et « Moderator required ». Salons publics et listés : partie B.
+- [ ] Section 2 (texte seul, 300 caractères) et section 5 (`/ignore` qui ne relaie plus) : partie B.
+- [ ] Section 7 (contacts autorisés pour la session) : partie C.

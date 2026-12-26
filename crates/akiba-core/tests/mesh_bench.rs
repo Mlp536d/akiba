@@ -4,14 +4,16 @@
 //! in seconds. Every number comes from `SHA-256(seed ‖ counter)`.
 //!
 //! The rules are those of `RoomHub` and the runtime: links to [`target`]
-//! members, [`accepts`] at most, calls in the order of [`Neighbours::plan`],
+//! members, [`MAX_LINKS`] at most, taken or refused by [`admit`] on both sides
+//! (a link a member called comes before one that came in, the oldest of which
+//! goes in its place), calls in the order of [`Neighbours::plan`],
 //! the pauses of the runtime after a failed call, a `Busy` or a link let go; a
 //! message new to a member is relayed to its other neighbours but its author,
 //! once [`Seen`] did not know it and [`AuthorRates`] lets it through; linked
 //! members catch up with each other when the link comes up and every
 //! [`DIGEST_PERIOD`], and what comes by catch-up is not relayed.
 //!
-//! Left out: the limits per link (300 messages and 600 frames per 10 s, 300
+//! Left out: the limits per link (300 messages and 600 frames per 10 s, 250
 //! relays sent, 1 000 queued): the room_session tests pin them, and no node
 //! here comes near them.
 //!
@@ -24,7 +26,7 @@ use std::time::Duration;
 
 use akiba_core::catch_up::DIGEST_PERIOD;
 use akiba_core::mesh::{
-    AUTHOR_LIMIT, AuthorRates, LinkInfo, MAX_LINKS, Neighbours, ROTATE_PERIOD, Seen, accepts,
+    AUTHOR_LIMIT, Admit, AuthorRates, LinkInfo, MAX_LINKS, Neighbours, ROTATE_PERIOD, Seen, admit,
     target,
 };
 use akiba_proto::identity::{Identity, PublicIdentity};
@@ -146,6 +148,8 @@ struct Outcome {
     max_links: usize,
     /// Links let go for another member.
     rotations: usize,
+    /// Calls taken by a member full of links, by letting go one that came in.
+    admitted: usize,
     /// First link between two groups kept apart, and messages that crossed
     /// before the groups could meet.
     first_link_across: Option<Duration>,
@@ -243,6 +247,14 @@ impl Call {
     }
 }
 
+/// The links of `me` but the one to `peer`.
+fn others(me: &Member, peer: usize) -> Vec<LinkInfo> {
+    (me.links.iter())
+        .filter(|(p, _)| **p != peer)
+        .map(|(_, l)| *l)
+        .collect()
+}
+
 /// One node in one room.
 struct Member {
     mesh: Option<Neighbours>,
@@ -319,6 +331,7 @@ impl Sim {
                 max_copies: 0,
                 max_links: 0,
                 rotations: 0,
+                admitted: 0,
                 first_link_across: None,
                 crossed_early: 0,
                 first_rotation_after_apart: None,
@@ -490,8 +503,9 @@ impl Sim {
                 callee,
                 room,
             } => {
-                let linked = self.member(callee, room).links.contains_key(&caller);
-                if !linked && !accepts(self.member(callee, room).links.len()) {
+                let me = self.member(callee, room);
+                let linked = me.links.contains_key(&caller);
+                if !linked && admit(&others(me, caller), false) == Admit::Refuse {
                     let back = self.hop();
                     self.after(
                         back,
@@ -530,12 +544,24 @@ impl Sim {
                     // Let go by the callee before it came up.
                     return;
                 }
-                let full = !me.links.contains_key(&callee) && !accepts(me.links.len());
+                let linked = me.links.contains_key(&callee);
+                let admitted = if linked {
+                    Admit::Accept
+                } else {
+                    admit(&others(me, callee), true)
+                };
                 let call = me.calls.entry(callee).or_insert_with(|| Call::fresh(now));
                 call.failures = 0;
-                if full {
-                    // Filled by others while it rang: refused with `Busy`
-                    // both ways, as the runtime does.
+                if let Admit::Replace(gone) = admitted {
+                    // Filled by links that came in while it rang: the oldest
+                    // goes, as the runtime does.
+                    self.out.admitted += 1;
+                    let gone = self.index[&gone];
+                    self.unlink(caller, gone, room);
+                }
+                if admitted == Admit::Refuse {
+                    // Filled by links it called while it rang: refused with
+                    // `Busy` both ways, as the runtime does.
                     for (a, b) in [(caller, callee), (callee, caller)] {
                         let me = self.member(a, room);
                         me.links.remove(&b);
@@ -547,7 +573,7 @@ impl Sim {
                     self.replan(callee, room, caller);
                     return;
                 }
-                if !me.links.contains_key(&callee) {
+                if !linked {
                     self.link(caller, callee, room, true, now);
                 }
                 if let Some(apart) = &self.traffic.apart
@@ -1205,4 +1231,66 @@ fn a_flooder_is_held_to_its_limit_two_hops_away() {
     assert_eq!(report.delivered, 1.0);
     assert!(report.p95 < P95_AT_20, "{report:?}");
     assert!(target(n) <= out.flooder_links);
+}
+
+#[test]
+fn bench_a_called_link_is_admitted_before_incoming() {
+    let n = 20;
+    let bench = Bench {
+        nodes: n,
+        rooms: vec![(0..n).collect()],
+        hop: HopModel::default(),
+        online: 1.0,
+        seed: seed(7),
+    };
+    let traffic = Traffic {
+        bursts: vec![burst(0, 100, secs(1))],
+        until: WARM + secs(5 * 60),
+        ..Traffic::default()
+    };
+    let mut sim = Sim::new(&bench, traffic);
+    // Before anyone starts: node 0 is full of links that came in one after
+    // the other, from node 1 first, when its own call to node 13 comes up.
+    let (me, callee, room) = (0, 13, 0);
+    for peer in 1..=MAX_LINKS {
+        let since = Duration::from_millis(peer as u64);
+        sim.link(peer, me, room, true, since);
+        sim.link(me, peer, room, false, since);
+    }
+    sim.link(callee, me, room, false, Duration::ZERO);
+    sim.member(me, room).ringing.insert(callee);
+    sim.step(Event::LinkUp {
+        caller: me,
+        callee,
+        room,
+    });
+    let links = &sim.member(me, room).links;
+    assert!(
+        links.get(&callee).is_some_and(|l| l.called),
+        "its own call was refused"
+    );
+    assert_eq!(links.len(), MAX_LINKS);
+    assert!(
+        !links.contains_key(&1),
+        "the oldest link that came in stayed"
+    );
+    assert!((2..=MAX_LINKS).all(|p| links.contains_key(&p)));
+    assert!(
+        !sim.member(1, room).links.contains_key(&me),
+        "kept on one side"
+    );
+    assert!(sim.member(callee, room).links.contains_key(&me));
+
+    sim.run();
+    let out = sim.finish();
+    let report = out.reports[0];
+    print("20 members, a call taken before one that came in", &report);
+    println!(
+        "calls taken by letting one that came in go: {}",
+        out.admitted
+    );
+    assert!(out.admitted >= 1);
+    assert_eq!(report.delivered, 1.0);
+    assert!(report.p95 < P95_AT_20, "{report:?}");
+    assert!(out.max_links <= MAX_LINKS);
 }

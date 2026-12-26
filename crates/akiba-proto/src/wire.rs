@@ -56,7 +56,7 @@ pub fn decode(bytes: &[u8]) -> Result<SignedMessage, WireError> {
 mod tests {
     use super::*;
     use crate::identity::Identity;
-    use crate::message::{Body, MessageMode, RoomId, Timestamp};
+    use crate::message::{Body, Lifetime, MessageMode, RoomId, Timestamp};
 
     #[test]
     fn encode_never_reallocates() {
@@ -65,7 +65,7 @@ mod tests {
             &Identity::from_secret_bytes(&[1u8; 32]),
             RoomId([9u8; 32]),
             Timestamp(1_800_000_000_000),
-            MessageMode::Ephemeral,
+            MessageMode::Ephemeral(Lifetime::H24),
             Body::Text(text),
         )
         .unwrap();

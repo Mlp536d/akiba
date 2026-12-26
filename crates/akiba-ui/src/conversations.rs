@@ -6,15 +6,12 @@ use std::collections::HashMap;
 use akiba_core::events::{ContactView, MessageState, MessageView, RoomView};
 use akiba_core::rooms::RoomStatus;
 use akiba_proto::identity::{Nick, PublicIdentity};
-use akiba_proto::message::{Body, MessageKey, MessageMode, RoomId, Timestamp};
+use akiba_proto::message::{Body, Lifetime, MessageKey, MessageMode, RoomId, Timestamp, clamp};
 use akiba_proto::room::{OpRecord, Role};
 use slint::SharedString;
 use time::{OffsetDateTime, UtcOffset};
 
 use crate::{ContactRow, MessageRow};
-
-/// Life of an ephemeral message, in minutes.
-const EPHEMERAL_MINUTES: u64 = 12 * 60;
 
 /// A conversation on screen: a contact's or a room's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,13 +30,25 @@ pub(crate) struct Shown {
     pub(crate) line: Line,
     time: SharedString,
     day: SharedString,
+    /// When an ephemeral message ends here, as the core holds it: its author's
+    /// lifetime brought down to the room's longest at arrival, and down again
+    /// each time that limit goes down ([`Conversations::shorten`]), never up.
+    ends: Option<Timestamp>,
 }
 
 impl Shown {
-    fn new(message: MessageView) -> Shown {
+    fn new(message: MessageView, max: Lifetime) -> Shown {
         let (day, time) = day_and_time(message.sent_at);
+        let ends = clamp(message.mode, max)
+            .lifetime()
+            .map(|lifetime| end_of(message.sent_at, lifetime));
         let line = Line::Message(message);
-        Shown { line, time, day }
+        Shown {
+            line,
+            time,
+            day,
+            ends,
+        }
     }
 
     fn message(&self) -> Option<&MessageView> {
@@ -125,6 +134,11 @@ impl Conversations {
         }
     }
 
+    /// Only an online contact can be written to (ADR 0016).
+    pub fn can_write(&self, id: &PublicIdentity) -> bool {
+        self.contact(id).is_some_and(|c| c.online)
+    }
+
     pub fn online(&self) -> usize {
         self.contacts.iter().filter(|c| c.online).count()
     }
@@ -177,12 +191,13 @@ impl Conversations {
         let key = message.key;
         let new = self.me.is_some() && message.state == MessageState::Received;
         let room = *self.places.entry(key).or_insert(message.room);
+        let max = self.max_lifetime(&room);
         let chat = self.chats.entry(room).or_default();
         let place = chat.messages.iter().rposition(|m| m.is(&key));
         match place.and_then(|place| chat.messages[place].message_mut()) {
             Some(shown) => shown.state = message.state,
             None => {
-                chat.messages.push(Shown::new(message));
+                chat.messages.push(Shown::new(message, max));
                 chat.unread += usize::from(new);
             }
         }
@@ -192,22 +207,41 @@ impl Conversations {
     pub fn add_notice(&mut self, room: RoomId, at: Timestamp, notice: OpRecord) {
         let (day, time) = day_and_time(at);
         let line = Line::Notice(notice);
-        self.chat(room).messages.push(Shown { line, time, day });
+        let ends = None;
+        let shown = Shown {
+            line,
+            time,
+            day,
+            ends,
+        };
+        self.chat(room).messages.push(shown);
     }
 
     /// Older messages than the ones shown, oldest first: before them, and not new.
     pub fn add_older(&mut self, id: RoomId, messages: Vec<MessageView>, more: bool) {
+        let max = self.max_lifetime(&id);
         let mut older = Vec::new();
         for message in messages {
             if self.places.contains_key(&message.key) {
                 continue;
             }
             self.places.insert(message.key, id);
-            older.push(Shown::new(message));
+            older.push(Shown::new(message, max));
         }
         let chat = self.chat(id);
         chat.messages.splice(0..0, older);
         chat.older = more;
+    }
+
+    /// The room's longest lifetime went down to `max`: its ephemeral messages
+    /// end sooner, as in the core. A limit that goes up lengthens nothing.
+    pub(crate) fn shorten(&mut self, id: RoomId, max: Lifetime) {
+        for shown in &mut self.chat(id).messages {
+            let sent = shown.message().map(|m| m.sent_at);
+            if let (Some(ends), Some(sent)) = (shown.ends, sent) {
+                shown.ends = Some(ends.min(end_of(sent, max)));
+            }
+        }
     }
 
     /// Nothing is left of this conversation on this computer.
@@ -387,10 +421,10 @@ impl Conversations {
                     };
                     MessageRow {
                         day,
-                        left: match message.mode {
-                            MessageMode::Ephemeral => time_left(message.sent_at, now),
-                            MessageMode::Permanent => SharedString::default(),
-                        },
+                        left: shown
+                            .ends
+                            .map(|ends| time_left(ends, now))
+                            .unwrap_or_default(),
                         permanent: message.mode == MessageMode::Permanent,
                         time: shown.time.clone(),
                         nick,
@@ -440,19 +474,45 @@ impl Conversations {
     }
 }
 
+/// Every lifetime, from the shortest.
+pub const LIFETIMES: [Lifetime; 5] = [
+    Lifetime::H1,
+    Lifetime::H4,
+    Lifetime::H8,
+    Lifetime::H12,
+    Lifetime::H24,
+];
+
+/// `4 h`
+pub fn spell_lifetime(lifetime: Lifetime) -> String {
+    format!("{} h", lifetime.duration().as_secs() / 3600)
+}
+
+/// As the composer writes it: `Ephemeral 4 h`, `Permanent`.
+pub fn spell_mode(mode: MessageMode) -> String {
+    match mode {
+        MessageMode::Ephemeral(lifetime) => format!("Ephemeral {}", spell_lifetime(lifetime)),
+        MessageMode::Permanent => "Permanent".into(),
+    }
+}
+
 fn with_key(contact: &ContactView) -> String {
     format!("{}#{}", contact.local_name, contact.fingerprint)
 }
 
-/// `11h59`
-fn time_left(sent_at: Timestamp, now: Timestamp) -> SharedString {
-    let passed = now.0.saturating_sub(sent_at.0).div_ceil(60_000);
-    let left = EPHEMERAL_MINUTES.saturating_sub(passed);
+fn end_of(sent_at: Timestamp, lifetime: Lifetime) -> Timestamp {
+    let lifetime = u64::try_from(lifetime.duration().as_millis()).unwrap_or(u64::MAX);
+    Timestamp(sent_at.0.saturating_add(lifetime))
+}
+
+/// `11h59`: the whole minutes left, as they were counted from the sending date.
+fn time_left(ends: Timestamp, now: Timestamp) -> SharedString {
+    let left = ends.0.saturating_sub(now.0) / 60_000;
     slint::format!("{}h{:02}", left / 60, left % 60)
 }
 
 /// On this computer's clock.
-fn day_and_time(at: Timestamp) -> (SharedString, SharedString) {
+pub(crate) fn day_and_time(at: Timestamp) -> (SharedString, SharedString) {
     let utc = i64::try_from(at.0 / 1000)
         .ok()
         .and_then(|seconds| OffsetDateTime::from_unix_timestamp(seconds).ok());

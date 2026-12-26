@@ -1,20 +1,22 @@
 //! In-memory store for ephemeral messages. Nothing here touches the disk.
 //!
-//! The 12 h lifetime is counted from the sending date. See [`EphemeralStore`]
-//! for how it is enforced.
+//! Each message lives for the lifetime its author signed, counted from its
+//! sending date, at most [`MAX_LIFETIME`] and the limit of its room. See
+//! [`EphemeralStore`] for how it is enforced.
 
 use crate::clock::Clock;
 use crate::seen::{SeenCache, SeenOutcome};
 use akiba_proto::identity::PublicIdentity;
 use akiba_proto::message::{
-    MessageError, MessageKey, MessageMode, RoomId, SignedMessage, Timestamp,
+    Lifetime, MessageError, MessageKey, RoomId, SignedMessage, Timestamp, clamp,
 };
 use akiba_proto::room_link::{Bucket, BucketSum, Held, KeyEntry};
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
-/// Lifetime of an ephemeral message, from its sending date.
-pub const EPHEMERAL_TTL: Duration = Duration::from_secs(12 * 3600);
+/// Longest lifetime of an ephemeral message, from its sending date, whatever
+/// it or its room says.
+pub const MAX_LIFETIME: Duration = Lifetime::MAX.duration();
 /// Largest accepted lead of a sending date over the local wall clock.
 pub const MAX_FUTURE_SKEW: Duration = Duration::from_secs(5 * 60);
 
@@ -63,9 +65,10 @@ pub enum EphemeralError {
 
 struct Entry {
     msg: SignedMessage,
-    /// Monotonic deadline, fixed at insertion.
+    /// Monotonic deadline, fixed at insertion; only ever brought sooner
+    /// ([`EphemeralStore::shorten`]).
     deadline: Duration,
-    /// Wall-clock deadline (`sent_at + EPHEMERAL_TTL`), milliseconds since the epoch.
+    /// Wall-clock deadline (`sent_at` plus its lifetime), milliseconds since the epoch.
     expiry_wall: u64,
 }
 
@@ -74,7 +77,7 @@ struct Entry {
 /// An entry expires at the EARLIER of two deadlines:
 /// - a monotonic deadline fixed at insertion (`mono + (expiry_wall - wall)`),
 ///   so moving the wall clock backwards cannot extend the lifetime;
-/// - the wall deadline `sent_at + EPHEMERAL_TTL`, because the monotonic clock
+/// - the wall deadline, `sent_at` plus its lifetime, because the monotonic clock
 ///   does not count suspend on Linux (CLOCK_MONOTONIC) or macOS
 ///   (CLOCK_UPTIME_RAW): a laptop that slept for 8 h would otherwise keep the
 ///   message 8 h too long. A suspend looks like a forward wall-clock jump.
@@ -119,21 +122,32 @@ impl<C: Clock + Clone> EphemeralStore<C> {
             || own >= self.limits.max_per_author
     }
 
-    /// Checks, in order: signature, mode, future skew, expiry, duplicate or
-    /// equivocation, limits.
+    /// [`EphemeralStore::insert_within`] the longest lifetime.
     pub fn insert(&mut self, msg: SignedMessage) -> Result<InsertOutcome, EphemeralError> {
+        self.insert_within(msg, Lifetime::MAX)
+    }
+
+    /// Stores `msg` until its sending date plus its lifetime, brought down to
+    /// `max`, the limit of its room ([`clamp`]): only the local expiry
+    /// changes, the message is kept as signed. Checks, in order: signature,
+    /// mode, future skew, expiry, duplicate or equivocation, limits.
+    pub fn insert_within(
+        &mut self,
+        msg: SignedMessage,
+        max: Lifetime,
+    ) -> Result<InsertOutcome, EphemeralError> {
         msg.verify().map_err(EphemeralError::Invalid)?;
-        if msg.message.mode != MessageMode::Ephemeral {
+        let Some(lifetime) = clamp(msg.message.mode, max).lifetime() else {
             return Err(EphemeralError::NotEphemeral);
-        }
+        };
         let wall = self.clock.wall().0;
         let sent = msg.message.sent_at.0;
         let skew_ms = MAX_FUTURE_SKEW.as_millis() as u64;
-        let ttl_ms = EPHEMERAL_TTL.as_millis() as u64;
+        let lifetime_ms = lifetime.duration().as_millis() as u64;
         if sent > wall.saturating_add(skew_ms) {
             return Err(EphemeralError::TooFarInFuture);
         }
-        let expiry = sent.saturating_add(ttl_ms);
+        let expiry = sent.saturating_add(lifetime_ms);
         if expiry <= wall {
             return Err(EphemeralError::Expired);
         }
@@ -205,7 +219,7 @@ impl<C: Clock + Clone> EphemeralStore<C> {
         let mut hours: BTreeMap<Bucket, BucketSum> = BTreeMap::new();
         for m in self.messages(room) {
             if m.message.sent_at >= since {
-                let bucket = Bucket::of(MessageMode::Ephemeral, m.message.sent_at);
+                let bucket = Bucket::of(m.message.mode, m.message.sent_at);
                 hours
                     .entry(bucket)
                     .or_insert(BucketSum::EMPTY)
@@ -222,7 +236,7 @@ impl<C: Clock + Clone> EphemeralStore<C> {
             .into_iter()
             .filter(|m| {
                 m.message.sent_at >= since
-                    && Bucket::of(MessageMode::Ephemeral, m.message.sent_at) == Bucket::Hour(hour)
+                    && Bucket::of(m.message.mode, m.message.sent_at) == Bucket::Hour(hour)
             })
             .map(|m| KeyEntry {
                 key: m.key(),
@@ -243,6 +257,29 @@ impl<C: Clock + Clone> EphemeralStore<C> {
         let by_mono = e.deadline - now;
         let by_wall = Duration::from_millis(e.expiry_wall - wall);
         Some(by_mono.min(by_wall))
+    }
+
+    /// Brings the end of `room`'s messages down to their sending date plus
+    /// `max`, the room's new limit: never later than the end they had, so a
+    /// raised limit lengthens nothing. Returns how many ended sooner; those
+    /// already over go at the next [`EphemeralStore::purge_expired`].
+    pub fn shorten(&mut self, room: &RoomId, max: Lifetime) -> usize {
+        let (now, wall) = (self.clock.mono(), self.clock.wall().0);
+        let max_ms = max.duration().as_millis() as u64;
+        let mut moved = 0;
+        for e in self.entries.values_mut() {
+            if e.msg.message.room != *room {
+                continue;
+            }
+            let end = e.msg.message.sent_at.0.saturating_add(max_ms);
+            if end < e.expiry_wall {
+                e.expiry_wall = end;
+                let deadline = now + Duration::from_millis(end.saturating_sub(wall));
+                e.deadline = e.deadline.min(deadline);
+                moved += 1;
+            }
+        }
+        moved
     }
 
     /// Removes expired messages and returns how many were removed.

@@ -10,6 +10,7 @@
 
 use std::fmt;
 
+use akiba_proto::PROTOCOL_VERSION;
 use akiba_proto::chain::{CertFields, CommitCert, LeaveNote, state_digest};
 use akiba_proto::identity::{Identity, PublicIdentity};
 use akiba_proto::message::{RoomId, Timestamp};
@@ -29,8 +30,8 @@ use crate::card::{
 };
 use crate::checks::{self, ProposalKind, Refusal, TreeView};
 use crate::dm::{
-    GROUP_ID_LEN, MAX_PAST_EPOCHS, PADDING_SIZE, encode, join_config, lifetime, openmls,
-    read_key_package, sha256, signer,
+    GROUP_ID_LEN, MAX_PAST_EPOCHS, PADDING_SIZE, encode, lifetime, openmls, read_key_package,
+    sha256, signer,
 };
 use crate::room_checks::{self, CheckedCommit};
 use crate::{
@@ -42,6 +43,28 @@ const JOIN_RECORD_VERSION: u8 = 1;
 const JOIN_DOMAIN: &[u8] = b"akiba/room-join/v1";
 /// Departures opened and not yet committed, kept at most.
 const MAX_OPENED_LEAVES: usize = 100;
+/// Keys of the messages skipped by an author kept, per author and epoch: a
+/// message sealed again for a link that came up late goes out far ahead of
+/// those waiting for other links (up to 1 000 a link, in `akiba-core`), and
+/// these must still open. OpenMLS keeps 5.
+pub const OUT_OF_ORDER_TOLERANCE: u32 = 1_000;
+/// How far ahead of the last one opened from an author a message may be.
+pub const MAXIMUM_FORWARD_DISTANCE: u32 = 1_000;
+
+/// The settings of a room's group, as made, joined or loaded.
+fn room_config() -> MlsGroupJoinConfig {
+    MlsGroupJoinConfig::builder()
+        .wire_format_policy(PURE_CIPHERTEXT_WIRE_FORMAT_POLICY)
+        .padding_size(PADDING_SIZE)
+        .max_past_epochs(MAX_PAST_EPOCHS)
+        .use_ratchet_tree_extension(true)
+        .sender_ratchet_configuration(sender_ratchet())
+        .build()
+}
+
+fn sender_ratchet() -> SenderRatchetConfiguration {
+    SenderRatchetConfiguration::new(OUT_OF_ORDER_TOLERANCE, MAXIMUM_FORWARD_DISTANCE)
+}
 
 /// Saved form: version, own identity, group id, last commit hash, pending own
 /// commit hash, departures opened (hash of the proposal's bytes, who leaves),
@@ -160,7 +183,7 @@ impl PendingRoomJoin {
             };
             // Leaves still carrying their KeyPackage's lifetime may have
             // expired since they were added: see `open_inner`.
-            let staged = StagedWelcome::build_from_welcome(&self.provider, &join_config(), welcome)
+            let staged = StagedWelcome::build_from_welcome(&self.provider, &room_config(), welcome)
                 .map_err(openmls)?
                 .leaf_node_lifetime_policy(LeafNodeLifetimePolicy::Skip)
                 .build()
@@ -250,7 +273,7 @@ impl IncomingRoomCommit {
         let fits = cert.verify().is_ok()
             && leave
             && cert.room == room
-            && cert.state == state_digest(&self.state)
+            && cert.names_state(&self.state)
             && cert.epoch == self.epoch
             && cert.parent == *parent
             && cert.hash == self.hash
@@ -506,6 +529,7 @@ impl RoomGroup {
                 .padding_size(PADDING_SIZE)
                 .max_past_epochs(MAX_PAST_EPOCHS)
                 .use_ratchet_tree_extension(true)
+                .sender_ratchet_configuration(sender_ratchet())
                 .with_group_context_extensions(context)
                 .with_capabilities(capabilities)
                 .with_leaf_node_extensions(leaf_extensions(&card)?)
@@ -632,9 +656,10 @@ impl RoomGroup {
             let hash = sha256(&bytes);
             let staged = g.group.pending_commit().ok_or(MlsError::NoPendingCommit)?;
             let context = context_hash_of(staged.group_context());
-            let state = state_digest(&room_checks::check_context(
-                staged.group_context().extensions(),
-            )?);
+            let state = state_digest(
+                PROTOCOL_VERSION,
+                &room_checks::check_context(staged.group_context().extensions())?,
+            );
             Ok(OwnRoomCommit {
                 epoch,
                 bytes,
@@ -1060,7 +1085,7 @@ impl RoomGroup {
             // Leaves never renewed still carry their KeyPackage's lifetime,
             // checked once by whoever added them: see `open_inner`.
             let verified = MlsGroup::external_commit_builder()
-                .with_config(join_config())
+                .with_config(room_config())
                 .leaf_node_lifetime_policy(LeafNodeLifetimePolicy::Skip)
                 .verify_group(&provider, info)
                 .map_err(openmls)?;
@@ -1113,7 +1138,7 @@ impl RoomGroup {
                 hash,
                 welcome: None,
                 context: room.context_hash(),
-                state: state_digest(&room.state),
+                state: state_digest(PROTOCOL_VERSION, &room.state),
                 leave: None,
                 external: true,
                 rank: Rank::Member,
@@ -1250,9 +1275,15 @@ impl RoomGroup {
             }
             let me = PublicIdentity::from_bytes(&me).map_err(|_| MlsError::Damaged)?;
             let provider = restore(storage)?;
-            let group = MlsGroup::load(provider.storage(), &GroupId::from_slice(group_id))
+            let mut group = MlsGroup::load(provider.storage(), &GroupId::from_slice(group_id))
                 .map_err(|_| MlsError::Damaged)?
                 .ok_or(MlsError::Damaged)?;
+            // Saved before the settings changed: those of today.
+            if *group.configuration() != room_config() {
+                group
+                    .set_configuration(provider.storage(), &room_config())
+                    .map_err(|_| MlsError::Internal)?;
+            }
             if own_pending.is_some() != group.pending_commit().is_some() {
                 return Err(MlsError::Damaged);
             }

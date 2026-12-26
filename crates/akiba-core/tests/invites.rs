@@ -22,7 +22,7 @@ use akiba_messages::permanent::Quota;
 use akiba_mls::branch::Chain;
 use akiba_mls::room::RoomGroup;
 use akiba_proto::identity::{Identity, Nick, PublicIdentity};
-use akiba_proto::message::{MessageMode, RoomId, Timestamp};
+use akiba_proto::message::{Lifetime, MessageMode, RoomId, Timestamp};
 use akiba_proto::phrase::{AbortReason, PhraseMsg, PhraseRoom};
 use akiba_proto::room::{OpRefusal, RoomName, RoomOp, Topic};
 use akiba_proto::room_link::{Parts, RoomBody};
@@ -604,7 +604,9 @@ impl Bench {
         self.relink();
         let before = self.nodes[to].events.len();
         let body = akiba_proto::message::Body::Text(format!("hi from {from}"));
-        self.call(from, |hub, env| hub.send(env, MessageMode::Ephemeral, body));
+        self.call(from, |hub, env| {
+            hub.send(env, MessageMode::Ephemeral(Lifetime::DEFAULT), body)
+        });
         self.settle();
         let heard = self.nodes[to].events[before..]
             .iter()

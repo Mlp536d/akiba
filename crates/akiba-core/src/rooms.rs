@@ -16,7 +16,7 @@
 use std::collections::HashSet;
 use std::fmt;
 
-use akiba_messages::ephemeral::EphemeralError;
+use akiba_messages::ephemeral::{EphemeralError, MAX_FUTURE_SKEW};
 use akiba_messages::permanent::PermanentError;
 use akiba_mls::MlsError;
 use akiba_mls::branch::{Chain, ChainError, Winner};
@@ -26,7 +26,8 @@ use akiba_mls::room::{IncomingRoomCommit, OwnRoomCommit, RoomGroup};
 use akiba_proto::chain::CommitCert;
 use akiba_proto::identity::{Identity, Nick, PublicIdentity};
 use akiba_proto::message::{MessageError, RoomId, Timestamp};
-use akiba_proto::room::{Authority, MAX_MEMBERS, RoomName, RoomOp, RoomState, Topic};
+use akiba_proto::presence::PRESENCE_TIMEOUT;
+use akiba_proto::room::{Authority, MAX_MEMBERS, Mute, RoomName, RoomOp, RoomState, Topic};
 use akiba_store::record::{RecordError, Table};
 use akiba_store::store::{EncryptedStore, StoreError, StoreTxn};
 use akiba_tor::{
@@ -103,6 +104,12 @@ pub enum RoomError {
     /// Not a permanent message here, or not this member's to delete.
     #[error("this message cannot be deleted")]
     CannotDelete,
+    /// It needs its owner or a moderator online, and none is.
+    #[error("the room is closed: no owner or moderator online")]
+    RoomClosed,
+    /// This member is muted here until then.
+    #[error("muted in this room")]
+    Muted { until: Timestamp },
     #[error(transparent)]
     Message(#[from] MessageError),
     #[error(transparent)]
@@ -115,6 +122,77 @@ pub enum RoomError {
     Mls(#[from] MlsError),
     #[error(transparent)]
     Store(#[from] StoreError),
+}
+
+/// The three kinds of room (ADR 0017, section 2). Only private unlisted ones
+/// exist so far; the public and the listed ones come with the lobby.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RoomKind {
+    Public,
+    /// Private, and shown in the lobby.
+    Listed,
+    /// Private, never listed.
+    Unlisted,
+}
+
+fn millis(d: std::time::Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Whether a room of `kind` needs its owner or a moderator online to take
+/// messages: a public or a listed one always, an unlisted one only with
+/// "Moderator required" (ADR 0017, section 4).
+pub fn needs_presence(state: &RoomState, kind: RoomKind) -> bool {
+    match kind {
+        RoomKind::Public | RoomKind::Listed => true,
+        RoomKind::Unlisted => state.settings.moderator_required,
+    }
+}
+
+/// Whether a room of `kind` takes messages at `now`. `last_presence`: the
+/// latest presence of its owner or one of its moderators, as counted; the room
+/// closes [`PRESENCE_TIMEOUT`] after it.
+pub fn is_open(
+    state: &RoomState,
+    kind: RoomKind,
+    last_presence: Option<Timestamp>,
+    now: Timestamp,
+) -> bool {
+    if !needs_presence(state, kind) {
+        return true;
+    }
+    last_presence.is_some_and(|at| {
+        at.0 <= now.0.saturating_add(millis(MAX_FUTURE_SKEW))
+            && now.0.saturating_sub(at.0) < millis(PRESENCE_TIMEOUT)
+    })
+}
+
+/// The mute of `who`, if it is one this clock can believe: made no further
+/// ahead of `now` than the clocks may differ. One dated later counts for
+/// nothing: the state has no clock, so its date is checked here.
+fn believed(state: &RoomState, who: &PublicIdentity, now: Timestamp) -> Option<Mute> {
+    let until = state.mute_of(who)?;
+    let mute = Mute { who: *who, until };
+    (mute.since().0 <= now.0.saturating_add(millis(MAX_FUTURE_SKEW))).then_some(mute)
+}
+
+/// When the mute of `who` ends, if it holds at `now`.
+pub fn muted_until(state: &RoomState, who: &PublicIdentity, now: Timestamp) -> Option<Timestamp> {
+    believed(state, who, now)
+        .filter(|mute| now < mute.until)
+        .map(|mute| mute.until)
+}
+
+/// Whether a message of `who` dated `sent_at` is neither shown nor relayed
+/// at `now`: it comes while `who` is muted, or was written while it was.
+pub fn silenced(
+    state: &RoomState,
+    who: &PublicIdentity,
+    sent_at: Timestamp,
+    now: Timestamp,
+) -> bool {
+    believed(state, who, now)
+        .is_some_and(|mute| now < mute.until || (mute.since() <= sent_at && sent_at < mute.until))
 }
 
 /// The keys of one room, drawn at random for it alone.

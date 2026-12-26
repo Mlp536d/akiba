@@ -18,8 +18,8 @@ use akiba_messages::clock::Clock;
 use akiba_mls::room::RoomGroup;
 use akiba_proto::identity::{Identity, Nick, PublicIdentity};
 use akiba_proto::message::SignedMessage;
-use akiba_proto::message::{Body, MessageKey, MessageMode, RoomId, Timestamp};
-use akiba_proto::room::{Role, RoomName, RoomOp};
+use akiba_proto::message::{Body, Lifetime, MessageKey, MessageMode, RoomId, Timestamp};
+use akiba_proto::room::{Role, RoomName, RoomOp, mute_until};
 use akiba_proto::room_link::RoomBody;
 use akiba_proto::session::RoomInviteId;
 use akiba_proto::wire;
@@ -393,7 +393,7 @@ async fn talk_and_wait(
     words: &str,
     within: Duration,
 ) {
-    let mode = MessageMode::Ephemeral;
+    let mode = MessageMode::Ephemeral(Lifetime::DEFAULT);
     nodes[from].say_in(room, mode, words).await;
     let deadline = Instant::now() + within;
     for (i, node) in nodes.iter_mut().enumerate().filter(|(i, _)| *i != from) {
@@ -627,7 +627,11 @@ async fn back_after_a_day_with_old_neighbours_away_finds_new_ones() {
     tokio::time::advance(s(23 * 3600)).await;
     tokio::time::sleep(s(5)).await;
     online[0]
-        .say_in(room, MessageMode::Ephemeral, "an hour before")
+        .say_in(
+            room,
+            MessageMode::Ephemeral(Lifetime::DEFAULT),
+            "an hour before",
+        )
         .await;
     tokio::time::advance(s(3600)).await;
     tokio::time::sleep(s(5)).await;
@@ -787,7 +791,11 @@ async fn an_absent_member_catches_up_from_neighbours_never_linked_to_the_author(
     net.set_apart(&sam.transport, &nodes[1].home.transport, true);
     let lina = nodes[1].me();
     nodes[1]
-        .say_in(room, MessageMode::Ephemeral, "too old for sam")
+        .say_in(
+            room,
+            MessageMode::Ephemeral(Lifetime::DEFAULT),
+            "too old for sam",
+        )
         .await;
     tokio::time::advance(s(13 * 3600)).await;
     tokio::time::sleep(s(5)).await;
@@ -795,7 +803,11 @@ async fn an_absent_member_catches_up_from_neighbours_never_linked_to_the_author(
         .say_in(room, MessageMode::Permanent, "kept for sam")
         .await;
     nodes[1]
-        .say_in(room, MessageMode::Ephemeral, "still fresh for sam")
+        .say_in(
+            room,
+            MessageMode::Ephemeral(Lifetime::DEFAULT),
+            "still fresh for sam",
+        )
         .await;
     tokio::time::sleep(s(60)).await;
     tokio::time::advance(s(3600)).await;
@@ -834,7 +846,11 @@ async fn history_for_a_newcomer_comes_through_the_mesh_and_only_if_allowed() {
         .say_in(room, MessageMode::Permanent, "written before them")
         .await;
     nodes[1]
-        .say_in(room, MessageMode::Ephemeral, "said before them")
+        .say_in(
+            room,
+            MessageMode::Ephemeral(Lifetime::DEFAULT),
+            "said before them",
+        )
         .await;
     tokio::time::sleep(s(60)).await;
     // ash comes in without the history, pia with it.
@@ -1016,7 +1032,13 @@ async fn flood(
         .map(|i| {
             let body = Body::Text(format!("flood {} {}", i % links, i / links));
             let at = home.clock.wall();
-            let message = SignedMessage::sign(me, room, at, MessageMode::Ephemeral, body);
+            let message = SignedMessage::sign(
+                me,
+                room,
+                at,
+                MessageMode::Ephemeral(Lifetime::DEFAULT),
+                body,
+            );
             let message = message.unwrap();
             let bytes = den.group.seal(me, &wire::encode(&message)).unwrap();
             RoomBody::Live {
@@ -1080,4 +1102,105 @@ async fn a_flooding_member_does_not_delay_the_others() {
     for task in tasks {
         task.abort();
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_mute_and_a_closed_room_reach_the_interface_and_nothing_is_sent() {
+    use akiba_core::events::UserError;
+    let (_net, mut nodes, room) = room_with(&["lina", "mika"], 3).await;
+    let (lina, mika) = (1, 2);
+    let mika_id = nodes[mika].me();
+    for i in [0, lina, mika] {
+        let view = nodes[i].room(room, "in", |r| in_room(r, 3)).await;
+        assert!(view.open && view.muted_until.is_none());
+    }
+    nodes[0].send(Command::Mute { room, who: mika_id }).await;
+    let view = nodes[mika]
+        .room(room, "muted", |r| r.muted_until.is_some())
+        .await;
+    let until = view.muted_until.unwrap();
+    let mode = MessageMode::Ephemeral(Lifetime::DEFAULT);
+    nodes[mika]
+        .send(Command::Send {
+            to: Target::Room(room),
+            mode,
+            body: Body::Text("buy now".into()),
+        })
+        .await;
+    let refused = nodes[mika]
+        .wait("refused", |e| match e {
+            Event::Error(e @ UserError::Muted { .. }) => Some(e.clone()),
+            _ => None,
+        })
+        .await;
+    assert_eq!(refused, UserError::Muted { until });
+    assert!(!reads_within(&mut nodes[lina], room, "buy now", s(30)).await);
+
+    // Moderator required, then the owner goes: closed for the others.
+    let on = Command::ChangeRoom {
+        room,
+        op: RoomOp::ModeratorRequired(true),
+    };
+    nodes[0].send(on).await;
+    let view = nodes[lina]
+        .room(room, "required", |r| r.settings.moderator_required)
+        .await;
+    assert!(view.open, "the owner is online");
+    let kenji = nodes.remove(0);
+    kenji.quit().await;
+    let lina = lina - 1;
+    let view = nodes[lina].room(room, "closed", |r| !r.open).await;
+    assert!(!view.open);
+    nodes[lina]
+        .send(Command::Send {
+            to: Target::Room(room),
+            mode,
+            body: Body::Text("anyone?".into()),
+        })
+        .await;
+    let refused = nodes[lina]
+        .wait("refused", |e| match e {
+            Event::Error(e @ UserError::RoomClosed) => Some(e.clone()),
+            _ => None,
+        })
+        .await;
+    assert_eq!(refused.to_string(), "Closed: no owner or moderator online");
+}
+
+#[tokio::test(start_paused = true)]
+async fn muting_someone_muted_for_longer_is_said_to_its_author() {
+    let (_net, mut nodes, room) = room_with(&["mika"], 2).await;
+    let mika = 1;
+    let mika_id = nodes[mika].me();
+    // Ends a little later than any mute made from now: a clock a bit ahead.
+    let ahead = Timestamp(nodes[0].home.clock.wall().0 + 4 * 60_000);
+    let until = mute_until(ahead);
+    let longer = Command::ChangeRoom {
+        room,
+        op: RoomOp::Mute {
+            who: mika_id,
+            until,
+        },
+    };
+    nodes[0].send(longer).await;
+    nodes[mika]
+        .room(room, "muted", |r| r.muted_until == Some(until))
+        .await;
+    nodes[0].send(Command::Mute { room, who: mika_id }).await;
+    let refused = nodes[0]
+        .wait("refused", |e| match e {
+            Event::Error(e) => Some(e.clone()),
+            _ => None,
+        })
+        .await;
+    assert_eq!(refused.to_string(), "Already muted for longer");
+    // Nothing was committed: the mute ends when it did.
+    nodes[mika].seen.retain(|e| !matches!(e, Event::Rooms(_)));
+    let ends = nodes[mika]
+        .within(s(30), |e| match e {
+            Event::Rooms(list) => list.iter().find(|r| r.room == room).map(|r| r.muted_until),
+            _ => None,
+        })
+        .await;
+    assert!(ends.iter().all(|end| *end == Some(until)), "{ends:?}");
 }

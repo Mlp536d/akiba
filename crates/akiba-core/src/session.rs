@@ -441,7 +441,7 @@ pub struct DmSession {
     /// Targets of the deletions sent in this session.
     sent_deletions: HashSet<MessageKey>,
     /// The contact's permanent messages were refused for space here; the own ones
-    /// there, which then wait for the next session.
+    /// there, which are lost if it ends first.
     full_here: bool,
     full_there: bool,
     in_flight: HashMap<MessageKey, Duration>,
@@ -887,7 +887,9 @@ impl DmSession {
                         }
                         Ok(())
                     }
-                    // Only stops the own permanent messages until the next session.
+                    // No room over there: this session sends no more permanent
+                    // messages. What stays unacknowledged is refused and dropped
+                    // when the contact goes offline (ADR 0016).
                     DmPayload::Full(key) => {
                         if key.author == self.pair.me {
                             self.in_flight.remove(&key);
@@ -945,7 +947,7 @@ impl DmSession {
             return Ok(());
         }
         let new = match message.message.mode {
-            MessageMode::Ephemeral => match env.ephemeral.insert(message.clone()) {
+            MessageMode::Ephemeral(_) => match env.ephemeral.insert(message.clone()) {
                 Ok(outcome) => outcome == InsertOutcome::Inserted,
                 // Dated too far ahead, expired, contradictory, or no room left.
                 Err(e) => {
@@ -1063,11 +1065,10 @@ impl DmSession {
         if free == 0 {
             return Ok(());
         }
-        let route = (&self.pair.me, &self.pair.peer, &self.room);
         let permanent = !self.full_there;
         let waiting = env
             .outbox
-            .next(env.store, env.clock, route, &self.sent, free, permanent)?;
+            .next(env.clock, &self.pair.peer, &self.sent, free, permanent);
         for message in waiting {
             let key = message.key();
             self.seal(env, &DmPayload::Message(message), out)?;

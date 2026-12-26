@@ -60,7 +60,7 @@ impl Since {
 
     pub fn from(&self, mode: MessageMode) -> Timestamp {
         match mode {
-            MessageMode::Ephemeral => self.ephemeral,
+            MessageMode::Ephemeral(_) => self.ephemeral,
             MessageMode::Permanent => self.permanent,
         }
     }

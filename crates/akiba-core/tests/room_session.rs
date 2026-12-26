@@ -5,6 +5,7 @@ use std::collections::{BTreeSet, VecDeque};
 use std::path::Path;
 use std::time::Duration;
 
+use akiba_core::events::UserError;
 use akiba_core::outbox::Outbox;
 use akiba_core::room_link::Access;
 use akiba_core::room_session::{Outs, RoomHub, RoomOut};
@@ -13,14 +14,17 @@ use akiba_core::session::{CloseReason, Env};
 use akiba_messages::clock::{Clock, ManualClock};
 use akiba_messages::ephemeral::EphemeralStore;
 use akiba_messages::permanent::{PermanentLog, Quota, StoredEntry};
+use akiba_mls::MlsError;
 use akiba_mls::branch::Chain;
+use akiba_mls::checks::Refusal;
 use akiba_mls::room::RoomGroup;
 use akiba_proto::chain::{CertFields, CommitCert, LeaveNote};
 use akiba_proto::identity::{Identity, Nick, PublicIdentity};
 use akiba_proto::message::{
-    Body, MessageId, MessageKey, MessageMode, RoomId, SignedMessage, Timestamp,
+    Body, Lifetime, MessageId, MessageKey, MessageMode, RoomId, SignedMessage, Timestamp,
 };
-use akiba_proto::room::{Rank, RoomName, RoomOp, Topic};
+use akiba_proto::presence::SignedPresence;
+use akiba_proto::room::{OpRefusal, Rank, RoomName, RoomOp, Topic, mute_until};
 use akiba_proto::room_link::{Parts, RoomBody};
 use akiba_proto::wire;
 use akiba_store::kdf::KdfParams;
@@ -544,7 +548,7 @@ impl Bench {
     fn assert_all_talk(&mut self, members: &[usize]) {
         for &from in members {
             let line = format!("{} at {:?}", self.nodes[from].nick, self.clock.mono());
-            self.say(from, MessageMode::Ephemeral, &line);
+            self.say(from, MessageMode::Ephemeral(Lifetime::DEFAULT), &line);
             // Within the pace of a link.
             self.pass(secs(11));
             for &to in members.iter().filter(|to| **to != from) {
@@ -568,7 +572,7 @@ fn four_members_see_each_others_messages() {
     for &i in &all {
         let text = format!("hello from {}", bench.nodes[i].nick);
         let mode = if i % 2 == 0 {
-            MessageMode::Ephemeral
+            MessageMode::Ephemeral(Lifetime::DEFAULT)
         } else {
             MessageMode::Permanent
         };
@@ -879,7 +883,7 @@ fn a_member_who_leaves_is_committed_by_another() {
     assert!(matches!(
         bench.try_call(sam, |hub, env| hub.send(
             env,
-            MessageMode::Ephemeral,
+            MessageMode::Ephemeral(Lifetime::DEFAULT),
             Body::Text("still there?".into())
         )),
         Err(RoomError::NotMember)
@@ -1063,7 +1067,7 @@ fn a_departure_with_a_bad_note_blocks_nobody() {
     let note = LeaveNote::sign(&node.id, RoomId([7; 32]), epoch);
     let proposal = request.proposal;
     bench.inject(mallory, 0, RoomBody::Leave { proposal, note });
-    bench.say(0, MessageMode::Ephemeral, "still here");
+    bench.say(0, MessageMode::Ephemeral(Lifetime::DEFAULT), "still here");
     bench.deliver();
     assert_eq!(bench.heard(1), ["still here"]);
 }
@@ -1368,7 +1372,11 @@ fn a_message_sent_while_leaving_is_still_delivered() {
     let mut bench = Bench::with(&["lina", "sam"]);
     let (lina, sam) = (1, 2);
     bench.call(sam, |hub, env| hub.leave(env));
-    bench.say(lina, MessageMode::Ephemeral, "before you go");
+    bench.say(
+        lina,
+        MessageMode::Ephemeral(Lifetime::DEFAULT),
+        "before you go",
+    );
     bench.deliver();
     assert_eq!(bench.room(sam).status, RoomStatus::Leaving);
     assert_eq!(bench.heard(sam), ["before you go"]);
@@ -1484,7 +1492,11 @@ fn a_new_message_goes_on_to_the_other_neighbours_only() {
     bench.cut(kenji, noor);
     bench.cut(kenji, sam);
     let start = bench.sent.len();
-    let key = bench.say(kenji, MessageMode::Ephemeral, "tea at five");
+    let key = bench.say(
+        kenji,
+        MessageMode::Ephemeral(Lifetime::DEFAULT),
+        "tea at five",
+    );
     bench.deliver();
     for to in [lina, noor, sam] {
         assert!(
@@ -1529,7 +1541,7 @@ fn a_new_message_goes_on_to_the_other_neighbours_only() {
     let message = bench.signed(
         mallory,
         bench.clock.wall(),
-        MessageMode::Ephemeral,
+        MessageMode::Ephemeral(Lifetime::DEFAULT),
         "through kenji",
     );
     let live = bench.live(mallory, &message);
@@ -1571,7 +1583,11 @@ fn a_false_live_sent_first_does_not_block_the_real_one() {
     let (kenji, lina) = (0, 1);
     bench.cut(kenji, lina);
     let first = bench.say(lina, MessageMode::Permanent, "the real one");
-    let second = bench.say(lina, MessageMode::Ephemeral, "the second");
+    let second = bench.say(
+        lina,
+        MessageMode::Ephemeral(Lifetime::DEFAULT),
+        "the second",
+    );
 
     // Before them, mallory sends bytes that cannot be read under the key of
     // the first...
@@ -1588,7 +1604,7 @@ fn a_false_live_sent_first_does_not_block_the_real_one() {
     let own = bench.signed(
         mallory,
         bench.clock.wall(),
-        MessageMode::Ephemeral,
+        MessageMode::Ephemeral(Lifetime::DEFAULT),
         "not the second",
     );
     let fake = bench.live_as(mallory, second, &own);
@@ -1606,6 +1622,58 @@ fn a_false_live_sent_first_does_not_block_the_real_one() {
     assert!(bench.heard_once(kenji, "not the second"));
 }
 
+/// On the live path a relay cannot change a message: it carries the bytes the
+/// author sealed, and one it seals again has a sender other than the author,
+/// so it is dropped. What this shows is that the copy with another lifetime
+/// is neither shown nor relayed nor stored, and that the real one still passes.
+/// That the signature itself breaks on the way is shown on the catch-up path,
+/// where a relay hands over a `SignedMessage`
+/// (`a_lifetime_changed_in_catch_up_is_refused_and_the_real_one_passes` in
+/// `catch_up.rs`); the case of public rooms, signed without MLS, comes in part B.
+#[test]
+fn a_relayed_message_with_another_lifetime_is_refused_and_the_real_one_passes() {
+    let mut bench = Bench::with(&["lina"]);
+    let (kenji, lina) = (0, 1);
+    let sam = bench.add_raw(kenji, "sam");
+    let mika = bench.add_raw(kenji, "mika");
+    // sam writes for an hour; mika, a member on the way, makes it last a day
+    // and seals it again, as the bytes sam sealed cannot be changed.
+    let real = bench.signed(
+        sam,
+        bench.clock.wall(),
+        MessageMode::Ephemeral(Lifetime::H1),
+        "for an hour",
+    );
+    let mut longer = real.clone();
+    longer.message.mode = MessageMode::Ephemeral(Lifetime::H24);
+    assert!(longer.verify().is_err());
+    let forged = bench.live(mika, &longer);
+    bench.inject(mika, kenji, forged);
+    bench.deliver();
+    assert!(!bench.heard_once(kenji, "for an hour"));
+    assert!(!bench.heard_once(lina, "for an hour"));
+    assert_eq!(bench.lives(kenji, lina, &real.key()), 0, "not relayed");
+    assert!(bench.nodes[kenji].ephemeral.get(&real.key()).is_none());
+
+    // The real one, from another neighbour, passes and keeps its hour.
+    let live = bench.live(sam, &real);
+    bench.inject(sam, kenji, live);
+    bench.deliver();
+    assert!(bench.heard_once(kenji, "for an hour"));
+    assert!(bench.heard_once(lina, "for an hour"));
+    for i in [kenji, lina] {
+        let kept = bench.nodes[i].ephemeral.get(&real.key()).unwrap();
+        assert_eq!(kept.message.mode, MessageMode::Ephemeral(Lifetime::H1));
+        assert_eq!(
+            bench.nodes[i].ephemeral.remaining(&real.key()),
+            Some(secs(3600))
+        );
+    }
+    assert_eq!(bench.hung_up(kenji, sam), None);
+    bench.pass(secs(3600));
+    assert!(bench.nodes[kenji].ephemeral.get(&real.key()).is_none());
+}
+
 #[test]
 fn a_key_that_does_not_match_the_message_cuts_the_link() {
     let mut bench = Bench::with(&["lina"]);
@@ -1617,7 +1685,7 @@ fn a_key_that_does_not_match_the_message_cuts_the_link() {
         let message = bench.signed(
             mallory,
             bench.clock.wall(),
-            MessageMode::Ephemeral,
+            MessageMode::Ephemeral(Lifetime::DEFAULT),
             &format!("named wrong {n}"),
         );
         let named = message.key();
@@ -1654,7 +1722,7 @@ fn a_message_with_a_false_signature_cuts_the_link() {
     let message = bench.signed(
         mallory,
         bench.clock.wall(),
-        MessageMode::Ephemeral,
+        MessageMode::Ephemeral(Lifetime::DEFAULT),
         "signed by another",
     );
     let other = Identity::generate();
@@ -1733,7 +1801,11 @@ fn nothing_is_relayed_to_a_former_member_link() {
     bench.settle();
     assert!(!bench.is_in(lina, orin));
     assert!(bench.links.contains(&pair(lina, orin)), "still linked");
-    let key = bench.say(kenji, MessageMode::Ephemeral, "after the kick");
+    let key = bench.say(
+        kenji,
+        MessageMode::Ephemeral(Lifetime::DEFAULT),
+        "after the kick",
+    );
     bench.deliver();
     assert!(bench.heard_once(lina, "after the kick"));
     assert_eq!(bench.lives(lina, orin, &key), 0);
@@ -1750,7 +1822,7 @@ fn an_author_past_its_limit_is_stored_but_not_relayed() {
         let message = bench.signed(
             mallory,
             bench.clock.wall(),
-            MessageMode::Ephemeral,
+            MessageMode::Ephemeral(Lifetime::DEFAULT),
             &format!("line {n}"),
         );
         keys.push(message.key());
@@ -1765,7 +1837,12 @@ fn an_author_past_its_limit_is_stored_but_not_relayed() {
     assert_eq!(relayed[30], 0);
     // The next period, relayed again.
     bench.clock.advance(secs(10));
-    let message = bench.signed(mallory, bench.clock.wall(), MessageMode::Ephemeral, "later");
+    let message = bench.signed(
+        mallory,
+        bench.clock.wall(),
+        MessageMode::Ephemeral(Lifetime::DEFAULT),
+        "later",
+    );
     let live = bench.live(mallory, &message);
     bench.inject(mallory, kenji, live);
     assert_eq!(bench.lives(kenji, lina, &message.key()), 1);
@@ -1779,7 +1856,7 @@ fn a_link_past_300_messages_in_10s_is_cut() {
         let message = bench.signed(
             mallory,
             bench.clock.wall(),
-            MessageMode::Ephemeral,
+            MessageMode::Ephemeral(Lifetime::DEFAULT),
             &format!("{n}"),
         );
         let live = bench.live(mallory, &message);
@@ -1800,7 +1877,11 @@ fn a_message_opened_late_is_relayed_when_opened() {
     bench.call(kenji, |hub, env| hub.request(env, topic("later"), None));
     bench.settle();
     bench.cut(kenji, sam);
-    let key = bench.say(sam, MessageMode::Ephemeral, "from the next epoch");
+    let key = bench.say(
+        sam,
+        MessageMode::Ephemeral(Lifetime::DEFAULT),
+        "from the next epoch",
+    );
 
     // lina reads the message before the commit it was sealed after.
     bench.link(lina, noor);
@@ -1824,7 +1905,12 @@ fn a_message_from_before_a_newcomer_came_is_not_relayed_to_it() {
     bench.cut(noor, mallory);
     // A message dated before noor came, sealed now: as one written alone and
     // sent once the author is back.
-    let message = bench.signed(mallory, before, MessageMode::Ephemeral, "old news");
+    let message = bench.signed(
+        mallory,
+        before,
+        MessageMode::Ephemeral(Lifetime::DEFAULT),
+        "old news",
+    );
     let live = bench.live(mallory, &message);
     bench.inject(mallory, lina, live);
     bench.deliver();
@@ -1853,4 +1939,572 @@ fn a_busy_member_says_so_and_hangs_up() {
         |e| matches!(e, RoomOut::Busy { who } if *who == kenji_id)
     ));
     assert_eq!(bench.hung_up(lina, kenji), Some(CloseReason::Peer));
+}
+
+#[test]
+fn a_day_long_message_lives_4_h_in_a_room_capped_at_4_h() {
+    let mut bench = Bench::with(&["lina"]);
+    let (kenji, lina) = (0, 1);
+    let cap = RoomOp::MaxLifetime(Lifetime::H4);
+    bench.call(kenji, |hub, env| hub.request(env, cap, None));
+    bench.settle();
+    for i in [kenji, lina] {
+        let max = bench.room(i).group.state().settings.max_lifetime;
+        assert_eq!(max, Lifetime::H4);
+    }
+    // sam, who came after, writes for a day anyway.
+    let sam = bench.add_raw(kenji, "sam");
+    let day = bench.signed(
+        sam,
+        bench.clock.wall(),
+        MessageMode::Ephemeral(Lifetime::H24),
+        "for a day",
+    );
+    let live = bench.live(sam, &day);
+    bench.inject(sam, kenji, live);
+    bench.deliver();
+    for i in [kenji, lina] {
+        assert!(bench.heard_once(i, "for a day"));
+        // Kept and relayed as signed; only its end here moves.
+        let kept = bench.nodes[i].ephemeral.get(&day.key()).unwrap();
+        assert_eq!(kept.message.mode, MessageMode::Ephemeral(Lifetime::H24));
+        assert_eq!(
+            bench.nodes[i].ephemeral.remaining(&day.key()),
+            Some(secs(4 * 3600))
+        );
+    }
+    // A member's own message is signed for the room's longest lifetime.
+    let own = bench.say(lina, MessageMode::Ephemeral(Lifetime::H24), "mine");
+    bench.deliver();
+    for i in [kenji, lina] {
+        let kept = bench.nodes[i].ephemeral.get(&own).unwrap();
+        assert_eq!(kept.message.mode, MessageMode::Ephemeral(Lifetime::H4));
+    }
+    bench.pass(secs(4 * 3600));
+    for i in [kenji, lina] {
+        assert!(bench.nodes[i].ephemeral.get(&day.key()).is_none());
+        assert!(bench.nodes[i].ephemeral.get(&own).is_none());
+    }
+}
+
+#[test]
+fn held_messages_follow_a_lowered_max_lifetime_and_never_a_raised_one() {
+    let mut bench = Bench::with(&["lina"]);
+    let (kenji, lina) = (0, 1);
+    let early = bench.say(lina, MessageMode::Ephemeral(Lifetime::H24), "early");
+    bench.deliver();
+    let sent = bench.nodes[kenji]
+        .ephemeral
+        .get(&early)
+        .unwrap()
+        .message
+        .sent_at;
+    bench.pass(secs(3600));
+    let left = |bench: &Bench, i: usize| bench.nodes[i].ephemeral.remaining(&early);
+    let until = |bench: &Bench, hours: u64| {
+        Some(Duration::from_millis(
+            sent.0 + hours * 3_600_000 - bench.clock.wall().0,
+        ))
+    };
+    for i in [kenji, lina] {
+        assert_eq!(left(&bench, i), until(&bench, 24));
+    }
+    let set = |max| RoomOp::MaxLifetime(max);
+    bench.call(kenji, |hub, env| hub.request(env, set(Lifetime::H4), None));
+    bench.settle();
+    for i in [kenji, lina] {
+        assert_eq!(
+            bench.room(i).group.state().settings.max_lifetime,
+            Lifetime::H4
+        );
+        assert_eq!(left(&bench, i), until(&bench, 4), "brought down");
+    }
+    // Raised again: what is held keeps its end.
+    bench.call(kenji, |hub, env| hub.request(env, set(Lifetime::H24), None));
+    bench.settle();
+    for i in [kenji, lina] {
+        assert_eq!(
+            bench.room(i).group.state().settings.max_lifetime,
+            Lifetime::MAX
+        );
+        assert_eq!(left(&bench, i), until(&bench, 4), "never lengthened");
+    }
+    let wait = until(&bench, 4).unwrap();
+    bench.pass(wait);
+    for i in [kenji, lina] {
+        assert!(bench.nodes[i].ephemeral.get(&early).is_none());
+    }
+}
+
+// Presence of the owner and the moderators, "Moderator required", mutes.
+
+impl Bench {
+    /// kenji turns "Moderator required" on.
+    fn require_moderator(&mut self) {
+        let on = RoomOp::ModeratorRequired(true);
+        self.call(0, |hub, env| hub.request(env, on, None));
+        self.settle();
+        for i in 0..self.nodes.len() {
+            if self.nodes[i].hub.is_some() {
+                assert!(self.room(i).group.state().settings.moderator_required);
+            }
+        }
+    }
+
+    /// Time passes as in an app: a tick every 10 s at most, the frames going.
+    fn run(&mut self, d: Duration) {
+        let mut left = d;
+        while !left.is_zero() {
+            let step = left.min(secs(10));
+            self.pass(step);
+            left -= step;
+        }
+    }
+
+    fn open(&self, i: usize) -> bool {
+        let hub = self.nodes[i].hub.as_ref().unwrap();
+        hub.is_open(self.clock.wall())
+    }
+
+    /// A presence of `by`, dated now.
+    fn presence(&self, by: usize) -> RoomBody {
+        let at = self.clock.wall();
+        RoomBody::Presence(SignedPresence::sign(&self.nodes[by].id, self.id(), at))
+    }
+
+    /// The presences `from` sent to `to` since `start`.
+    fn presences(&self, start: usize, from: usize, to: usize) -> usize {
+        self.sent[start..]
+            .iter()
+            .filter(|(f, t, b)| (*f, *t) == (from, to) && matches!(b, RoomBody::Presence(_)))
+            .count()
+    }
+
+    /// The room closed for `i`, as its hub said.
+    fn closed_for(&self, i: usize) -> bool {
+        self.saw(i, |e| matches!(e, RoomOut::OpenChanged(false)))
+    }
+
+    /// `message` sealed by `i`, a member with a hub, as its hub never would.
+    fn sealed_by_hub(&mut self, i: usize, message: &SignedMessage) -> RoomBody {
+        let node = &mut self.nodes[i];
+        let mut room = node.hub.take().unwrap().into_room();
+        let bytes = room.group.seal(&node.id, &wire::encode(message)).unwrap();
+        node.hub = Some(RoomHub::open(room));
+        let linked: Vec<usize> = (0..self.nodes.len())
+            .filter(|o| *o != i && self.links.contains(&pair(i, *o)))
+            .collect();
+        for other in linked {
+            let who = self.who(other);
+            self.call(i, |hub, env| hub.link_up(env, who, Access::Member));
+        }
+        RoomBody::Live {
+            key: message.key(),
+            bytes,
+        }
+    }
+
+    fn mute(&mut self, by: usize, who: usize) {
+        let op = RoomOp::Mute {
+            who: self.who(who),
+            until: mute_until(self.clock.wall()),
+        };
+        self.call(by, |hub, env| hub.request(env, op, None));
+        self.settle();
+    }
+}
+
+#[test]
+fn moderator_required_is_off_by_default() {
+    let mut bench = Bench::with(&["lina", "sam"]);
+    let (kenji, lina, sam) = (0, 1, 2);
+    assert!(!bench.room(sam).group.state().settings.moderator_required);
+    // Neither the owner nor a moderator online, for long.
+    bench.isolate(kenji);
+    bench.pass(minutes(10));
+    for i in [lina, sam] {
+        assert!(bench.open(i), "{}", bench.nodes[i].nick);
+    }
+    let line = "still open";
+    bench.say(sam, MessageMode::Ephemeral(Lifetime::DEFAULT), line);
+    bench.deliver();
+    assert!(bench.heard_once(lina, line));
+    // No presence is sent where none is needed.
+    assert!(
+        bench
+            .sent
+            .iter()
+            .all(|(_, _, b)| !matches!(b, RoomBody::Presence(_)))
+    );
+}
+
+#[test]
+fn moderator_required_closes_the_room_after_3_min_without_presence() {
+    let mut bench = Bench::with(&["lina", "sam", "noor"]);
+    let (kenji, lina, sam, noor) = (0, 1, 2, 3);
+    let op = RoomOp::Op(bench.who(lina));
+    bench.call(kenji, |hub, env| hub.request(env, op, None));
+    bench.settle();
+    bench.require_moderator();
+    // Online, the owner and the moderator keep it open.
+    bench.run(minutes(5));
+    for i in [sam, noor] {
+        assert!(bench.open(i));
+        assert!(!bench.closed_for(i));
+    }
+    for i in [kenji, lina] {
+        assert!(bench.presences(0, i, sam) > 0, "{}", bench.nodes[i].nick);
+    }
+    // Both go; the last presence comes through noor.
+    bench.isolate(kenji);
+    bench.isolate(lina);
+    let last = bench.presence(lina);
+    bench.inject(noor, sam, last);
+    bench.run(secs(179));
+    assert!(bench.open(sam));
+    bench.run(secs(1));
+    assert!(!bench.open(sam));
+    assert!(bench.closed_for(sam));
+    // The owner and the moderators themselves never find it closed.
+    assert!(bench.open(kenji) && bench.open(lina));
+    // Back: open again at its first presence.
+    bench.link(lina, sam);
+    bench.deliver();
+    assert!(bench.open(sam));
+    assert!(bench.saw(sam, |e| matches!(e, RoomOut::OpenChanged(true))));
+}
+
+#[test]
+fn a_one_minute_drop_of_the_only_moderator_keeps_the_room_open() {
+    let mut bench = Bench::with(&["lina", "sam", "noor"]);
+    let (kenji, lina, sam, noor) = (0, 1, 2, 3);
+    let op = RoomOp::Op(bench.who(lina));
+    bench.call(kenji, |hub, env| hub.request(env, op, None));
+    bench.settle();
+    bench.require_moderator();
+    bench.isolate(kenji);
+    bench.run(minutes(2));
+    // lina is the only one online; her link drops for a minute.
+    bench.isolate(lina);
+    bench.run(secs(60));
+    for i in [sam, noor] {
+        assert!(bench.open(i), "{}", bench.nodes[i].nick);
+    }
+    bench.link_all(&[lina, sam, noor]);
+    bench.run(minutes(4));
+    for i in [sam, noor] {
+        assert!(bench.open(i), "{}", bench.nodes[i].nick);
+        assert!(
+            !bench.closed_for(i),
+            "never offline: {}",
+            bench.nodes[i].nick
+        );
+    }
+    // Gone 3 min: closed for everyone, and a message is refused, not lost.
+    bench.isolate(lina);
+    bench.run(secs(181));
+    for i in [sam, noor] {
+        assert!(!bench.open(i), "{}", bench.nodes[i].nick);
+        assert!(bench.closed_for(i), "{}", bench.nodes[i].nick);
+    }
+    let start = bench.sent.len();
+    let body = Body::Text("anyone?".into());
+    let refused = bench.try_call(sam, |hub, env| {
+        hub.send(env, MessageMode::Ephemeral(Lifetime::DEFAULT), body)
+    });
+    assert!(matches!(refused, Err(RoomError::RoomClosed)), "{refused:?}");
+    bench.deliver();
+    assert!(!bench.heard(noor).contains(&"anyone?".to_owned()));
+    assert_eq!(bench.sent.len(), start);
+}
+
+#[test]
+fn writing_in_a_closed_room_says_why() {
+    let mut bench = Bench::with(&["sam", "noor"]);
+    let (kenji, sam, noor) = (0, 1, 2);
+    bench.require_moderator();
+    bench.isolate(kenji);
+    bench.pass(secs(181));
+    assert!(!bench.open(sam));
+    let before = bench.nodes[sam].events.len();
+    let start = bench.sent.len();
+    let body = Body::Text("hello?".into());
+    let refused = bench.try_call(sam, |hub, env| {
+        hub.send(env, MessageMode::Ephemeral(Lifetime::DEFAULT), body)
+    });
+    let Err(e) = refused else {
+        panic!("sent in a closed room");
+    };
+    let shown = UserError::from(e);
+    assert_eq!(shown, UserError::RoomClosed);
+    assert_eq!(shown.to_string(), "Closed: no owner or moderator online");
+    // Nothing shown as sent, nothing on the wire, nothing waiting to go.
+    assert_eq!(bench.nodes[sam].events.len(), before);
+    bench.pass(secs(11));
+    assert_eq!(
+        bench.sent[start..]
+            .iter()
+            .filter(|(_, _, b)| matches!(b, RoomBody::Live { .. }))
+            .count(),
+        0
+    );
+    let (me, room) = (bench.who(sam), bench.id());
+    let node = &mut bench.nodes[sam];
+    let waiting = node
+        .outbox
+        .next_in_room(node.store.as_ref().unwrap(), &bench.clock, &me, &room, 10)
+        .unwrap();
+    assert!(waiting.is_empty());
+    assert!(!bench.heard(noor).contains(&"hello?".to_owned()));
+}
+
+#[test]
+fn a_presence_from_a_plain_member_is_ignored() {
+    let mut bench = Bench::with(&["lina", "sam", "noor"]);
+    let (kenji, lina, sam, noor) = (0, 1, 2, 3);
+    bench.require_moderator();
+    bench.isolate(kenji);
+    bench.pass(secs(181));
+    assert!(!bench.open(sam));
+    // noor, a plain member, says it is there: not counted, not passed on.
+    let start = bench.sent.len();
+    let plain = bench.presence(noor);
+    bench.inject(noor, sam, plain);
+    bench.deliver();
+    assert!(!bench.open(sam));
+    assert_eq!(bench.presences(start, sam, lina), 0);
+    assert_eq!(bench.hung_up(sam, noor), None);
+    // The owner's own, relayed by noor: counted, and passed on to lina.
+    let owner = bench.presence(kenji);
+    bench.inject(noor, sam, owner);
+    bench.deliver();
+    assert!(bench.open(sam) && bench.open(lina));
+    assert_eq!(bench.presences(start, sam, lina), 1);
+    assert_eq!(bench.presences(start, sam, noor), 0, "never back");
+}
+
+#[test]
+fn a_presence_is_checked_before_it_is_used_or_relayed() {
+    let mut bench = Bench::with(&["lina", "sam", "noor"]);
+    let (kenji, lina, sam, noor) = (0, 1, 2, 3);
+    bench.require_moderator();
+    bench.isolate(kenji);
+    bench.pass(secs(181));
+    let start = bench.sent.len();
+    let wall = bench.clock.wall();
+    let room = bench.id();
+    let kenji_id = &bench.nodes[kenji].id;
+    let dated = |at: u64| RoomBody::Presence(SignedPresence::sign(kenji_id, room, Timestamp(at)));
+    // Too old to count, too far ahead, or of another room.
+    let stale = dated(wall.0 - 180_000);
+    let ahead = dated(wall.0 + 5 * 60_000 + 1);
+    let elsewhere = RoomBody::Presence(SignedPresence::sign(kenji_id, RoomId([7; 32]), wall));
+    for body in [stale, ahead, elsewhere] {
+        bench.inject(noor, sam, body);
+        bench.deliver();
+        assert!(!bench.open(sam));
+    }
+    assert_eq!(bench.presences(start, sam, lina), 0);
+    // A signature that is not the owner's cuts the link it came on.
+    let mut forged = SignedPresence::sign(&bench.nodes[noor].id, room, wall);
+    forged.presence.by = bench.who(kenji);
+    bench.inject(noor, sam, RoomBody::Presence(forged));
+    assert!(!bench.open(sam));
+    assert_eq!(bench.hung_up(sam, noor), Some(CloseReason::Protocol));
+    assert_eq!(bench.presences(start, sam, lina), 0);
+}
+
+#[test]
+fn a_moderator_flooding_presences_is_heard_once_per_half_period() {
+    let mut bench = Bench::with(&["lina", "sam", "noor"]);
+    let (kenji, lina, sam, noor) = (0, 1, 2, 3);
+    bench.require_moderator();
+    bench.isolate(kenji);
+    bench.cut(lina, noor);
+    let start = bench.sent.len();
+    let room = bench.id();
+    for n in 0..20u64 {
+        let at = Timestamp(bench.clock.wall().0 + n);
+        let body = RoomBody::Presence(SignedPresence::sign(&bench.nodes[kenji].id, room, at));
+        bench.inject(lina, sam, body);
+    }
+    bench.deliver();
+    assert_eq!(bench.presences(start, sam, noor), 1);
+    assert_eq!(bench.hung_up(sam, lina), None);
+    // The same again: older than what is kept, never passed on.
+    bench.clock.advance(secs(30));
+    let again = bench.presence(kenji);
+    bench.inject(lina, sam, again.clone());
+    bench.inject(lina, sam, again);
+    bench.deliver();
+    assert_eq!(bench.presences(start, sam, noor), 2);
+}
+
+#[test]
+fn the_owner_cannot_be_muted() {
+    let mut bench = Bench::with(&["lina", "sam"]);
+    let (kenji, lina, sam) = (0, 1, 2);
+    let op = RoomOp::Op(bench.who(lina));
+    bench.call(kenji, |hub, env| hub.request(env, op, None));
+    bench.settle();
+    for by in [kenji, lina] {
+        let op = RoomOp::Mute {
+            who: bench.who(kenji),
+            until: mute_until(bench.clock.wall()),
+        };
+        let refused = bench.try_call(by, |hub, env| hub.request(env, op, None));
+        let Err(e) = refused else {
+            panic!("the owner muted");
+        };
+        assert!(
+            matches!(
+                e,
+                RoomError::Mls(MlsError::Refused(Refusal::Op(OpRefusal::OwnerIsProtected)))
+            ),
+            "{e:?}"
+        );
+        assert_eq!(UserError::from(e), UserError::OwnerIsProtected);
+    }
+    // Nor by a plain member, of anyone.
+    let op = RoomOp::Mute {
+        who: bench.who(lina),
+        until: mute_until(bench.clock.wall()),
+    };
+    assert!(
+        bench
+            .try_call(sam, |hub, env| hub.request(env, op, None))
+            .is_err()
+    );
+    bench.settle();
+    for i in [kenji, lina, sam] {
+        assert!(bench.room(i).group.state().mutes.is_empty());
+    }
+}
+
+#[test]
+fn a_mute_is_made_for_12_h_from_now_only() {
+    let mut bench = Bench::with(&["sam"]);
+    let (kenji, sam) = (0, 1);
+    let wall = bench.clock.wall();
+    for until in [
+        Timestamp(wall.0 + 24 * 3_600_000),
+        Timestamp(wall.0 + 3_600_000),
+        Timestamp(u64::MAX),
+    ] {
+        let op = RoomOp::Mute {
+            who: bench.who(sam),
+            until,
+        };
+        let refused = bench.try_call(kenji, |hub, env| hub.request(env, op, None));
+        assert!(refused.is_err(), "{until:?}");
+    }
+    bench.mute(kenji, sam);
+    assert_eq!(
+        bench.room(sam).group.state().mute_of(&bench.who(sam)),
+        Some(mute_until(wall))
+    );
+}
+
+#[test]
+fn a_muted_member_is_neither_shown_nor_relayed_for_12_h() {
+    let mut bench = Bench::with(&["lina", "mika"]);
+    let (kenji, lina, mika) = (0, 1, 2);
+    // mika reaches lina through kenji only.
+    bench.cut(lina, mika);
+    let muted_at = bench.clock.wall();
+    bench.mute(kenji, mika);
+    // mika's own app says until when, and sends nothing.
+    let hub = bench.nodes[mika].hub.as_ref().unwrap();
+    assert_eq!(
+        hub.muted_until(bench.clock.wall()),
+        Some(mute_until(muted_at))
+    );
+    let body = Body::Text("buy now".into());
+    let refused = bench.try_call(mika, |hub, env| {
+        hub.send(env, MessageMode::Ephemeral(Lifetime::DEFAULT), body)
+    });
+    assert!(
+        matches!(refused, Err(RoomError::Muted { until }) if until == mute_until(muted_at)),
+        "{refused:?}"
+    );
+    // Written anyway, as an honest app does not: neither shown nor relayed.
+    for (n, mode) in [
+        MessageMode::Ephemeral(Lifetime::H24),
+        MessageMode::Permanent,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let spam = bench.signed(mika, bench.clock.wall(), mode, &format!("buy now {n}"));
+        let live = bench.sealed_by_hub(mika, &spam);
+        bench.inject(mika, kenji, live);
+        bench.deliver();
+        assert!(bench.heard(kenji).is_empty(), "{mode:?}");
+        assert_eq!(bench.lives(kenji, lina, &spam.key()), 0, "{mode:?}");
+        assert!(!bench.logged(kenji, &spam.key()), "{mode:?}");
+    }
+    assert!(bench.heard(lina).is_empty());
+    assert_eq!(bench.hung_up(kenji, mika), None);
+    // Still muted a minute before the end, then free again.
+    let end = mute_until(muted_at);
+    bench.pass(Duration::from_millis(end.0 - bench.clock.wall().0) - minutes(1));
+    let hub = bench.nodes[mika].hub.as_ref().unwrap();
+    assert!(hub.muted_until(bench.clock.wall()).is_some());
+    bench.pass(minutes(2));
+    let hub = bench.nodes[mika].hub.as_ref().unwrap();
+    assert_eq!(hub.muted_until(bench.clock.wall()), None);
+    bench.say(mika, MessageMode::Ephemeral(Lifetime::DEFAULT), "sorry");
+    bench.settle();
+    assert!(bench.heard_once(lina, "sorry"));
+    assert!(bench.heard_once(kenji, "sorry"));
+}
+
+#[test]
+fn mls_messages_of_a_muted_member_are_still_relayed() {
+    let mut bench = Bench::with(&["lina", "mika"]);
+    let (kenji, lina, mika) = (0, 1, 2);
+    bench.cut(lina, mika);
+    bench.mute(kenji, mika);
+    // Its own keys, renewed: through kenji to lina.
+    let epoch = bench.epoch(lina);
+    bench.call(mika, |hub, env| hub.renew(env));
+    bench.settle();
+    assert!(bench.epoch(lina) > epoch);
+    bench.assert_agree(&[kenji, lina, mika]);
+    assert!(
+        bench
+            .sent
+            .iter()
+            .any(|(f, t, b)| (*f, *t) == (kenji, lina) && matches!(b, RoomBody::Commit { .. }))
+    );
+    // Its departure: asked, passed on, committed.
+    bench.call(mika, |hub, env| hub.leave(env));
+    bench.settle();
+    for i in [kenji, lina] {
+        assert!(!bench.is_in(i, mika), "{}", bench.nodes[i].nick);
+    }
+}
+
+#[test]
+fn a_hub_that_starts_brings_held_messages_down_to_the_room_max() {
+    let mut bench = Bench::with(&["lina"]);
+    let (kenji, lina) = (0, 1);
+    let cap = RoomOp::MaxLifetime(Lifetime::H4);
+    bench.call(kenji, |hub, env| hub.request(env, cap, None));
+    bench.settle();
+    // Held for a day, from before this room was opened again here.
+    let day = bench.signed(
+        lina,
+        bench.clock.wall(),
+        MessageMode::Ephemeral(Lifetime::H24),
+        "from before",
+    );
+    bench.nodes[kenji].ephemeral.insert(day.clone()).unwrap();
+    let room = bench.nodes[kenji].hub.take().unwrap().into_room();
+    bench.nodes[kenji].hub = Some(RoomHub::open(room));
+    bench.call(kenji, |hub, env| hub.on_tick(env));
+    assert_eq!(
+        bench.nodes[kenji].ephemeral.remaining(&day.key()),
+        Some(secs(4 * 3600))
+    );
 }

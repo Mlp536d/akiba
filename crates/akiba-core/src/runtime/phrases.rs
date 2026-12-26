@@ -68,6 +68,8 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
             mono_end: new.mono_end,
             wall_end: new.wall_end,
             service,
+            cut: 0,
+            spent: false,
         };
         self.issued.insert(id, issued);
         self.out.push_back(Event::PhraseCreated {
@@ -79,16 +81,9 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
 
     /// Someone who has the phrase reached its temporary service.
     pub(super) fn on_phrase_caller(&mut self, invite: InviteId, stream: T::Stream) {
-        let callers = self.connections.values().filter(|c| {
-            matches!(&c.stage, Stage::Exchange(e) if e.id.is_none() && e.invite == Some(invite))
-        });
-        let callers = callers.count();
         let Some(issued) = self.issued.get(&invite) else {
             return;
         };
-        if callers >= MAX_PHRASE_CALLERS {
-            return;
-        }
         let (sealer, opener) = FrameKeys::issuer(issued.keys.handshake_key()).split();
         let card = self.new_card();
         let mut handshake = IssuerHandshake::new(
@@ -106,7 +101,18 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         }
         let side = Side::Issuer(handshake);
         let service = issued.service.clone();
-        let deadline = self.now() + AUTH_TIMEOUT;
+        // The oldest silent caller leaves its place: the person the phrase is for
+        // speaks at once, and must get in even if someone else holds every place.
+        let silent = self.silent_callers(invite);
+        let oldest = silent.iter().copied().min();
+        if let Some(oldest) = oldest.filter(|_| silent.len() >= MAX_PHRASE_CALLERS) {
+            self.connections.remove(&oldest);
+            self.caller_cut(invite);
+            if !self.issued.contains_key(&invite) {
+                return;
+            }
+        }
+        let deadline = self.now() + FIRST_FRAME_DEADLINE;
         let (id, link) = self.connect(stream, Some(service));
         let exchange = Exchange {
             id: None,
@@ -118,6 +124,35 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         };
         let stage = Stage::Exchange(Box::new(exchange));
         self.keep(id, link, Some(deadline), stage);
+    }
+
+    /// The connections of the callers of this phrase that have not said hello yet.
+    fn silent_callers(&self, invite: InviteId) -> Vec<u64> {
+        let silent = self.connections.iter().filter(
+            |(_, c)| matches!(&c.stage, Stage::Exchange(e) if e.silent_caller_of() == Some(invite)),
+        );
+        silent.map(|(id, _)| *id).collect()
+    }
+
+    /// A call closed without a hello: cut, hung up, or saying something else. To
+    /// count once per call. On reaching
+    /// [`MAX_CUT_CALLERS`] the phrase is cancelled, unless it was spent already.
+    pub(super) fn caller_cut(&mut self, invite: InviteId) {
+        let Some(issued) = self.issued.get_mut(&invite).filter(|i| !i.spent) else {
+            return;
+        };
+        issued.cut += 1;
+        if issued.cut < MAX_CUT_CALLERS {
+            return;
+        }
+        // The callers left would keep its service running.
+        for id in self.silent_callers(invite) {
+            self.connections.remove(&id);
+        }
+        self.cancel_phrase(invite);
+        let reason = CancelReason::Contested;
+        self.out
+            .push_back(Event::PhraseCancelled { invite, reason });
     }
 
     pub(super) fn new_card(&self) -> MyCard {
@@ -276,18 +311,26 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
                     let older = UserError::OldVersion { name: None };
                     self.out.push_back(Event::Error(older));
                 }
-                return self.abort(&link, exchange, AbortReason::Invalid);
+                let silent = exchange.silent_caller_of();
+                self.abort(&link, exchange, AbortReason::Invalid);
+                if let Some(invite) = silent {
+                    self.caller_cut(invite);
+                }
+                return;
             }
         };
         if let (None, Some(invite)) = (exchange.id, exchange.invite) {
             // Only a real start spends the phrase.
             if !matches!(message, PhraseMsg::Hello { .. }) {
-                return;
+                return self.caller_cut(invite);
             }
             let now = self.now();
             if let Err(reason) = self.invites.admit(invite, self.local.clock.wall(), now) {
                 send_sealed(&link, &mut exchange.sealer, &[PhraseMsg::Abort { reason }]);
                 return;
+            }
+            if let Some(issued) = self.issued.get_mut(&invite) {
+                issued.spent = true;
             }
             exchange.id = Some(ExchangeId(self.new_id()));
             deadline = Some(now + STEP_TIMEOUT);

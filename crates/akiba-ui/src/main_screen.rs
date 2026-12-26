@@ -3,7 +3,7 @@
 
 use std::rc::Rc;
 
-use akiba_core::events::{Command, Event, PhraseText, Target};
+use akiba_core::events::{Command, Event, PhraseText, Target, UserError};
 use akiba_core::phrase::Phrase;
 use akiba_messages::clock::Clock;
 use akiba_proto::identity::{Nick, PublicIdentity};
@@ -15,7 +15,7 @@ use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
 use crate::bridge::{self, nick_error, sentence};
 use crate::commands::{ParsedInput, parse};
-use crate::conversations::{Conversations, Talk};
+use crate::conversations::{Conversations, Talk, spell_mode};
 use crate::flow::Request;
 use crate::phrase_panel::{PhrasePanel, Step};
 use crate::room_panel::RoomPanel;
@@ -108,6 +108,7 @@ impl MainScreen {
                 let given_up = self.phrase.created(id, phrase, expires_at, mono);
                 self.command(given_up);
             }
+            Event::PhraseCancelled { invite, reason } => self.phrase.cancelled(invite, reason),
             Event::ExchangeCode {
                 id,
                 code,
@@ -123,6 +124,7 @@ impl MainScreen {
             }
             Event::Nick(nick) => self.talk.set_me(nick),
             Event::Contacts(contacts) => self.talk.set_contacts(contacts),
+            Event::Mode { conversation, mode } => self.talk.chat(conversation).mode = mode,
             Event::ContactOnline { id, online } => self.talk.set_online(&id, online),
             Event::Message(message) => self.talk.add(message),
             Event::Delivered(key) => self.talk.delivered(&key),
@@ -207,17 +209,32 @@ impl MainScreen {
         }
     }
 
-    pub fn toggle_mode(&mut self) {
-        if let Some((_, room)) = self
-            .shown
-            .filter(|(_, room)| !self.talk.ephemeral_only(room))
-        {
-            let mode = &mut self.talk.chat(room).mode;
-            *mode = match mode {
-                MessageMode::Ephemeral => MessageMode::Permanent,
-                MessageMode::Permanent => MessageMode::Ephemeral,
-            };
+    /// The mode at this place in the composer's menu.
+    pub fn choose_mode(&mut self, index: i32) {
+        let Some((_, chat)) = self.shown else {
+            return;
+        };
+        let choices = self.talk.mode_choices(&chat);
+        if let Some(mode) = usize::try_from(index).ok().and_then(|i| choices.get(i)) {
+            // Offered: always taken.
+            let _ = self.set_mode(chat, *mode);
         }
+    }
+
+    /// Stays the mode of this conversation until changed, here and at the next
+    /// starts.
+    fn set_mode(&mut self, chat: RoomId, mode: MessageMode) -> Result<(), String> {
+        if mode == MessageMode::Permanent && self.talk.ephemeral_only(&chat) {
+            return Err("This room takes ephemeral messages only.".into());
+        }
+        let kept = &mut self.talk.chat(chat).mode;
+        if std::mem::replace(kept, mode) != mode {
+            self.command([Command::SetMode {
+                conversation: chat,
+                mode,
+            }]);
+        }
+        Ok(())
     }
 
     /// A line typed in the conversation on screen. An error says what is wrong with it.
@@ -260,10 +277,8 @@ impl MainScreen {
                 let nick = Nick::parse(&name).map_err(nick_error)?;
                 self.command([Command::SetNick(nick)]);
             }
-            ParsedInput::SetMode(MessageMode::Permanent) if self.talk.ephemeral_only(&chat) => {
-                return Err("This room takes ephemeral messages only.".into());
-            }
-            ParsedInput::SetMode(mode) => self.talk.chat(chat).mode = mode,
+            ParsedInput::SetMode(mode) => self.set_mode(chat, mode)?,
+            ParsedInput::Wrong(hint) => return Err(format!("{hint}.")),
             ParsedInput::Clear if room.is_some() => {
                 return Err(
                     "Erasing a room's messages here comes later. Leave the room, then forget it."
@@ -320,6 +335,11 @@ impl MainScreen {
             }
             ParsedInput::Owner(who) => {
                 self.change(in_room("/owner")?, typed("/owner", who)?, RoomOp::Transfer)?;
+            }
+            ParsedInput::Mute(who) => {
+                let room = in_room("/mute")?;
+                let who = self.talk.find_member(&room, &typed("/mute", who)?)?;
+                self.command([Command::Mute { room, who }]);
             }
             ParsedInput::Ban(who) => {
                 let room = in_room("/ban")?;
@@ -381,14 +401,17 @@ impl MainScreen {
             return Err("The message is too long.".into());
         }
         let to = match talk {
+            Talk::Contact(id) if !self.talk.can_write(&id) => {
+                return Err(UserError::ContactOffline.to_string());
+            }
             Talk::Contact(id) => Target::Contact(id),
-            Talk::Room(room) if self.talk.room_writable(&room) => Target::Room(room),
-            Talk::Room(_) => return Err("You are not in this room any more.".into()),
+            Talk::Room(room) => match self.talk.room_blocked(&room, self.clock.wall()) {
+                Some(why) => return Err(why),
+                None if self.talk.room_writable(&room) => Target::Room(room),
+                None => return Err("You are not in this room any more.".into()),
+            },
         };
-        let mode = match self.talk.ephemeral_only(&chat) {
-            true => MessageMode::Ephemeral,
-            false => self.talk.chat(chat).mode,
-        };
+        let mode = self.talk.mode_of(chat);
         self.command([Command::Send { to, mode, body }]);
         Ok(())
     }
@@ -547,6 +570,17 @@ impl MainScreen {
         self.command(command);
     }
 
+    pub fn toggle_moderator_required(&mut self) {
+        let command = self.panel.toggle_moderator_required(&self.talk);
+        self.command(command);
+    }
+
+    /// The lifetime at this place in the settings, from the shortest.
+    pub fn set_max_lifetime(&mut self, index: i32) {
+        let command = self.panel.set_max_lifetime(&self.talk, index);
+        self.command(command);
+    }
+
     pub fn save_topic(&mut self, typed: &str) -> Result<(), String> {
         let command = self.panel.save_topic(&self.talk, typed)?;
         self.command(command);
@@ -631,6 +665,9 @@ impl MainScreen {
             ui.global::<PhraseView>().set_time_left(left);
         }
 
+        if let Some((Talk::Room(room), _)) = self.shown {
+            self.show_blocked(ui, room);
+        }
         let rows = match self.shown {
             Some((talk, _)) => self.talk.message_rows(talk, now, self.chosen),
             None => Vec::new(),
@@ -644,6 +681,15 @@ impl MainScreen {
         let waiting = rows.iter().any(|row| row.pending);
         ui.global::<TalkView>().set_waiting(waiting);
         update(&self.messages, rows);
+    }
+
+    /// The composer of a room, greyed with the reason while nothing can be
+    /// written in it: closed, or muted until a time that passes on its own.
+    fn show_blocked(&self, ui: &AppWindow, room: RoomId) {
+        let view = ui.global::<TalkView>();
+        let blocked = self.talk.room_blocked(&room, self.clock.wall());
+        view.set_can_write(blocked.is_none());
+        view.set_blocked(blocked.unwrap_or_default().into());
     }
 
     fn refresh_talk(&mut self, ui: &AppWindow) {
@@ -663,6 +709,7 @@ impl MainScreen {
             view.set_draft(draft.unwrap_or_default());
             view.set_asking(Asking::Nothing);
             view.set_members_open(false);
+            view.set_choosing_mode(false);
             view.set_opened(view.get_opened().wrapping_add(1));
             self.shown = open;
             self.chosen = None;
@@ -692,10 +739,14 @@ impl MainScreen {
                     "{name} has no room left for your permanent messages."
                 ));
             }
-            let locked = self.talk.ephemeral_only(&room);
+            let mode = self.talk.mode_of(room);
+            let choices = self.talk.mode_choices(&room).into_iter().map(spell_mode);
+            let choices: Vec<SharedString> = choices.map(SharedString::from).collect();
             view.set_older(self.talk.chat(room).older);
-            view.set_mode_locked(locked);
-            view.set_permanent(!locked && self.talk.chat(room).mode == MessageMode::Permanent);
+            view.set_mode_locked(self.talk.ephemeral_only(&room));
+            view.set_permanent(mode == MessageMode::Permanent);
+            view.set_mode_text(spell_mode(mode).into());
+            view.set_mode_choices(ModelRc::new(VecModel::from(choices)));
         }
         view.set_full(full.join(" ").into());
         view.set_open(open.is_some());
@@ -709,6 +760,8 @@ impl MainScreen {
                     view.set_label(self.talk.label(contact).into());
                     view.set_key(slint::format!("{}", contact.fingerprint));
                     view.set_online(contact.online);
+                    view.set_can_write(self.talk.can_write(&contact.identity));
+                    view.set_blocked(UserError::ContactOffline.to_string().into());
                 }
                 view.set_room(false);
                 view.set_ended(SharedString::default());
@@ -723,6 +776,7 @@ impl MainScreen {
                 view.set_room(true);
                 view.set_ended(self.talk.room_ended(&room).unwrap_or_default().into());
                 view.set_writable(self.talk.room_writable(&room));
+                self.show_blocked(ui, room);
                 view.set_forgettable(self.talk.forgettable(&room));
                 view.set_forget_question(self.talk.forget_question(&room).into());
                 let leave = self.talk.leave_question(&room).unwrap_or_default();

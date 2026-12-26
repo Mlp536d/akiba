@@ -74,12 +74,15 @@ fn apply(event: &Event, ui: &AppWindow) {
             ui.set_notice("".into());
         }
         Event::Error(error) => ui.set_notice(text(error).into()),
+        // Seen even with the passphrase panel closed.
+        Event::PhraseCancelled { reason, .. } => ui.set_notice(reason.to_string().into()),
         // Of the main screen.
         Event::Reachability(_)
         | Event::PhraseCreated { .. }
         | Event::ExchangeCode { .. }
         | Event::ExchangeEnded { .. }
         | Event::Contacts(_)
+        | Event::Mode { .. }
         | Event::Nick(_)
         | Event::ContactOnline { .. }
         | Event::Message(_)

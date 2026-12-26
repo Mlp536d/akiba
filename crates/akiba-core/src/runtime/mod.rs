@@ -21,7 +21,7 @@ use akiba_mls::MlsError;
 use akiba_mls::dm::DmGroup;
 use akiba_proto::SESSION_VERSIONS;
 use akiba_proto::deletion::SignedDeletion;
-use akiba_proto::identity::{Nick, PublicIdentity};
+use akiba_proto::identity::{Identity, Nick, PublicIdentity};
 use akiba_proto::message::{Body, MessageKey, MessageMode, RoomId, SignedMessage, Timestamp};
 use akiba_proto::phrase::{AbortReason, PhraseMsg};
 use akiba_proto::session::{
@@ -44,8 +44,8 @@ use tracing::{debug, info, warn};
 
 use crate::contacts::{ContactBook, OnionKeys};
 use crate::events::{
-    Command, ContactView, Event, ExchangeId, ExchangeOutcome, MessageState, MessageView,
-    PhraseText, Target, UserError,
+    CancelReason, Command, ContactView, Event, ExchangeId, ExchangeOutcome, MessageState,
+    MessageView, PhraseText, Target, UserError,
 };
 use crate::framing::{FrameCryptoError, FrameKeys, FrameOpener, FrameSealer};
 use crate::handshake::{
@@ -93,6 +93,10 @@ const MAX_CALLS: usize = 8;
 /// service and on each phrase's.
 const MAX_CALLERS: usize = 64;
 const MAX_PHRASE_CALLERS: usize = 4;
+/// For a caller of a phrase's service to send its first frame, a hello.
+const FIRST_FRAME_DEADLINE: Duration = Duration::from_secs(15);
+/// Calls closed without a hello before the phrase is cancelled: someone else has it.
+const MAX_CUT_CALLERS: u8 = 3;
 const SERVICE_RETRY: Duration = Duration::from_secs(60);
 /// Permanent messages shown per contact at the start, and per page after.
 const HISTORY: usize = 200;
@@ -188,6 +192,7 @@ impl OpenProfile {
         } = self;
         let book = ContactBook::load(&store)?;
         finish_erases(&store, &book, clock.wall())?;
+        drop_older_queues(&store, &profile.identity, &book, clock.wall())?;
         let rooms = RoomBook::load(&store)?;
         let room_invites = Invites::load(&store)?;
         let keys = OnionKeys::load_or_create(&store)?;
@@ -344,6 +349,24 @@ fn finish_erases(
     Ok(())
 }
 
+/// The messages an older version queued for offline contacts are not sent.
+fn drop_older_queues(
+    store: &EncryptedStore,
+    me: &Identity,
+    book: &ContactBook,
+    now: Timestamp,
+) -> Result<(), UserError> {
+    let mut dropped = false;
+    for contact in book.iter() {
+        let (id, room) = (contact.identity, contact.room);
+        dropped |= Outbox::drop_queued_by_older_version(store, me, &id, &room, now)?;
+    }
+    if dropped {
+        store.request_compaction()?;
+    }
+    Ok(())
+}
+
 /// The profile and what is kept in memory beside it.
 struct Local<C: Clock + Clone> {
     profile: Profile,
@@ -366,6 +389,7 @@ fn seq(entry: &StoredEntry) -> u64 {
 fn state(
     me: &PublicIdentity,
     waiting: &HashSet<MessageKey>,
+    unconfirmed: &HashSet<MessageKey>,
     message: &SignedMessage,
 ) -> MessageState {
     let key = message.key();
@@ -373,6 +397,8 @@ fn state(
         MessageState::Received
     } else if waiting.contains(&key) {
         MessageState::Pending
+    } else if unconfirmed.contains(&key) {
+        MessageState::Refused
     } else {
         MessageState::Delivered
     }
@@ -397,21 +423,12 @@ impl<C: Clock + Clone> Local<C> {
     }
 
     /// The own messages waiting for `contact`.
-    fn waiting(
-        &mut self,
-        contact: &PublicIdentity,
-        room: &RoomId,
-    ) -> Result<HashSet<MessageKey>, UserError> {
-        let me = self.me();
-        let waiting = self.outbox.next(
-            &self.store,
-            &self.clock,
-            (&me, contact, room),
-            &HashSet::new(),
-            usize::MAX,
-            true,
-        )?;
-        Ok(waiting.iter().map(SignedMessage::key).collect())
+    fn waiting(&mut self, contact: &PublicIdentity) -> HashSet<MessageKey> {
+        let none = HashSet::new();
+        let waiting = self
+            .outbox
+            .next(&self.clock, contact, &none, usize::MAX, true);
+        waiting.iter().map(SignedMessage::key).collect()
     }
 
     /// The messages of `entries`, deletions left out; the oldest is noted.
@@ -424,10 +441,11 @@ impl<C: Clock + Clone> Local<C> {
         if let Some(first) = entries.first() {
             self.oldest.insert(room, seq(first));
         }
-        let (me, waiting) = (self.me(), self.waiting(contact, &room)?);
+        let (me, waiting) = (self.me(), self.waiting(contact));
+        let lost = self.outbox.unconfirmed(&self.store, &me, contact)?;
         let messages = entries.iter().filter_map(|entry| match entry {
             StoredEntry::Message { message, .. } => {
-                Some(view(message, state(&me, &waiting, message)))
+                Some(view(message, state(&me, &waiting, &lost, message)))
             }
             StoredEntry::Deleted { .. } => None,
         });
@@ -458,9 +476,11 @@ impl<C: Clock + Clone> Local<C> {
         self.oldest.remove(&room);
         let (entries, more) = PermanentLog::new(&self.store).read_before(&room, None, HISTORY)?;
         let mut messages = self.logged(contact, room, &entries)?;
-        let (me, waiting) = (self.me(), self.waiting(contact, &room)?);
+        let (me, waiting) = (self.me(), self.waiting(contact));
+        let lost = self.outbox.unconfirmed(&self.store, &me, contact)?;
         let ephemeral = self.ephemeral.messages(&room).into_iter();
-        messages.extend(ephemeral.map(|message| view(message, state(&me, &waiting, message))));
+        messages
+            .extend(ephemeral.map(|message| view(message, state(&me, &waiting, &lost, message))));
         Ok((messages, more.then_some(room)))
     }
 }
@@ -512,6 +532,14 @@ struct Exchange {
     side: Side,
 }
 
+impl Exchange {
+    /// The phrase, if this is a caller of its service that has not said hello yet: a
+    /// connection is kept past its first frame only once it has an `id`.
+    fn silent_caller_of(&self) -> Option<InviteId> {
+        self.invite.filter(|_| self.id.is_none())
+    }
+}
+
 // Kept unboxed: `Exchange` is boxed.
 #[allow(clippy::large_enum_variant)]
 enum Side {
@@ -554,6 +582,10 @@ struct Issued {
     wall_end: Timestamp,
     /// Accepts on the temporary service, and stops it when dropped.
     service: Arc<Task>,
+    /// Calls closed without a hello.
+    cut: u8,
+    /// An exchange started: the phrase can no longer be cancelled by its callers.
+    spent: bool,
 }
 
 /// A phrase typed here, until the connection is made.
@@ -713,10 +745,12 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
                 mode,
                 body,
             } => self.send_to_room(room, mode, body)?,
+            Command::SetMode { conversation, mode } => self.set_mode(conversation, mode)?,
             Command::CreateRoom(name) => self.create_room(name)?,
             Command::Invite { room, who } => self.invite(room, who)?,
             Command::AnswerInvite { id, accept } => self.answer_invite(id, accept)?,
             Command::ChangeRoom { room, op } => self.change_room(room, op)?,
+            Command::Mute { room, who } => self.mute_in_room(room, who)?,
             Command::LeaveRoom(room) => self.leave_room(room)?,
             Command::ForgetRoom(room) => self.forget_room(room)?,
             Command::SetNick(nick) => {
@@ -965,8 +999,12 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
             Stage::Exchange(exchange) => match frame {
                 Some(frame) => self.on_exchange_frame(id, link, deadline, exchange, &frame),
                 None => {
+                    let silent = exchange.silent_caller_of();
                     let outcome = self.interrupted(&exchange);
                     self.exchange_over(&exchange, outcome);
+                    if let Some(invite) = silent {
+                        self.caller_cut(invite);
+                    }
                 }
             },
             Stage::RoomIncoming(room, auth) => {
@@ -989,7 +1027,11 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
             Stage::Incoming(_) | Stage::Session(_) => {}
             Stage::Outgoing(_, contact) => self.call_ended(contact),
             Stage::Exchange(exchange) => {
+                let silent = exchange.silent_caller_of();
                 self.abort(&connection.link, exchange, AbortReason::Expired);
+                if let Some(invite) = silent {
+                    self.caller_cut(invite);
+                }
             }
             stage @ (Stage::RoomIncoming(..) | Stage::RoomOutgoing(..) | Stage::RoomLinked(..)) => {
                 self.on_room_deadline(stage)
