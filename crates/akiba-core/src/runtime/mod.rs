@@ -21,7 +21,7 @@ use akiba_mls::MlsError;
 use akiba_mls::dm::DmGroup;
 use akiba_proto::SESSION_VERSIONS;
 use akiba_proto::deletion::SignedDeletion;
-use akiba_proto::identity::{Nick, PublicIdentity};
+use akiba_proto::identity::{Identity, Nick, PublicIdentity};
 use akiba_proto::message::{Body, MessageKey, MessageMode, RoomId, SignedMessage, Timestamp};
 use akiba_proto::phrase::{AbortReason, PhraseMsg};
 use akiba_proto::session::{
@@ -192,6 +192,7 @@ impl OpenProfile {
         } = self;
         let book = ContactBook::load(&store)?;
         finish_erases(&store, &book, clock.wall())?;
+        drop_older_queues(&store, &profile.identity, &book, clock.wall())?;
         let rooms = RoomBook::load(&store)?;
         let room_invites = Invites::load(&store)?;
         let keys = OnionKeys::load_or_create(&store)?;
@@ -348,6 +349,24 @@ fn finish_erases(
     Ok(())
 }
 
+/// The messages an older version queued for offline contacts are not sent.
+fn drop_older_queues(
+    store: &EncryptedStore,
+    me: &Identity,
+    book: &ContactBook,
+    now: Timestamp,
+) -> Result<(), UserError> {
+    let mut dropped = false;
+    for contact in book.iter() {
+        let (id, room) = (contact.identity, contact.room);
+        dropped |= Outbox::drop_queued_by_older_version(store, me, &id, &room, now)?;
+    }
+    if dropped {
+        store.request_compaction()?;
+    }
+    Ok(())
+}
+
 /// The profile and what is kept in memory beside it.
 struct Local<C: Clock + Clone> {
     profile: Profile,
@@ -370,6 +389,7 @@ fn seq(entry: &StoredEntry) -> u64 {
 fn state(
     me: &PublicIdentity,
     waiting: &HashSet<MessageKey>,
+    unconfirmed: &HashSet<MessageKey>,
     message: &SignedMessage,
 ) -> MessageState {
     let key = message.key();
@@ -377,6 +397,8 @@ fn state(
         MessageState::Received
     } else if waiting.contains(&key) {
         MessageState::Pending
+    } else if unconfirmed.contains(&key) {
+        MessageState::Refused
     } else {
         MessageState::Delivered
     }
@@ -401,21 +423,12 @@ impl<C: Clock + Clone> Local<C> {
     }
 
     /// The own messages waiting for `contact`.
-    fn waiting(
-        &mut self,
-        contact: &PublicIdentity,
-        room: &RoomId,
-    ) -> Result<HashSet<MessageKey>, UserError> {
-        let me = self.me();
-        let waiting = self.outbox.next(
-            &self.store,
-            &self.clock,
-            (&me, contact, room),
-            &HashSet::new(),
-            usize::MAX,
-            true,
-        )?;
-        Ok(waiting.iter().map(SignedMessage::key).collect())
+    fn waiting(&mut self, contact: &PublicIdentity) -> HashSet<MessageKey> {
+        let none = HashSet::new();
+        let waiting = self
+            .outbox
+            .next(&self.clock, contact, &none, usize::MAX, true);
+        waiting.iter().map(SignedMessage::key).collect()
     }
 
     /// The messages of `entries`, deletions left out; the oldest is noted.
@@ -428,10 +441,11 @@ impl<C: Clock + Clone> Local<C> {
         if let Some(first) = entries.first() {
             self.oldest.insert(room, seq(first));
         }
-        let (me, waiting) = (self.me(), self.waiting(contact, &room)?);
+        let (me, waiting) = (self.me(), self.waiting(contact));
+        let lost = self.outbox.unconfirmed(&self.store, &me, contact)?;
         let messages = entries.iter().filter_map(|entry| match entry {
             StoredEntry::Message { message, .. } => {
-                Some(view(message, state(&me, &waiting, message)))
+                Some(view(message, state(&me, &waiting, &lost, message)))
             }
             StoredEntry::Deleted { .. } => None,
         });
@@ -462,9 +476,11 @@ impl<C: Clock + Clone> Local<C> {
         self.oldest.remove(&room);
         let (entries, more) = PermanentLog::new(&self.store).read_before(&room, None, HISTORY)?;
         let mut messages = self.logged(contact, room, &entries)?;
-        let (me, waiting) = (self.me(), self.waiting(contact, &room)?);
+        let (me, waiting) = (self.me(), self.waiting(contact));
+        let lost = self.outbox.unconfirmed(&self.store, &me, contact)?;
         let ephemeral = self.ephemeral.messages(&room).into_iter();
-        messages.extend(ephemeral.map(|message| view(message, state(&me, &waiting, message))));
+        messages
+            .extend(ephemeral.map(|message| view(message, state(&me, &waiting, &lost, message))));
         Ok((messages, more.then_some(room)))
     }
 }

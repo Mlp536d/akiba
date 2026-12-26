@@ -134,6 +134,11 @@ impl Conversations {
         }
     }
 
+    /// Only an online contact can be written to (ADR 0016).
+    pub fn can_write(&self, id: &PublicIdentity) -> bool {
+        self.contact(id).is_some_and(|c| c.online)
+    }
+
     pub fn online(&self) -> usize {
         self.contacts.iter().filter(|c| c.online).count()
     }

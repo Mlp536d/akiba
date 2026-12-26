@@ -863,6 +863,16 @@ struct Main {
 }
 
 impl Main {
+    /// [`Main::with`], everyone online: they can be written to.
+    fn online(names: &[&str]) -> Main {
+        let main = Main::with(names);
+        for person in &main.people {
+            let id = person.id;
+            main.event(Event::ContactOnline { id, online: true });
+        }
+        main
+    }
+
     fn with(names: &[&str]) -> Main {
         let app = App::on(Screen::Tor);
         app.windows
@@ -1166,12 +1176,43 @@ fn eph_and_perm_margins_differ_without_color() {
     assert!(framed(&perm) >= 2, "{}", framed(&perm));
 }
 
+#[test]
+fn the_composer_is_greyed_while_the_contact_is_offline() {
+    const OFFLINE: &str = "Offline: messages can't be delivered";
+    let main = Main::with(&["lina", "noor"]);
+    let online = |i: usize, online: bool| {
+        let id = main.people[i].id;
+        main.event(Event::ContactOnline { id, online });
+    };
+    let greyed = || main.composer().accessible_enabled() == Some(false);
+    let placeholder = || main.composer().accessible_placeholder_text().unwrap();
+    main.app.click("lina, contact, offline");
+    assert!(greyed());
+    assert_eq!(placeholder(), OFFLINE);
+    main.say("are you there?");
+    assert!(main.commands().is_empty());
+
+    online(0, true);
+    assert!(!greyed());
+    assert!(placeholder().starts_with("Message lina"));
+    main.say("are you there?");
+    assert!(matches!(main.commands().as_slice(), [Command::Send { .. }]));
+
+    // Nor from another conversation.
+    online(0, false);
+    online(1, true);
+    main.app.click("noor, contact, online");
+    main.say("/msg lina hi");
+    assert!(main.commands().is_empty());
+    assert_eq!(main.notice(), OFFLINE);
+}
+
 const LIMIT: &str = "Delivered only when you are both online. Ephemeral messages are lost when their time is up or when you close Akiba.";
 
 #[test]
 fn pending_message_explains_the_delivery_limit() {
-    let main = Main::with(&["lina"]);
-    main.app.click("lina, contact, offline");
+    let main = Main::online(&["lina"]);
+    main.app.click("lina, contact, online");
     main.hides(LIMIT);
     main.say("are you there?");
     match main.commands().as_slice() {
@@ -1228,10 +1269,8 @@ fn the_removal_question_says_what_becomes_of_the_messages() {
     let main = Main::with(&["lina"]);
     main.app.click("lina, contact, offline");
     main.app.click("Remove contact");
-    main.shows(&[
-        "The permanent messages stay on this computer, encrypted.",
-        "Permanent messages still pending will be sent if you add this contact again.",
-    ]);
+    main.shows(&["The permanent messages stay on this computer, encrypted."]);
+    main.hides("will be sent if you add this contact again");
 }
 
 #[test]
@@ -1309,7 +1348,7 @@ fn status_bar_reachability_comes_from_the_probe() {
 
 #[test]
 fn duplicate_nicks_show_fingerprints() {
-    let main = Main::with(&["lina", "lina", "noor", "Sam", "sam"]);
+    let main = Main::online(&["lina", "lina", "noor", "Sam", "sam"]);
     let key = |i: usize| main.people[i].key();
     main.shows(&[
         &format!("lina#{}, contact", key(0)),
@@ -1322,8 +1361,7 @@ fn duplicate_nicks_show_fingerprints() {
     // Taking this person's own nickname shows too.
     main.event(Event::Nick(nick("noor")));
     main.shows(&[&format!("noor#{}, contact", key(2))]);
-    main.app
-        .click(&format!("noor#{}, contact, offline", key(2)));
+    main.app.click(&format!("noor#{}, contact, online", key(2)));
     main.received(2, "hi");
     main.shows(&[&format!("noor#{}, ", key(2))]);
 
@@ -1342,7 +1380,7 @@ fn duplicate_nicks_show_fingerprints() {
 fn a_look_alike_contact_shows_its_key_in_the_left_column() {
     // "cop" in Latin, then the same shapes in Cyrillic.
     let cyrillic = "\u{0441}\u{043e}\u{0440}";
-    let main = Main::with(&["cop", cyrillic, "noor", "rnoor"]);
+    let main = Main::online(&["cop", cyrillic, "noor", "rnoor"]);
     let key = |i: usize| main.people[i].key();
     main.shows(&[
         &format!("cop#{}, contact", key(0)),
@@ -1356,7 +1394,7 @@ fn a_look_alike_contact_shows_its_key_in_the_left_column() {
     main.shows(&[&format!("rnoor#{}, contact", key(3)), "noor, contact"]);
     // Their messages carry the key as well.
     main.app
-        .click(&format!("{cyrillic}#{}, contact, offline", key(1)));
+        .click(&format!("{cyrillic}#{}, contact, online", key(1)));
     main.received(1, "hi");
     main.shows(&[&format!("{cyrillic}#{}, ", key(1))]);
 
@@ -1490,7 +1528,7 @@ fn every_control_once(main: &Main, place: &str, wanted: &[&str]) {
 
 #[test]
 fn keyboard_reaches_every_control_once() {
-    let main = Main::with(&["lina", "noor"]);
+    let main = Main::online(&["lina", "noor"]);
     let smallest = LogicalSize::new(640.0, 480.0);
     main.app.windows.app.window().set_size(smallest);
     let every_control = |place: &str, wanted: &[&str]| every_control_once(&main, place, wanted);
@@ -1498,7 +1536,7 @@ fn keyboard_reaches_every_control_once() {
         "no conversation",
         &["lina", "noor", "Add a contact", "Bridges", "About"],
     );
-    main.app.click("lina, contact, offline");
+    main.app.click("lina, contact, online");
     main.received(0, "hi");
     assert_eq!(focused(&main.app), "Message lina", "ready to write");
     every_control(
@@ -1532,7 +1570,7 @@ fn keyboard_reaches_every_control_once() {
     every_control("code", &["It matches, add them", "It doesn't match"]);
 
     // The keyboard alone: from the field to a sent message.
-    main.app.click("lina, contact, offline");
+    main.app.click("lina, contact, online");
     main.commands();
     main.app.keys("hi");
     main.app.key(Key::Return);
@@ -1567,27 +1605,27 @@ fn a_date_out_of_range_breaks_nothing() {
 
 #[test]
 fn a_draft_never_goes_to_someone_else() {
-    let main = Main::with(&["lina", "noor"]);
-    main.app.click("lina, contact, offline");
+    let main = Main::online(&["lina", "noor"]);
+    main.app.click("lina, contact, online");
     main.app.keys("for lina only");
-    main.app.click("noor, contact, offline");
+    main.app.click("noor, contact, online");
     let draft = || main.composer().accessible_value().unwrap();
     assert_eq!(draft(), "");
     main.app.key(Key::Return);
     assert!(main.commands().is_empty());
-    main.app.click("lina, contact, offline");
+    main.app.click("lina, contact, online");
     assert_eq!(draft(), "for lina only");
     // Nor to the next conversation once this contact is gone.
-    main.event(Event::Contacts(vec![main.people[1].view("noor", false)]));
+    main.event(Event::Contacts(vec![main.people[1].view("noor", true)]));
     main.hides("Message lina");
-    main.app.click("noor, contact, offline");
+    main.app.click("noor, contact, online");
     assert_eq!(draft(), "");
 }
 
 #[test]
 fn refused_input_stays_and_says_why() {
-    let main = Main::with(&["lina"]);
-    main.app.click("lina, contact, offline");
+    let main = Main::online(&["lina"]);
+    main.app.click("lina, contact, online");
     let long = "é".repeat(2049);
     for (line, why) in [
         ("/join #x", "/join is not available yet."),
@@ -1618,12 +1656,12 @@ fn refused_input_stays_and_says_why() {
 
 #[test]
 fn each_conversation_keeps_its_mode() {
-    let main = Main::with(&["lina", "noor"]);
-    main.app.click("lina, contact, offline");
+    let main = Main::online(&["lina", "noor"]);
+    main.app.click("lina, contact, online");
     main.shows(&["Message mode: Ephemeral 12 h"]);
     main.say("/perm");
     main.shows(&["Message mode: Permanent"]);
-    main.app.click("noor, contact, offline");
+    main.app.click("noor, contact, online");
     main.shows(&["Message mode: Ephemeral 12 h"]);
     // The mode of the conversation it goes to, which opens.
     main.say("/msg lina hi");
@@ -1646,14 +1684,14 @@ fn each_conversation_keeps_its_mode() {
 
 #[test]
 fn the_mode_stays_until_changed() {
-    let main = Main::with(&["lina", "noor"]);
+    let main = Main::online(&["lina", "noor"]);
     let (lina, noor) = (main.people[0].room, main.people[1].room);
     // Kept from the last time: the core tells it at the start.
     main.event(Event::Mode {
         conversation: noor,
         mode: MessageMode::Ephemeral(Lifetime::H8),
     });
-    main.app.click("lina, contact, offline");
+    main.app.click("lina, contact, online");
     main.say("/eph 4h");
     let four = MessageMode::Ephemeral(Lifetime::H4);
     assert!(matches!(
@@ -1670,9 +1708,9 @@ fn the_mode_stays_until_changed() {
     // The same again changes nothing, and tells the core nothing.
     main.say("/eph 4h");
     assert!(main.commands().is_empty());
-    main.app.click("noor, contact, offline");
+    main.app.click("noor, contact, online");
     main.shows(&["Message mode: Ephemeral 8 h"]);
-    main.app.click("lina, contact, offline");
+    main.app.click("lina, contact, online");
     main.shows(&["Message mode: Ephemeral 4 h"]);
     // From the menu.
     main.app.click("Message mode: Ephemeral 4 h");
@@ -1698,8 +1736,8 @@ fn the_mode_stays_until_changed() {
 
 #[test]
 fn the_composer_spells_the_mode_out() {
-    let main = Main::with(&["lina"]);
-    main.app.click("lina, contact, offline");
+    let main = Main::online(&["lina"]);
+    main.app.click("lina, contact, online");
     for (line, spelled) in [
         ("/eph 1h", "Ephemeral 1 h"),
         ("/eph 4h", "Ephemeral 4 h"),
@@ -2012,9 +2050,9 @@ fn a_phrase_given_up_before_it_came_is_cancelled() {
 
 #[test]
 fn a_phrase_waits_while_the_person_writes_elsewhere() {
-    let main = Main::with(&["lina"]);
+    let main = Main::online(&["lina"]);
     main.issue();
-    main.app.click("lina, contact, offline");
+    main.app.click("lina, contact, online");
     main.hides("tiger");
     assert!(main.commands().is_empty(), "the phrase was cancelled");
     main.shows(&["Passphrase: 60:00"]);
@@ -2325,9 +2363,9 @@ fn erase_and_delete_ask_first_and_say_what_stays() {
     const STAYS: &str = "Your copy is erased on this computer. lina keeps theirs.";
     const PENDING: &str = "Messages still pending are erased too: they will not be sent.";
     const DELETE: &str = "Akiba removes it on both sides. A modified app could keep it.";
-    let main = Main::with(&["lina"]);
+    let main = Main::online(&["lina"]);
     let room = main.people[0].room;
-    main.app.click("lina, contact, offline");
+    main.app.click("lina, contact, online");
     main.message(
         0,
         MessageMode::Permanent,
@@ -2619,7 +2657,7 @@ fn rooms_are_listed_with_their_unread_count() {
 
 #[test]
 fn a_room_is_created_from_the_left_column_or_by_command() {
-    let main = Main::with(&["lina"]);
+    let main = Main::online(&["lina"]);
     main.app.click("Create a room");
     main.app
         .find("Name of the new private room")
@@ -2641,7 +2679,7 @@ fn a_room_is_created_from_the_left_column_or_by_command() {
         main.notice()
     );
 
-    main.app.click("lina, contact, offline");
+    main.app.click("lina, contact, online");
     main.say("/create #x");
     assert!(main.commands().is_empty());
     assert!(
@@ -2785,7 +2823,7 @@ fn an_ambiguous_member_is_never_guessed() {
 
 #[test]
 fn room_commands_ask_the_core() {
-    let main = Main::with(&["lina", "noor"]);
+    let main = Main::online(&["lina", "noor"]);
     let (family, sam) = main.family();
     let lina = main.people[0].id;
     main.app.click("#family, private room");
@@ -2859,7 +2897,7 @@ fn room_commands_ask_the_core() {
     }
 
     // A command of the rooms, out of one.
-    main.app.click("lina, contact, offline");
+    main.app.click("lina, contact, online");
     main.say("/kick sam");
     assert!(main.commands().is_empty());
     assert!(
@@ -3408,7 +3446,7 @@ fn leaving_as_owner_says_what_happens_next() {
 
 #[test]
 fn an_invitation_never_takes_the_focus() {
-    let main = Main::with(&["lina", "noor"]);
+    let main = Main::online(&["lina", "noor"]);
     let (lina, noor) = (main.people[0].id, main.people[1].id);
     let invited = |n: u8, from: PublicIdentity, name: &str, members: u16| {
         main.event(Event::RoomInvited {
@@ -3418,7 +3456,7 @@ fn an_invitation_never_takes_the_focus() {
             members,
         });
     };
-    main.app.click("noor, contact, offline");
+    main.app.click("noor, contact, online");
     main.app.keys("hel");
     invited(1, lina, "#family", 6);
     main.app.keys("lo");

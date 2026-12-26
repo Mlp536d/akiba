@@ -6,7 +6,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
     // Calls to the contacts.
 
     /// Calls the contacts without a session whose turn has come: the most overdue
-    /// first, so that nobody is forgotten, then those with messages waiting.
+    /// first, so that nobody is forgotten, then those with deletions waiting.
     pub(super) fn place_calls(&mut self, now: Duration) {
         let answering: HashSet<PublicIdentity> = self
             .connections
@@ -183,7 +183,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
                 self.registry.release(&contact);
                 self.call_ended(contact);
                 if replaced.is_some() {
-                    self.show_online(contact, false);
+                    self.went_offline(contact);
                 }
                 self.session_failed(&contact, e);
             }
@@ -307,7 +307,19 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         let call = self.calls.entry(*contact).or_default();
         call.ended = Some(now);
         call.soon_until = now + CALL_LATE;
-        self.show_online(*contact, false);
+        self.went_offline(*contact);
+    }
+
+    /// What the contact did not acknowledge is not kept for later (ADR 0016).
+    fn went_offline(&mut self, contact: PublicIdentity) {
+        self.show_online(contact, false);
+        let dropped = self.local.outbox.drop_waiting(&contact);
+        self.out.extend(dropped.into_iter().map(Event::Refused));
+    }
+
+    /// With an open session: the one rule for showing and for writing.
+    fn is_online(&self, contact: &PublicIdentity) -> bool {
+        self.sessions.contains_key(contact)
     }
 
     /// After a local failure, messages may have been stored without being shown.
@@ -341,8 +353,12 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         mode: MessageMode,
         body: Body,
     ) -> Result<(), UserError> {
+        let room = self.local.book.get(&to);
+        let room = room.ok_or(UserError::UnknownContact)?.room;
+        if !self.is_online(&to) {
+            return Err(UserError::ContactOffline);
+        }
         let local = &mut self.local;
-        let room = local.book.get(&to).ok_or(UserError::UnknownContact)?.room;
         let sent_at = local.clock.wall();
         let message = SignedMessage::sign(&local.profile.identity, room, sent_at, mode, body)?;
         let view = view(&message, MessageState::Pending);
@@ -405,7 +421,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
             local_name: contact.local_name.clone(),
             room: contact.room,
             fingerprint: id.fingerprint(),
-            online: self.sessions.contains_key(id),
+            online: self.is_online(id),
         })
     }
 
@@ -466,6 +482,12 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         let previous = self.local.book.get(&id).map(|c| c.onion);
         let onion = new.onion;
         let now = self.local.clock.wall();
+        // Left by an older version for a contact removed since.
+        let room = RoomId(new.group.key());
+        let me = &self.local.profile.identity;
+        if Outbox::drop_queued_by_older_version(&self.local.store, me, &id, &room, now)? {
+            self.local.store.request_compaction()?;
+        }
         self.local.book.upsert(&self.local.store, new, now)?;
         if let Some(previous) = previous.filter(|previous| *previous != onion) {
             self.forget_client_key(&previous);
@@ -524,7 +546,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
 
     // Erase and delete.
 
-    /// Erases this computer's copy of the conversation, and what waits for the contact.
+    /// Erases this computer's copy of the conversation, and what is on its way there.
     /// Deletions still leave: they are for the contact's copy.
     pub(super) fn erase_conversation(&mut self, contact: &PublicIdentity) -> Result<(), UserError> {
         let room = self
@@ -534,14 +556,14 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
             .ok_or(UserError::UnknownContact)?
             .room;
         let local = &mut self.local;
-        // The log first: a waiting message whose entry is gone is never sent.
         PermanentLog::new(&local.store).erase(&room, local.clock.wall())?;
         local.store.request_compaction()?;
-        local.outbox.forget(&local.store, contact)?;
+        local.outbox.drop_waiting(contact);
+        local.outbox.forget_unconfirmed(&local.store, contact)?;
         local.oldest.remove(&room);
         self.forget_ephemeral(&room, false);
         self.out.push_back(Event::Erased(room));
-        // Space again: the contact's permanent messages wait for the next session.
+        // Space again: the next session takes the contact's permanent messages.
         if self
             .sessions
             .get(contact)
@@ -581,6 +603,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
             return Err(UserError::TooManyDeletions);
         }
         log.delete_for_everyone(&deletion)?;
+        local.outbox.withdraw(&contact, &key);
         self.out.push_back(Event::Deleted { room, key });
         self.with_session(&contact, |session, env| session.flush(env));
         Ok(())

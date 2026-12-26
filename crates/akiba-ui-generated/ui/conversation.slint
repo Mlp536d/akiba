@@ -98,6 +98,8 @@ export global TalkView {
     // Why nothing can be written here any more; empty otherwise.
     in property <string> ended;
     in property <bool> writable: true;
+    // False while the contact is offline: the composer is greyed.
+    in property <bool> can-write: true;
     in property <bool> forgettable;
     in property <string> forget-question;
     in property <string> leave-question;
@@ -724,7 +726,7 @@ export component ConversationScreen inherits VerticalLayout {
         padding-top: 4px;
         spacing: 8px;
         Paragraph {
-            text: "Remove " + TalkView.label + " from your contacts? They will not be able to reach you any more. The permanent messages stay on this computer, encrypted. Permanent messages still pending will be sent if you add this contact again.";
+            text: "Remove " + TalkView.label + " from your contacts? They will not be able to reach you any more. The permanent messages stay on this computer, encrypted.";
             color: Theme.amber;
             accessible-live-region: assertive;
         }
@@ -1087,7 +1089,8 @@ export component ConversationScreen inherits VerticalLayout {
             horizontal-stretch: 1;
             bare: true;
             label: "Message " + TalkView.label;
-            placeholder: "Message " + TalkView.label + " · Enter to send" + (TalkView.mode-locked ? " · /eph 1h for an hour" : TalkView.permanent ? " · /eph for ephemeral" : " · /perm to keep");
+            enabled: TalkView.can-write;
+            placeholder: !TalkView.can-write ? "Offline: messages can't be delivered" : "Message " + TalkView.label + " · Enter to send" + (TalkView.mode-locked ? " · /eph 1h for an hour" : TalkView.permanent ? " · /eph for ephemeral" : " · /perm to keep");
             text <=> TalkView.draft;
             accepted => { TalkView.submit(self.text); }
             property <int> asked: root.write-asked;

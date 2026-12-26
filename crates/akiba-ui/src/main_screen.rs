@@ -3,7 +3,7 @@
 
 use std::rc::Rc;
 
-use akiba_core::events::{Command, Event, PhraseText, Target};
+use akiba_core::events::{Command, Event, PhraseText, Target, UserError};
 use akiba_core::phrase::Phrase;
 use akiba_messages::clock::Clock;
 use akiba_proto::identity::{Nick, PublicIdentity};
@@ -396,6 +396,9 @@ impl MainScreen {
             return Err("The message is too long.".into());
         }
         let to = match talk {
+            Talk::Contact(id) if !self.talk.can_write(&id) => {
+                return Err(UserError::ContactOffline.to_string());
+            }
             Talk::Contact(id) => Target::Contact(id),
             Talk::Room(room) if self.talk.room_writable(&room) => Target::Room(room),
             Talk::Room(_) => return Err("You are not in this room any more.".into()),
@@ -732,6 +735,7 @@ impl MainScreen {
                     view.set_label(self.talk.label(contact).into());
                     view.set_key(slint::format!("{}", contact.fingerprint));
                     view.set_online(contact.online);
+                    view.set_can_write(self.talk.can_write(&contact.identity));
                 }
                 view.set_room(false);
                 view.set_ended(SharedString::default());
@@ -746,6 +750,7 @@ impl MainScreen {
                 view.set_room(true);
                 view.set_ended(self.talk.room_ended(&room).unwrap_or_default().into());
                 view.set_writable(self.talk.room_writable(&room));
+                view.set_can_write(true);
                 view.set_forgettable(self.talk.forgettable(&room));
                 view.set_forget_question(self.talk.forget_question(&room).into());
                 let leave = self.talk.leave_question(&room).unwrap_or_default();

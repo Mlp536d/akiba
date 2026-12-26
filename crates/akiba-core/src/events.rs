@@ -221,7 +221,7 @@ pub enum MessageState {
     Pending,
     /// Ours, stored by the contact.
     Delivered,
-    /// Ours, not taken by the contact: it will not arrive.
+    /// Ours, not taken by the contact, or not acknowledged before it went offline.
     Refused,
     /// The contact's.
     Received,
@@ -306,7 +306,8 @@ pub enum Event {
     /// the start, then each new one.
     Message(MessageView),
     Delivered(MessageKey),
-    /// The contact did not take this ephemeral message: it will not arrive.
+    /// The contact did not take this message, or went offline before saying it
+    /// had it: it is not sent again.
     Refused(MessageKey),
     /// This room has older permanent messages than the ones shown.
     OlderMessages(RoomId),
@@ -325,7 +326,7 @@ pub enum Event {
         key: MessageKey,
     },
     /// No space left for permanent messages: the contact's here, or (`theirs`) the own
-    /// ones on the contact's side. They wait; ephemeral messages still pass.
+    /// ones on the contact's side. Ephemeral messages still pass.
     StorageFull {
         room: RoomId,
         theirs: bool,
@@ -387,6 +388,8 @@ pub enum UserError {
     /// The new contact gave an address or a key that belongs to this one.
     #[error("this person uses the address or key of {name}")]
     ContactConflict { name: Nick },
+    #[error("Offline: messages can't be delivered")]
+    ContactOffline,
     #[error("not one of your contacts")]
     UnknownContact,
     /// Not in this room, or not owner or moderator of it to invite.

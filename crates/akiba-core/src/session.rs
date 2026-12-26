@@ -441,7 +441,7 @@ pub struct DmSession {
     /// Targets of the deletions sent in this session.
     sent_deletions: HashSet<MessageKey>,
     /// The contact's permanent messages were refused for space here; the own ones
-    /// there, which then wait for the next session.
+    /// there, which are lost if it ends first.
     full_here: bool,
     full_there: bool,
     in_flight: HashMap<MessageKey, Duration>,
@@ -1063,11 +1063,10 @@ impl DmSession {
         if free == 0 {
             return Ok(());
         }
-        let route = (&self.pair.me, &self.pair.peer, &self.room);
         let permanent = !self.full_there;
         let waiting = env
             .outbox
-            .next(env.store, env.clock, route, &self.sent, free, permanent)?;
+            .next(env.clock, &self.pair.peer, &self.sent, free, permanent);
         for message in waiting {
             let key = message.key();
             self.seal(env, &DmPayload::Message(message), out)?;
