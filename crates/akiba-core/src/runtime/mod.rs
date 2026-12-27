@@ -169,6 +169,12 @@ impl OpenProfile {
         self.work.get()
     }
 
+    /// For tests: the profile as if its proof of work were still computed.
+    #[cfg(feature = "test-hooks")]
+    pub fn forget_profile_work_for_tests(&mut self) {
+        self.work = WorkSlot::default();
+    }
+
     /// For tests: the space for the permanent messages of each contact, otherwise
     /// [`Quota::CONTACT`]. 200 MB take long to fill.
     pub fn set_contact_quota(&mut self, quota: Quota) {

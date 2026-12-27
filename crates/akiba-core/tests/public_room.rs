@@ -7,12 +7,12 @@ use std::time::Duration;
 use akiba_core::directory::Entry;
 use akiba_core::events::{Command, Event, PastedAddress, PublicRoomView, Target, UserError};
 use akiba_core::public_room::{
-    Applied, Invalid, MAX_PUBLIC_OPS, ProfileWorks, PublicChain, PublicLive, Taken,
+    Applied, Invalid, MAX_PUBLIC_OPS, ProfileWorks, PublicChain, PublicLive, Taken, public_staff,
 };
 use akiba_core::rooms::{PublicRoomBook, RoomError, RoomKind};
 use akiba_core::runtime::{Runtime, RuntimeHandle};
 use akiba_messages::clock::Clock;
-use akiba_proto::identity::{Identity, Nick};
+use akiba_proto::identity::{Identity, Nick, PublicIdentity};
 use akiba_proto::listing::{Listing, ListingId, ListingKind, SignedListing};
 use akiba_proto::message::{Body, MessageMode, RoomId, SignedMessage, Timestamp};
 use akiba_proto::pow::{ProfileWork, Work};
@@ -1058,6 +1058,7 @@ impl Clock for TokioClock {
 
 struct Node {
     _dir: TempDir,
+    me: PublicIdentity,
     handle: RuntimeHandle,
     public: OnionAddress,
     directory: Vec<Entry>,
@@ -1069,6 +1070,11 @@ struct Node {
 
 impl Node {
     async fn start(transport: MemTransport, name: &str, clock: TokioClock) -> Node {
+        Node::create(transport, name, clock, true).await
+    }
+
+    /// A new profile; `worked`: its proof of work is done.
+    async fn create(transport: MemTransport, name: &str, clock: TokioClock, worked: bool) -> Node {
         akiba_proto::pow::fast_profile_work_for_tests();
         akiba_proto::pow::fast_request_work_for_tests();
         akiba_proto::pow::fast_message_work_for_tests();
@@ -1078,7 +1084,22 @@ impl Node {
         let work = ProfileWork::solve(&profile.identity.public());
         Profile::save_work(&store, &work).unwrap();
         drop(store);
-        let profile = Runtime::open(dir.path(), PASSWORD).unwrap();
+        let me = profile.identity.public();
+        Node::open(transport, dir, me, clock, worked).await
+    }
+
+    /// The profile of `me` in `dir`, online.
+    async fn open(
+        transport: MemTransport,
+        dir: TempDir,
+        me: PublicIdentity,
+        clock: TokioClock,
+        worked: bool,
+    ) -> Node {
+        let mut profile = Runtime::open(dir.path(), PASSWORD).unwrap();
+        if !worked {
+            profile.forget_profile_work_for_tests();
+        }
         let mut handle = profile.start_with(transport, clock, FAST).unwrap();
         let wait = async {
             loop {
@@ -1091,6 +1112,7 @@ impl Node {
         let public = timeout(s(60), wait).await.expect("no public address");
         Node {
             _dir: dir,
+            me,
             handle,
             public,
             directory: Vec::new(),
@@ -1138,18 +1160,28 @@ impl Node {
     }
 
     async fn say(&self, room: RoomId, text: &str) {
+        self.say_as(room, MessageMode::default(), text).await;
+    }
+
+    async fn say_as(&self, room: RoomId, mode: MessageMode, text: &str) {
         self.command(Command::Send {
             to: Target::Room(room),
-            mode: MessageMode::default(),
+            mode,
             body: Body::Text(text.to_owned()),
         })
         .await;
     }
 
     async fn quit(self) {
+        drop(self.stop().await);
+    }
+
+    /// Offline, its profile kept.
+    async fn stop(self) -> (TempDir, PublicIdentity) {
         self.handle.commands.send(Command::Quit).await.unwrap();
         let mut handle = self.handle;
         while handle.events.recv().await.is_some() {}
+        (self._dir, self.me)
     }
 }
 
@@ -1319,6 +1351,206 @@ async fn a_newcomer_catches_up_the_last_24_h() {
         .await,
         "yuki missed what was said: {:?}",
         nodes[2].heard
+    );
+    for node in nodes {
+        node.quit().await;
+    }
+}
+
+#[test]
+fn many_new_profiles_push_out_only_the_least_recently_seen() {
+    use akiba_core::public_room::MAX_PROFILES;
+    let who = |n: usize| {
+        let mut secret = [0u8; 32];
+        secret[..8].copy_from_slice(&(n as u64).to_le_bytes());
+        secret[31] = 1;
+        Identity::from_secret_bytes(&secret).public()
+    };
+    let mut profiles = ProfileWorks::new();
+    for n in 0..MAX_PROFILES {
+        profiles.trust(&who(n));
+    }
+    // The first comes back: seen again, its work not checked twice.
+    assert!(profiles.check(&who(0), &ProfileWork::from_bytes(&[0; 24])));
+    // One more: only the least recently seen goes, not all.
+    profiles.trust(&who(MAX_PROFILES));
+    assert!(profiles.knows(&who(0)));
+    assert!(!profiles.knows(&who(1)));
+    assert!(profiles.knows(&who(2)));
+    assert!(profiles.knows(&who(MAX_PROFILES)));
+    assert!(profiles.knows(&who(MAX_PROFILES - 1)));
+    // An attacker with many more solved profiles still leaves the recent ones.
+    for n in MAX_PROFILES + 1..MAX_PROFILES + 100 {
+        profiles.trust(&who(n));
+    }
+    assert!(profiles.knows(&who(MAX_PROFILES + 50)));
+    assert!(!profiles.knows(&who(50)));
+}
+
+#[test]
+fn only_the_chain_says_who_keeps_a_followed_room_open() {
+    let (owner, lina) = (kenji().public(), lina().public());
+    // An old listing still names lina; the chain took her role back.
+    let mut listing = listing().listing;
+    listing.moderators = vec![lina];
+    let mut state = genesis();
+    state.moderators = vec![];
+    assert_eq!(public_staff(&listing, Some(&state)), vec![owner]);
+    // A moderator of the chain counts, named by the listing or not.
+    state.moderators = vec![lina];
+    listing.moderators = vec![];
+    assert_eq!(public_staff(&listing, Some(&state)), vec![owner, lina]);
+    // A room not followed yet: the listing is all there is.
+    listing.moderators = vec![lina];
+    assert_eq!(public_staff(&listing, None), vec![owner, lina]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn writing_without_the_profile_work_is_refused_at_home() {
+    let net = MemNetwork::new();
+    let clock = TokioClock(Instant::now());
+    let kenji = Node::create(net.transport(), "kenji", clock.clone(), false).await;
+    let lina = Node::start(net.transport(), "lina", clock).await;
+    lina.command(paste(kenji.public)).await;
+    kenji.command(create_tea()).await;
+    let mut nodes = [kenji, lina];
+    assert!(wait_all(&mut nodes, s(120), |n| n.sees_online("tea")).await);
+    nodes[1].join("#tea").await;
+    assert!(wait_all(&mut nodes, s(120), |n| n.room("tea").is_some()).await);
+    let tea = nodes[0].room("tea").unwrap().room;
+    nodes[0].say(tea, "too soon").await;
+    assert!(
+        wait_all(&mut nodes[..1], s(10), |n| n
+            .errors
+            .contains(&UserError::ProfileWorkPending))
+        .await,
+        "not told: {:?}",
+        nodes[0].errors
+    );
+    // Not shown as sent, and nobody gets it.
+    wait_all(&mut nodes, s(60), |_| false).await;
+    assert!(!nodes.iter().any(|n| n.heard("too soon")));
+    for node in nodes {
+        node.quit().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_moderator_alone_keeps_a_public_room_open() {
+    let net = MemNetwork::new();
+    let clock = TokioClock(Instant::now());
+    let kenji = Node::start(net.transport(), "kenji", clock.clone()).await;
+    let lina = Node::start(net.transport(), "lina", clock.clone()).await;
+    lina.command(paste(kenji.public)).await;
+    kenji.command(create_tea()).await;
+    let mut nodes = vec![kenji, lina];
+    assert!(wait_all(&mut nodes, s(120), |n| n.sees_online("tea")).await);
+    nodes[1].join("#tea").await;
+    assert!(wait_all(&mut nodes, s(120), |n| n.room("tea").is_some()).await);
+    let tea = nodes[0].room("tea").unwrap().room;
+    let op = RoomOp::Op(nodes[1].me);
+    nodes[0]
+        .command(Command::ChangeRoom { room: tea, op })
+        .await;
+    // kenji lists the room again, naming lina.
+    let lina_id = nodes[1].me;
+    assert!(
+        wait_all(&mut nodes, s(300), |n| (n.directory.iter()).any(|e| e
+            .listing
+            .name
+            .as_str()
+            == "tea"
+            && e.listing.moderators.contains(&lina_id)))
+        .await,
+        "the listing does not name lina"
+    );
+    // kenji goes: lina's beacons keep the room open, past the 3 min.
+    let kenji = nodes.remove(0);
+    kenji.quit().await;
+    wait_all(&mut nodes, s(5 * 60), |_| false).await;
+    assert!(nodes[0].room("tea").is_some_and(|r| r.open));
+    assert!(nodes[0].sees_online("tea"));
+    // sam comes, through lina only: he enters and writes.
+    let sam = Node::start(net.transport(), "sam", clock).await;
+    sam.command(paste(nodes[0].public)).await;
+    nodes.push(sam);
+    assert!(
+        wait_all(&mut nodes[1..], s(180), |n| n.sees_online("tea")).await,
+        "sam does not see the room open"
+    );
+    nodes[1].join("#tea").await;
+    assert!(
+        wait_all(&mut nodes[1..], s(180), |n| n
+            .room("tea")
+            .is_some_and(|r| r.open))
+        .await,
+        "sam is not in an open room: {:?}",
+        nodes[1].errors
+    );
+    nodes[1].say(tea, "hello lina").await;
+    assert!(
+        wait_all(&mut nodes[..1], s(120), |n| n.heard("hello lina")).await,
+        "lina did not get it: {:?}",
+        nodes[1].errors
+    );
+    for node in nodes {
+        node.quit().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn permanent_messages_are_served_after_a_restart_as_history_says() {
+    let net = MemNetwork::new();
+    let clock = TokioClock(Instant::now());
+    let kenji = Node::start(net.transport(), "kenji", clock.clone()).await;
+    let lina = Node::start(net.transport(), "lina", clock.clone()).await;
+    lina.command(paste(kenji.public)).await;
+    kenji.command(create_tea()).await;
+    let mut nodes = vec![kenji, lina];
+    assert!(wait_all(&mut nodes, s(120), |n| n.sees_online("tea")).await);
+    nodes[1].join("#tea").await;
+    assert!(wait_all(&mut nodes, s(120), |n| n.room("tea").is_some()).await);
+    let tea = nodes[0].room("tea").unwrap().room;
+    nodes[0]
+        .say_as(tea, MessageMode::Permanent, "old recipe")
+        .await;
+    assert!(wait_all(&mut nodes, s(60), |n| n.heard("old recipe")).await);
+    // A day and an hour later.
+    wait_all(&mut nodes, s(25 * 3600), |_| false).await;
+    nodes[0]
+        .say_as(tea, MessageMode::Permanent, "new recipe")
+        .await;
+    assert!(wait_all(&mut nodes, s(60), |n| n.heard("new recipe")).await);
+    // lina goes, kenji starts again: only his log is left to serve.
+    let lina = nodes.remove(1);
+    lina.quit().await;
+    let kenji = nodes.remove(0);
+    let (dir, me) = kenji.stop().await;
+    let kenji = Node::open(net.transport(), dir, me, clock.clone(), true).await;
+    let yuki = Node::start(net.transport(), "yuki", clock).await;
+    yuki.command(paste(kenji.public)).await;
+    let mut nodes = vec![kenji, yuki];
+    assert!(wait_all(&mut nodes[1..], s(180), |n| n.sees_online("tea")).await);
+    nodes[1].join("#tea").await;
+    assert!(
+        wait_all(&mut nodes[1..], s(180), |n| n.heard("new recipe")).await,
+        "yuki missed the permanent message: {:?}",
+        nodes[1].heard
+    );
+    // History off: older than 24 h, not fetched.
+    wait_all(&mut nodes, s(6 * 60), |_| false).await;
+    assert!(!nodes[1].heard("old recipe"));
+    // History on: it comes.
+    let history = RoomOp::History(true);
+    nodes[0]
+        .command(Command::ChangeRoom {
+            room: tea,
+            op: history,
+        })
+        .await;
+    assert!(
+        wait_all(&mut nodes[1..], s(10 * 60), |n| n.heard("old recipe")).await,
+        "history on, yuki still lacks the old message"
     );
     for node in nodes {
         node.quit().await;

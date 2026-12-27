@@ -86,10 +86,6 @@ enum Role {
         signed: Option<SignedListing>,
     },
     /// Only sends beacons, once the owner's listing names it.
-    #[expect(
-        dead_code,
-        reason = "named by listed and public rooms, tasks 12 and 15"
-    )]
     Moderator,
 }
 
@@ -291,6 +287,18 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         let mut moderators = moderators;
         moderators.retain(|m| seen.insert(*m));
         moderators.truncate(akiba_proto::listing::MAX_MODERATORS);
+        // The same draft already: its work goes on, not started again.
+        if let Some(Announced {
+            role: Role::Owner { draft, .. },
+            ..
+        }) = self.directory.announced.get(&id)
+            && draft.kind == kind
+            && draft.name == name
+            && draft.topic == topic
+            && draft.moderators == moderators
+        {
+            return id;
+        }
         let draft = Listing {
             id,
             salt,
@@ -332,10 +340,6 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
 
     /// Announces a room this node moderates, once its owner's listing names
     /// it.
-    #[expect(
-        dead_code,
-        reason = "called by public and listed rooms, tasks 12 and 15"
-    )]
     pub(super) fn announce_room(&mut self, id: ListingId) {
         let announced = Announced {
             role: Role::Moderator,
@@ -345,10 +349,6 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
     }
 
     /// No longer announces this room: what others hold of it ends with time.
-    #[expect(
-        dead_code,
-        reason = "called by public and listed rooms, tasks 12 and 15"
-    )]
     pub(super) fn unlist_room(&mut self, id: &ListingId) {
         self.directory.announced.remove(id);
     }

@@ -9,7 +9,8 @@
 //! - `Messages`: key = room id (32) followed by the big-endian `u64` sequence number,
 //!   value = one tag byte then: 0, the wire bytes of the message; 1 (plan 2 tombstone),
 //!   the author (32 bytes) and id (16 bytes) of the deleted message; 2, the encoded
-//!   [`SignedDeletion`].
+//!   [`SignedDeletion`]; 3, the proof of work of a message of a public room (24 bytes)
+//!   then its wire bytes, as 0.
 //! - `MessageIndex`: key = room id (32), author (32), message id (16); value = postcard
 //!   `(u64 sequence, [u8; 32] content hash)`. The index is never keyed on envelope bytes.
 //!   A deletion kept before its message has an all-zero hash.
@@ -29,6 +30,7 @@ use akiba_proto::identity::PublicIdentity;
 use akiba_proto::message::{
     MessageError, MessageId, MessageKey, MessageMode, RoomId, SignedMessage, Timestamp,
 };
+use akiba_proto::pow::{WORK_BYTES, Work};
 use akiba_proto::room_link::{Bucket, BucketSum, KeyEntry};
 use akiba_proto::wire;
 use akiba_store::record::{self, RecordError, Table};
@@ -39,6 +41,8 @@ const TAG_MESSAGE: u8 = 0;
 /// Plan 2 tombstone: still read, never written.
 const TAG_DELETED: u8 = 1;
 const TAG_DELETION: u8 = 2;
+/// A message of a public room, with its proof of work: the work goes with it.
+const TAG_WORKED: u8 = 3;
 /// Index hash of a deletion kept before its message.
 const NO_HASH: [u8; 32] = [0u8; 32];
 const ERASE_SUFFIX: &[u8] = b"erase";
@@ -312,8 +316,12 @@ fn index_lookup(
 
 fn decode_entry(room: &RoomId, seq: u64, value: &[u8]) -> Result<StoredEntry, PermanentError> {
     let (tag, rest) = value.split_first().ok_or(PermanentError::Damaged)?;
+    let rest = match *tag {
+        TAG_WORKED => rest.get(WORK_BYTES..).ok_or(PermanentError::Damaged)?,
+        _ => rest,
+    };
     match *tag {
-        TAG_MESSAGE => {
+        TAG_MESSAGE | TAG_WORKED => {
             let message = wire::decode(rest).map_err(|_| PermanentError::Damaged)?;
             if message.message.room != *room {
                 return Err(PermanentError::Damaged);
@@ -350,14 +358,17 @@ fn decode_entry(room: &RoomId, seq: u64, value: &[u8]) -> Result<StoredEntry, Pe
     }
 }
 
+/// A record as read, in clear in memory only, wiped once dropped.
+type Record = Zeroizing<Vec<u8>>;
+
 /// Entry at the indexed sequence, checked to be the message the index names, with
-/// the length of its stored value. An index entry, once written, always points at
+/// its stored value. An index entry, once written, always points at
 /// the same sequence: messages are only appended or replaced by their own deletion.
 fn indexed_entry(
     read: &Read<'_>,
     room: &RoomId,
     key: &MessageKey,
-) -> Result<Option<(StoredEntry, usize)>, PermanentError> {
+) -> Result<Option<(StoredEntry, Record)>, PermanentError> {
     let Some((seq, hash)) = index_lookup(read, room, key)? else {
         return Ok(None);
     };
@@ -370,7 +381,7 @@ fn indexed_entry(
         StoredEntry::Deleted { key: stored, .. } => stored == key,
     };
     if matches {
-        Ok(Some((entry, value.len())))
+        Ok(Some((entry, value)))
     } else {
         Err(PermanentError::Damaged)
     }
@@ -416,6 +427,15 @@ pub fn append_in(
     msg: &SignedMessage,
     quota: &Quota,
 ) -> Result<AppendOutcome, PermanentError> {
+    append_entry_in(txn, msg, None, quota)
+}
+
+fn append_entry_in(
+    txn: &mut StoreTxn<'_>,
+    msg: &SignedMessage,
+    work: Option<&Work>,
+    quota: &Quota,
+) -> Result<AppendOutcome, PermanentError> {
     msg.verify().map_err(PermanentError::Invalid)?;
     if msg.message.mode != MessageMode::Permanent {
         return Err(PermanentError::NotPermanent);
@@ -437,8 +457,14 @@ pub fn append_in(
 
     // The wire bytes hold the message text in clear: keep them zeroizing.
     let wire_bytes = Zeroizing::new(wire::encode(msg));
-    let mut value = Zeroizing::new(Vec::with_capacity(1 + wire_bytes.len()));
-    value.push(TAG_MESSAGE);
+    let mut value = Zeroizing::new(Vec::with_capacity(1 + WORK_BYTES + wire_bytes.len()));
+    match work {
+        None => value.push(TAG_MESSAGE),
+        Some(work) => {
+            value.push(TAG_WORKED);
+            value.extend_from_slice(&work.to_bytes());
+        }
+    }
     value.extend_from_slice(&wire_bytes);
     let size = sealed(value.len())?;
     check_quota(txn, &room, &key.author, size, quota)?;
@@ -470,10 +496,10 @@ pub fn delete_in(
     let found = indexed_entry(&|t, k| txn.get(t, k), &room, &key)?;
     match found {
         Some((StoredEntry::Deleted { .. }, _)) => Ok(false),
-        Some((StoredEntry::Message { seq, message }, len)) => {
+        Some((StoredEntry::Message { seq, message }, stored)) => {
             // The index entry stays so a replayed message is still a duplicate.
             txn.put(Table::Messages, &message_key(&room, seq), &value)?;
-            refund(txn, &room, &message.message.author, sealed(len)?)?;
+            refund(txn, &room, &message.message.author, sealed(stored.len())?)?;
             digest::mark_deleted_in(txn, &room, &key, message.message.sent_at)?;
             Ok(true)
         }
@@ -510,6 +536,37 @@ impl<'a> PermanentLog<'a> {
         quota: &Quota,
     ) -> Result<AppendOutcome, PermanentError> {
         self.store.update(|txn| append_in(txn, msg, quota))
+    }
+
+    /// [`PermanentLog::append_with`] a message of a public room and its proof of
+    /// work, sealed in the same record: served again with it, gone with it. The
+    /// work is the caller's to check. A duplicate keeps the work first logged.
+    pub fn append_worked_with(
+        &self,
+        msg: &SignedMessage,
+        work: &Work,
+        quota: &Quota,
+    ) -> Result<AppendOutcome, PermanentError> {
+        self.store
+            .update(|txn| append_entry_in(txn, msg, Some(work), quota))
+    }
+
+    /// The proof of work logged with the message of this key in `room`, if it
+    /// came with one and is not deleted.
+    pub fn work(&self, room: &RoomId, key: &MessageKey) -> Result<Option<Work>, PermanentError> {
+        let found = indexed_entry(&|t, k| self.store.get(t, k), room, key)?;
+        let Some((StoredEntry::Message { .. }, value)) = found else {
+            return Ok(None);
+        };
+        match value.split_first() {
+            Some((&TAG_WORKED, rest)) => {
+                let bytes = rest.get(..WORK_BYTES).ok_or(PermanentError::Damaged)?;
+                let bytes: &[u8; WORK_BYTES] =
+                    bytes.try_into().map_err(|_| PermanentError::Damaged)?;
+                Ok(Some(Work::from_bytes(bytes)))
+            }
+            _ => Ok(None),
+        }
     }
 
     fn logs(&self, room: &RoomId) -> Result<Logs, PermanentError> {

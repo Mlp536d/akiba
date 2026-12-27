@@ -41,7 +41,7 @@ use crate::mesh::{LinkInfo, Neighbours, Rules};
 use crate::public_link::{PUBLIC_FRAME_LIMIT, PUBLIC_MESSAGE_LIMIT, PublicClientAuth};
 use crate::public_room::{
     Applied, AttendanceRefusal, Dropped, MAX_AUTHOR_EPHEMERALS, MAX_PUBLIC_OPS,
-    MAX_ROOM_EPHEMERALS, ProfileWorks, PublicChain, PublicLive, Taken,
+    MAX_ROOM_EPHEMERALS, ProfileWorks, PublicChain, PublicLive, Taken, public_staff,
 };
 use crate::rooms::{PublicRoomBook, is_open, muted_until, silenced};
 use crate::session::Rate;
@@ -290,7 +290,9 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         let listing = listing.ok_or(UserError::NoSuchRoom)?;
         let genesis = RoomState::public(listing.listing.name.clone(), listing.listing.owner);
         let chain = PublicChain::new(id, genesis).map_err(|_| UserError::Internal)?;
-        if !self.public_open(&listing.listing, chain.state(), wall) {
+        // Not followed yet: the listing is all there is to go by.
+        let staff = public_staff(&listing.listing, None);
+        if !self.open_with(&id, &staff, chain.state(), wall) {
             return Err(UserError::RoomClosed);
         }
         self.public_rooms
@@ -308,6 +310,11 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
     /// Leaves a public room: its links close and its record goes; its
     /// messages stay until they expire or are erased.
     pub(super) fn leave_public(&mut self, id: ListingId) -> Result<(), UserError> {
+        let owned = (self.public_rooms.book.get(&id))
+            .is_some_and(|room| room.listing.listing.owner == self.local.me());
+        if !owned {
+            self.unlist_room(&id);
+        }
         self.cut_room_links(id, |_| true);
         self.public_rooms.runs.remove(&id);
         self.public_rooms.calls.retain(|(room, _), _| *room != id);
@@ -331,6 +338,10 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         };
         if self.public_rooms.runs.get(&id).is_none_or(|run| run.out) {
             return Err(UserError::NotInRoom);
+        }
+        // Without it, no peer would take the message (plan 5, decision 13).
+        if self.work.get().is_none() {
+            return Err(UserError::ProfileWorkPending);
         }
         let state = room.chain.state();
         if !self.public_open(&room.listing.listing, state, wall) {
@@ -369,7 +380,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
             return;
         };
         run.live.take_own(&m, mono);
-        self.keep_public(&m.msg, &state);
+        self.keep_public(&m, &state);
         self.out.push_back(Event::Delivered(key));
         self.relay_public(
             id,
@@ -478,20 +489,31 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         self.show_public_rooms();
     }
 
-    /// Whether the room takes messages: its owner or a moderator is online,
-    /// as their beacons say, or this node is one of them.
+    /// Whether a room followed takes messages: its owner or a moderator, as
+    /// its chain says, is online, as their beacons say, or this node is one
+    /// of them.
     fn public_open(&self, listing: &Listing, state: &RoomState, wall: Timestamp) -> bool {
+        self.open_with(
+            &listing.id,
+            &public_staff(listing, Some(state)),
+            state,
+            wall,
+        )
+    }
+
+    fn open_with(
+        &self,
+        id: &ListingId,
+        staff: &[PublicIdentity],
+        state: &RoomState,
+        wall: Timestamp,
+    ) -> bool {
         let me = self.local.me();
-        let staff: Vec<PublicIdentity> = std::iter::once(listing.owner)
-            .chain(listing.moderators.iter().copied())
-            .chain(state.owner)
-            .chain(state.moderators.iter().copied())
-            .collect();
         let last = if staff.contains(&me) {
             Some(wall)
         } else {
             (staff.iter())
-                .filter_map(|who| self.directory.book().beacon(&listing.id, who))
+                .filter_map(|who| self.directory.book().beacon(id, who))
                 .map(|b| b.beacon.at)
                 .max()
         };
@@ -528,6 +550,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
     pub(super) fn tick_public_rooms(&mut self, now: Duration) {
         let wall = self.local.clock.wall();
         self.public_rooms.pauses.retain(|_, until| now < *until);
+        self.sync_public_staff();
         let ids: Vec<ListingId> = self.public_rooms.runs.keys().copied().collect();
         for id in ids {
             if let Some(run) = self.public_rooms.runs.get_mut(&id) {
@@ -623,7 +646,13 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         let Some(room) = self.public_rooms.book.get(&id) else {
             return;
         };
-        if !self.public_open(&room.listing.listing, room.chain.state(), wall) {
+        // Linked while the listing or the chain names someone online: a
+        // newcomer links to learn the chain, which alone then says whether
+        // the room is open to write in.
+        let (listing, state) = (&room.listing.listing, room.chain.state());
+        let mut staff = public_staff(listing, None);
+        staff.extend(public_staff(listing, Some(state)));
+        if !self.open_with(&id, &staff, state, wall) {
             return;
         }
         // Those present, then those who announce the room.
@@ -1023,15 +1052,17 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         let taken = run
             .live
             .take_message(&state, &rooms.profiles, m, wall, mono);
-        if matches!(taken, Taken::Relay | Taken::Keep) && self.keep_public(&m.msg, &state) {
+        if matches!(taken, Taken::Relay | Taken::Keep) && self.keep_public(m, &state) {
             self.show_message(view(&m.msg, MessageState::Received));
         }
         Some(taken)
     }
 
     /// Ephemeral in memory, within the limits of a public room; permanent in
-    /// the log, within its quota. Whether it was new.
-    fn keep_public(&mut self, m: &SignedMessage, state: &RoomState) -> bool {
+    /// the log, within its quota. Its work, checked, is kept with it, to serve
+    /// it again. Whether it was new.
+    fn keep_public(&mut self, worked: &PublicMessage, state: &RoomState) -> bool {
+        let (m, work) = (&worked.msg, worked.work);
         let (room, author) = (m.message.room, m.message.author);
         if m.message.mode.is_ephemeral() {
             let ephemeral = &mut self.local.ephemeral;
@@ -1040,14 +1071,14 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
             {
                 return false;
             }
-            let kept = ephemeral.insert_within(m.clone(), state.settings.max_lifetime);
+            let kept = ephemeral.insert_worked(m.clone(), state.settings.max_lifetime, work);
             matches!(kept, Ok(InsertOutcome::Inserted))
         } else {
             if catch_up::ephemeral_only(state, m.message.sent_at) {
                 return false;
             }
             let log = PermanentLog::new(&self.local.store);
-            let kept = log.append_with(m, &Quota::ROOM);
+            let kept = log.append_worked_with(m, &work, &Quota::ROOM);
             matches!(kept, Ok(AppendOutcome::Appended(_)))
         }
     }
@@ -1166,7 +1197,40 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
                 self.cut_room_links(room, |peer| *peer == who);
             }
         }
+        self.sync_public_staff();
         self.show_public_rooms();
+    }
+
+    /// The beacons follow the chain: a moderator of a room announces it as long
+    /// as the chain names it (and it is not put out), so the room stays open
+    /// without its owner; the owner lists the room again when its moderators
+    /// or topic change, so that the beacons of the new ones are taken.
+    fn sync_public_staff(&mut self) {
+        let me = self.local.me();
+        let rooms: Vec<(Listing, RoomState, bool)> = (self.public_rooms.book.iter())
+            .map(|room| {
+                let id = room.listing.listing.id;
+                let out = (self.public_rooms.runs.get(&id)).is_none_or(|run| run.out);
+                (
+                    room.listing.listing.clone(),
+                    room.chain.state().clone(),
+                    out,
+                )
+            })
+            .collect();
+        for (listing, state, out) in rooms {
+            if listing.owner == me {
+                if listing.moderators != state.moderators || listing.topic != state.topic {
+                    let kind = ListingKind::Public;
+                    let (salt, name) = (listing.salt, listing.name);
+                    self.list_room(salt, kind, name, state.topic, state.moderators);
+                }
+            } else if !out && state.moderators.contains(&me) {
+                self.announce_room(listing.id);
+            } else {
+                self.unlist_room(&listing.id);
+            }
+        }
     }
 
     /// The head of the other side: if this side is ahead, it is sent what it
@@ -1360,16 +1424,19 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         let Ok(bodies) = catch_up::items_within(&mut env, &id, since, keys, ITEMS_BYTES) else {
             return true;
         };
-        let Some(run) = self.public_rooms.runs.get(&room) else {
-            return true;
-        };
-        // Only the messages whose work is known here: no deletion.
+        // Only the messages kept with their work, checked again: no deletion.
+        let (ephemeral, log) = (&self.local.ephemeral, PermanentLog::new(&self.local.store));
         let worked = |items: Vec<RoomItem>| -> Vec<PublicMessage> {
             (items.into_iter())
                 .filter_map(|item| match item {
                     RoomItem::Message(msg) => {
-                        let work = run.live.work(&msg.key())?;
-                        Some(PublicMessage { msg, work })
+                        let key = msg.key();
+                        let work = match msg.message.mode.is_ephemeral() {
+                            true => ephemeral.work(&key),
+                            false => log.work(&id, &key).ok().flatten(),
+                        }?;
+                        let m = PublicMessage { msg, work };
+                        m.verify(&id).is_ok().then_some(m)
                     }
                     RoomItem::Deletion(_) => None,
                 })

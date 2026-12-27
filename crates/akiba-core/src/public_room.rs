@@ -19,15 +19,15 @@
 //! owner, and the branch holding it wins over any branch of the one who lost
 //! it.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::time::Duration;
 
 use akiba_messages::ephemeral::MAX_FUTURE_SKEW;
 use akiba_proto::identity::{Identity, Nick, PublicIdentity};
-use akiba_proto::listing::ListingId;
-use akiba_proto::message::{MessageKey, RoomId, Timestamp};
-use akiba_proto::pow::{ProfileWork, Work};
+use akiba_proto::listing::{Listing, ListingId};
+use akiba_proto::message::{RoomId, Timestamp};
+use akiba_proto::pow::ProfileWork;
 use akiba_proto::presence::{AttendanceError, SignedAttendance};
 use akiba_proto::public::{
     OnionKey, PublicMessage, PublicMessageError, PublicOp, PublicOpError, SignedPublicOp,
@@ -465,12 +465,33 @@ impl PublicChain {
 
 // Those present and the messages of a public room (task 13), in memory only.
 
+/// Who keeps a public room open (plan 5, decision 17). For a room followed,
+/// its chain state only: a moderator removed there no longer does, whatever
+/// an older listing still says. For a room not followed yet, the listing
+/// signed by its owner, the only word there is until the chain comes.
+pub fn public_staff(listing: &Listing, state: Option<&RoomState>) -> Vec<PublicIdentity> {
+    match state {
+        Some(state) => (state.owner.into_iter())
+            .chain(state.moderators.iter().copied())
+            .collect(),
+        None => std::iter::once(listing.owner)
+            .chain(listing.moderators.iter().copied())
+            .collect(),
+    }
+}
+
 /// Identities whose profile work this node checked, [`MAX_PROFILES`] at most
-/// (plan 5, decision 13): each is checked once, then known. Full, it starts
-/// again; a forgotten one is checked again at its next attendance.
+/// (plan 5, decision 13): each is checked once, then known. Full, the one
+/// seen least recently (by its attendances) goes, so that many new profiles
+/// do not push out those who come back; a forgotten one is checked again at
+/// its next attendance.
 #[derive(Default)]
 pub struct ProfileWorks {
-    known: HashSet<PublicIdentity>,
+    /// The last time each was seen, as a count of sightings.
+    known: HashMap<PublicIdentity, u64>,
+    /// Sightings, oldest first; one is stale once its identity was seen again.
+    order: VecDeque<(PublicIdentity, u64)>,
+    seen: u64,
 }
 
 /// Profiles remembered at once.
@@ -492,29 +513,40 @@ impl ProfileWorks {
     /// Whether `work` is the work of the profile of `who`: checked unless it
     /// was already.
     pub fn check(&mut self, who: &PublicIdentity, work: &ProfileWork) -> bool {
-        if self.known.contains(who) {
-            return true;
-        }
-        if !work.verify(who) {
+        if !self.known.contains_key(who) && !work.verify(who) {
             return false;
         }
-        if self.known.len() >= MAX_PROFILES {
-            self.known.clear();
-        }
-        self.known.insert(*who);
+        self.see(who);
         true
     }
 
     /// Ours, without the work checked: our own was when it was made.
     pub fn trust(&mut self, who: &PublicIdentity) {
-        if self.known.len() >= MAX_PROFILES {
-            self.known.clear();
-        }
-        self.known.insert(*who);
+        self.see(who);
     }
 
     pub fn knows(&self, who: &PublicIdentity) -> bool {
-        self.known.contains(who)
+        self.known.contains_key(who)
+    }
+
+    /// Known, and seen now: the least recently seen goes past [`MAX_PROFILES`].
+    fn see(&mut self, who: &PublicIdentity) {
+        self.seen += 1;
+        self.known.insert(*who, self.seen);
+        self.order.push_back((*who, self.seen));
+        while self.known.len() > MAX_PROFILES {
+            let Some((old, at)) = self.order.pop_front() else {
+                break;
+            };
+            if self.known.get(&old) == Some(&at) {
+                self.known.remove(&old);
+            }
+        }
+        // Stale sightings are dropped once they outnumber the known.
+        if self.order.len() > 2 * MAX_PROFILES {
+            let known = &self.known;
+            self.order.retain(|(who, at)| known.get(who) == Some(at));
+        }
     }
 }
 
@@ -559,8 +591,6 @@ pub const MAX_ATTENDEES: usize = 1024;
 pub const MAX_AUTHOR_EPHEMERALS: usize = 50;
 /// Ephemeral messages held for one public room (decision 19).
 pub const MAX_ROOM_EPHEMERALS: usize = 5000;
-/// Works of messages kept, to serve the catch-up: those held, at most.
-const MAX_WORKS: usize = MAX_ROOM_EPHEMERALS + 1000;
 
 /// Why a public message is neither shown nor relayed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -586,16 +616,14 @@ pub enum Taken {
 }
 
 /// What a public room holds in memory only: those present, the keys of the
-/// messages taken, the rates of their authors and their works.
+/// messages taken and the rates of their authors. The works of the messages
+/// are held with them ([`akiba_messages`]).
 pub struct PublicLive {
     room: ListingId,
     id: RoomId,
     attendances: HashMap<PublicIdentity, SignedAttendance>,
     seen: Seen,
     rates: AuthorRates,
-    works: HashMap<MessageKey, Work>,
-    /// The keys of `works`, oldest first.
-    order: VecDeque<MessageKey>,
 }
 
 /// Counts only.
@@ -620,8 +648,6 @@ impl PublicLive {
             attendances: HashMap::new(),
             seen: Seen::new(),
             rates: AuthorRates::new(),
-            works: HashMap::new(),
-            order: VecDeque::new(),
         }
     }
 
@@ -741,7 +767,6 @@ impl PublicLive {
             return Taken::Drop(Dropped::Seen);
         }
         self.seen.insert(key, mono);
-        self.keep_work(key, m.work);
         if self.rates.hit_under(Rules::Public, &author, mono) {
             Taken::Relay
         } else {
@@ -751,24 +776,6 @@ impl PublicLive {
 
     /// Takes our own `m`, checked when it was made: it is never relayed back.
     pub fn take_own(&mut self, m: &PublicMessage, mono: Duration) {
-        let key = m.msg.key();
-        self.seen.insert(key, mono);
-        self.keep_work(key, m.work);
-    }
-
-    fn keep_work(&mut self, key: MessageKey, work: Work) {
-        if self.works.insert(key, work).is_none() {
-            self.order.push_back(key);
-        }
-        while self.order.len() > MAX_WORKS {
-            if let Some(old) = self.order.pop_front() {
-                self.works.remove(&old);
-            }
-        }
-    }
-
-    /// The work of a message taken, to serve it again.
-    pub fn work(&self, key: &MessageKey) -> Option<Work> {
-        self.works.get(key).copied()
+        self.seen.insert(m.msg.key(), mono);
     }
 }

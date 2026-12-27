@@ -561,6 +561,10 @@ pub enum UserError {
     /// was sent.
     #[error("Closed: no owner or moderator online")]
     RoomClosed,
+    /// The proof of work of the profile is still being computed (about a
+    /// minute, once): nothing was sent to a public room meanwhile.
+    #[error("Your profile is still being prepared: try again in a minute")]
+    ProfileWorkPending,
     /// Several public rooms of the directory have this name: say which, by
     /// the fingerprint of its owner.
     #[error("Several rooms have this name")]
