@@ -216,6 +216,18 @@ impl Body {
             Body::Text(s) | Body::Action(s) => s.len(),
         }
     }
+
+    /// Bytes of the text.
+    pub fn text_bytes(&self) -> usize {
+        self.text_len()
+    }
+
+    /// Characters (code points) of the text: what a public room bounds.
+    pub fn char_count(&self) -> usize {
+        match self {
+            Body::Text(s) | Body::Action(s) => s.chars().count(),
+        }
+    }
 }
 
 impl fmt::Debug for Body {

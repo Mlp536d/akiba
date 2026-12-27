@@ -2,17 +2,33 @@
 //! node whatever the order they arrive in (plan 5, decision 17).
 
 use std::path::Path;
+use std::time::Duration;
 
-use akiba_core::public_room::{Applied, Invalid, MAX_PUBLIC_OPS, PublicChain};
-use akiba_core::rooms::{PublicRoomBook, RoomError};
+use akiba_core::directory::Entry;
+use akiba_core::events::{Command, Event, PastedAddress, PublicRoomView, Target, UserError};
+use akiba_core::public_room::{
+    Applied, Invalid, MAX_PUBLIC_OPS, ProfileWorks, PublicChain, PublicLive, Taken,
+};
+use akiba_core::rooms::{PublicRoomBook, RoomError, RoomKind};
+use akiba_core::runtime::{Runtime, RuntimeHandle};
+use akiba_messages::clock::Clock;
 use akiba_proto::identity::{Identity, Nick};
 use akiba_proto::listing::{Listing, ListingId, ListingKind, SignedListing};
-use akiba_proto::message::Timestamp;
-use akiba_proto::pow::Work;
-use akiba_proto::public::{PublicOp, SignedPublicOp};
+use akiba_proto::message::{Body, MessageMode, RoomId, SignedMessage, Timestamp};
+use akiba_proto::pow::{ProfileWork, Work};
+use akiba_proto::presence::{Attendance, SignedAttendance};
+use akiba_proto::public::{
+    OnionKey, PublicMessage, PublicMessageError, PublicOp, SignedPublicOp, XWING_PUBLIC_LEN,
+    XWingPublic,
+};
 use akiba_proto::room::{OpRefusal, RoomName, RoomOp, RoomState, Topic, mute_until};
 use akiba_store::kdf::KdfParams;
+use akiba_store::profile::Profile;
 use akiba_store::store::EncryptedStore;
+use akiba_tor::OnionAddress;
+use akiba_tor::mem::{MemNetwork, MemTransport};
+use tempfile::TempDir;
+use tokio::time::{Instant, timeout};
 
 const T: Timestamp = Timestamp(1_800_000_000_000);
 const MINUTE: u64 = 60_000;
@@ -787,5 +803,524 @@ fn public_room_types_never_show_content() {
         for fingerprint in &who {
             assert!(!text.contains(fingerprint.as_str()), "{text}");
         }
+    }
+}
+
+// Messages and those present (task 13).
+
+fn tea_id() -> RoomId {
+    RoomId::public(&room())
+}
+
+fn said(by: &Identity, text: &str, at: Timestamp) -> SignedMessage {
+    SignedMessage::sign(
+        by,
+        tea_id(),
+        at,
+        MessageMode::default(),
+        Body::Text(text.to_owned()),
+    )
+    .unwrap()
+}
+
+/// `text` by `by`, with its work.
+fn worked(by: &Identity, text: &str) -> PublicMessage {
+    akiba_proto::pow::fast_message_work_for_tests();
+    PublicMessage::solve(said(by, text, T))
+}
+
+fn attendance_of(by: &Identity, name: &str, work: ProfileWork, at: Timestamp) -> SignedAttendance {
+    SignedAttendance::sign(
+        by,
+        Attendance {
+            room: room(),
+            by: by.public(),
+            nick: Nick::parse(name).unwrap(),
+            address: OnionKey::from_bytes(&by.public().to_bytes()).unwrap(),
+            contact_key: XWingPublic([3; XWING_PUBLIC_LEN]),
+            profile_work: work,
+            at,
+        },
+    )
+}
+
+fn present_as(by: &Identity, name: &str, at: Timestamp) -> SignedAttendance {
+    akiba_proto::pow::fast_profile_work_for_tests();
+    attendance_of(by, name, ProfileWork::solve(&by.public()), at)
+}
+
+/// A room where kenji, lina, sam and mika are present.
+fn live() -> (PublicLive, ProfileWorks) {
+    let (mut live, mut profiles) = (PublicLive::new(room()), ProfileWorks::new());
+    for (who, name) in [
+        (kenji(), "kenji"),
+        (lina(), "lina"),
+        (sam(), "sam"),
+        (mika(), "mika"),
+    ] {
+        let signed = present_as(&who, name, T);
+        assert_eq!(
+            live.offer_attendance(&signed, &genesis(), &mut profiles, T),
+            Ok(())
+        );
+    }
+    (live, profiles)
+}
+
+fn take(
+    live: &mut PublicLive,
+    profiles: &ProfileWorks,
+    state: &RoomState,
+    m: &PublicMessage,
+) -> Taken {
+    live.take_message(state, profiles, m, T, Duration::from_secs(1))
+}
+
+#[test]
+fn a_301_character_message_is_refused_in_a_public_room() {
+    // 300 accented characters: 600 bytes, under the 4096 of the format.
+    let longest = "é".repeat(300);
+    assert_eq!(longest.chars().count(), 300);
+    let ok = worked(&sam(), &longest);
+    assert_eq!(ok.verify(&tea_id()), Ok(()));
+    let too_long = worked(&sam(), &format!("{longest}e"));
+    assert_eq!(too_long.verify(&tea_id()), Err(PublicMessageError::TooLong));
+    let (mut live, profiles) = live();
+    assert_eq!(take(&mut live, &profiles, &genesis(), &ok), Taken::Relay);
+    assert!(matches!(
+        take(&mut live, &profiles, &genesis(), &too_long),
+        Taken::Drop(_)
+    ));
+}
+
+#[test]
+fn a_public_message_without_work_is_not_relayed() {
+    let (mut live, profiles) = live();
+    let mut without = worked(&sam(), "hello");
+    without.work = Work::from_bytes(&[0; 24]);
+    assert_eq!(without.verify(&tea_id()), Err(PublicMessageError::NoWork));
+    assert!(matches!(
+        take(&mut live, &profiles, &genesis(), &without),
+        Taken::Drop(_)
+    ));
+    // Of someone whose profile is not known here: not relayed either.
+    let stranger = worked(&yuki(), "hello");
+    assert!(matches!(
+        take(&mut live, &profiles, &genesis(), &stranger),
+        Taken::Drop(_)
+    ));
+    // Each relayed once, and an author past 5 in 10 s is kept, not relayed.
+    let first = worked(&sam(), "one");
+    assert_eq!(take(&mut live, &profiles, &genesis(), &first), Taken::Relay);
+    assert!(matches!(
+        take(&mut live, &profiles, &genesis(), &first),
+        Taken::Drop(_)
+    ));
+    for n in 0..4 {
+        let m = worked(&sam(), &format!("more {n}"));
+        assert_eq!(take(&mut live, &profiles, &genesis(), &m), Taken::Relay);
+    }
+    let sixth = worked(&sam(), "sixth");
+    assert_eq!(take(&mut live, &profiles, &genesis(), &sixth), Taken::Keep);
+}
+
+#[test]
+fn a_public_message_of_a_banned_author_is_not_relayed() {
+    let (mut live, profiles) = live();
+    let mut chain = chain();
+    let head = chain.head();
+    let banned = signed_after(&kenji(), head, ban(&mika(), "mika"));
+    assert_eq!(chain.offer(banned, T), Applied::New);
+    let state = chain.state().clone();
+    let spam = worked(&mika(), "buy now");
+    assert!(matches!(
+        take(&mut live, &profiles, &state, &spam),
+        Taken::Drop(_)
+    ));
+    let fine = worked(&sam(), "tea anyone?");
+    assert_eq!(take(&mut live, &profiles, &state, &fine), Taken::Relay);
+    // Nor are those banned counted present.
+    let again = present_as(&mika(), "mika", Timestamp(T.0 + MINUTE));
+    let mut profiles = profiles;
+    assert!(
+        live.offer_attendance(&again, &state, &mut profiles, T)
+            .is_err()
+    );
+}
+
+#[test]
+fn an_attendance_without_profile_work_is_refused() {
+    let (mut live, mut profiles) = (PublicLive::new(room()), ProfileWorks::new());
+    let without = attendance_of(&yuki(), "yuki", ProfileWork::from_bytes(&[0; 24]), T);
+    assert!(
+        live.offer_attendance(&without, &genesis(), &mut profiles, T)
+            .is_err()
+    );
+    assert!(live.present(T).is_empty());
+    assert!(!profiles.knows(&yuki().public()));
+    // A forged one neither.
+    let mut forged = present_as(&yuki(), "yuki", T);
+    forged.attendance.at = Timestamp(T.0 + 1);
+    assert!(
+        live.offer_attendance(&forged, &genesis(), &mut profiles, T)
+            .is_err()
+    );
+    // Nor one of another room.
+    let mut other = present_as(&yuki(), "yuki", T).attendance;
+    other.room = ListingId([9; 32]);
+    let other = SignedAttendance::sign(&yuki(), other);
+    assert!(
+        live.offer_attendance(&other, &genesis(), &mut profiles, T)
+            .is_err()
+    );
+    assert!(live.present(T).is_empty());
+    // With it: present, and the profile known from then on.
+    let with = present_as(&yuki(), "yuki", T);
+    assert_eq!(
+        live.offer_attendance(&with, &genesis(), &mut profiles, T),
+        Ok(())
+    );
+    assert!(profiles.knows(&yuki().public()));
+    assert_eq!(live.present(T).len(), 1);
+}
+
+#[test]
+fn the_present_count_follows_attendances() {
+    let (mut live, mut profiles) = live();
+    assert_eq!(live.present(T).len(), 4);
+    let names: Vec<String> = live.present(T).iter().map(|a| a.nick.to_string()).collect();
+    for name in ["kenji", "lina", "sam", "mika"] {
+        assert!(names.contains(&name.to_owned()), "{names:?}");
+    }
+    // The same one again is nothing new; an older one neither.
+    let again = present_as(&sam(), "sam", T);
+    assert!(
+        live.offer_attendance(&again, &genesis(), &mut profiles, T)
+            .is_err()
+    );
+    // Every 5 min, sam and lina say they are still there; the others not.
+    let mut now = T;
+    for _ in 0..2 {
+        now = Timestamp(now.0 + 5 * MINUTE);
+        for (who, name) in [(sam(), "sam"), (lina(), "lina")] {
+            let renewed = present_as(&who, name, now);
+            assert_eq!(
+                live.offer_attendance(&renewed, &genesis(), &mut profiles, now),
+                Ok(())
+            );
+        }
+    }
+    assert_eq!(live.present(Timestamp(T.0 + 11 * MINUTE)).len(), 4);
+    // 12 min after their last one, kenji and mika are no longer counted.
+    let later = Timestamp(T.0 + 12 * MINUTE);
+    live.expire(later);
+    assert_eq!(live.present(later).len(), 2);
+    assert_eq!(live.attendances(later).len(), 2);
+    // One dated too far ahead counts for nothing.
+    let ahead = present_as(&yuki(), "yuki", Timestamp(later.0 + 10 * MINUTE));
+    assert!(
+        live.offer_attendance(&ahead, &genesis(), &mut profiles, later)
+            .is_err()
+    );
+    let shown = format!("{live:?} {:?}", live.present(later));
+    for word in ["sam", "lina"] {
+        assert!(!shown.contains(word), "{shown}");
+    }
+}
+
+// Whole runtimes.
+
+const FAST: KdfParams = KdfParams {
+    m_cost_kib: 64,
+    t_cost: 1,
+    p_cost: 1,
+};
+const PASSWORD: &str = "correct horse battery";
+const START: u64 = 1_800_000_000_000;
+
+fn s(secs: u64) -> Duration {
+    Duration::from_secs(secs)
+}
+
+/// Follows tokio's paused clock, for the wall as well.
+#[derive(Clone)]
+struct TokioClock(Instant);
+
+impl Clock for TokioClock {
+    fn wall(&self) -> Timestamp {
+        Timestamp(START + u64::try_from(self.mono().as_millis()).unwrap())
+    }
+
+    fn mono(&self) -> Duration {
+        self.0.elapsed()
+    }
+}
+
+struct Node {
+    _dir: TempDir,
+    handle: RuntimeHandle,
+    public: OnionAddress,
+    directory: Vec<Entry>,
+    rooms: Vec<PublicRoomView>,
+    /// The texts received, by room.
+    heard: Vec<(RoomId, String)>,
+    errors: Vec<UserError>,
+}
+
+impl Node {
+    async fn start(transport: MemTransport, name: &str, clock: TokioClock) -> Node {
+        akiba_proto::pow::fast_profile_work_for_tests();
+        akiba_proto::pow::fast_request_work_for_tests();
+        akiba_proto::pow::fast_message_work_for_tests();
+        let dir = tempfile::tempdir().unwrap();
+        let nick = Nick::parse(name).unwrap();
+        let (store, profile) = Profile::create(dir.path(), nick, PASSWORD, FAST).unwrap();
+        let work = ProfileWork::solve(&profile.identity.public());
+        Profile::save_work(&store, &work).unwrap();
+        drop(store);
+        let profile = Runtime::open(dir.path(), PASSWORD).unwrap();
+        let mut handle = profile.start_with(transport, clock, FAST).unwrap();
+        let wait = async {
+            loop {
+                match handle.events.recv().await.expect("runtime stopped") {
+                    Event::PublicAddress(address) => return address,
+                    _ => continue,
+                }
+            }
+        };
+        let public = timeout(s(60), wait).await.expect("no public address");
+        Node {
+            _dir: dir,
+            handle,
+            public,
+            directory: Vec::new(),
+            rooms: Vec::new(),
+            heard: Vec::new(),
+            errors: Vec::new(),
+        }
+    }
+
+    async fn command(&self, command: Command) {
+        self.handle.commands.send(command).await.unwrap();
+    }
+
+    fn drain(&mut self) {
+        while let Ok(event) = self.handle.events.try_recv() {
+            match event {
+                Event::Directory(entries) => self.directory = entries,
+                Event::PublicRooms(rooms) => self.rooms = rooms,
+                Event::Message(view) => {
+                    if let Body::Text(text) = &view.body {
+                        self.heard.push((view.room, text.clone()));
+                    }
+                }
+                Event::Error(error) => self.errors.push(error),
+                _ => {}
+            }
+        }
+    }
+
+    fn sees_online(&self, name: &str) -> bool {
+        (self.directory.iter()).any(|e| e.listing.name.as_str() == name && e.online)
+    }
+
+    fn room(&self, name: &str) -> Option<&PublicRoomView> {
+        self.rooms.iter().find(|r| r.name.as_str() == name)
+    }
+
+    fn heard(&self, text: &str) -> bool {
+        self.heard.iter().any(|(_, t)| t == text)
+    }
+
+    async fn join(&self, name: &str) {
+        let name = RoomName::parse(name).unwrap();
+        self.command(Command::Join { name, owner: None }).await;
+    }
+
+    async fn say(&self, room: RoomId, text: &str) {
+        self.command(Command::Send {
+            to: Target::Room(room),
+            mode: MessageMode::default(),
+            body: Body::Text(text.to_owned()),
+        })
+        .await;
+    }
+
+    async fn quit(self) {
+        self.handle.commands.send(Command::Quit).await.unwrap();
+        let mut handle = self.handle;
+        while handle.events.recv().await.is_some() {}
+    }
+}
+
+/// Paused time goes on, a second at a time, until `done` holds for every node
+/// or `limit` has passed.
+async fn wait_all(nodes: &mut [Node], limit: Duration, done: impl Fn(&Node) -> bool) -> bool {
+    let end = Instant::now() + limit;
+    while Instant::now() < end {
+        tokio::time::sleep(s(1)).await;
+        for node in nodes.iter_mut() {
+            node.drain();
+        }
+        if nodes.iter().all(&done) {
+            return true;
+        }
+    }
+    false
+}
+
+fn paste(address: OnionAddress) -> Command {
+    Command::PasteLobbyAddress(PastedAddress::from(address.to_string()))
+}
+
+fn create_tea() -> Command {
+    Command::CreateRoom {
+        name: RoomName::parse("#tea").unwrap(),
+        kind: RoomKind::Public,
+    }
+}
+
+const NAMES: [&str; 12] = [
+    "kenji", "lina", "noor", "sam", "yuki", "orin", "mika", "tao", "sam2", "yuki2", "orin2",
+    "lina2",
+];
+
+#[tokio::test(start_paused = true)]
+async fn twelve_nodes_in_a_public_room_all_get_a_message() {
+    let net = MemNetwork::new();
+    let clock = TokioClock(Instant::now());
+    let mut nodes = Vec::new();
+    for name in NAMES {
+        nodes.push(Node::start(net.transport(), name, clock.clone()).await);
+    }
+    for i in 1..nodes.len() {
+        let before = nodes[i - 1].public;
+        nodes[i].command(paste(before)).await;
+    }
+    nodes[0].command(create_tea()).await;
+    assert!(wait_all(&mut nodes, s(180), |n| n.sees_online("tea")).await);
+    for node in &nodes[1..] {
+        node.join("#tea").await;
+    }
+    // Everyone in, and counted present by kenji.
+    assert!(
+        wait_all(&mut nodes, s(180), |n| n.room("tea").is_some()).await,
+        "not everyone entered"
+    );
+    assert!(
+        wait_all(&mut nodes[..1], s(600), |n| n
+            .room("tea")
+            .is_some_and(|r| r.present == 12))
+        .await,
+        "kenji does not count everyone: {:?}",
+        nodes[0].room("tea")
+    );
+    let tea = nodes[0].room("tea").unwrap().room;
+    nodes[5].say(tea, "the kettle is on").await;
+    assert!(
+        wait_all(&mut nodes, s(120), |n| n.heard("the kettle is on")).await,
+        "not every node got the message: {:?}",
+        nodes
+            .iter()
+            .map(|n| n.heard("the kettle is on"))
+            .collect::<Vec<_>>()
+    );
+    for node in nodes {
+        node.quit().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn nobody_enters_nor_writes_a_closed_public_room() {
+    let net = MemNetwork::new();
+    let clock = TokioClock(Instant::now());
+    let kenji = Node::start(net.transport(), "kenji", clock.clone()).await;
+    let lina = Node::start(net.transport(), "lina", clock.clone()).await;
+    let yuki = Node::start(net.transport(), "yuki", clock).await;
+    lina.command(paste(kenji.public)).await;
+    yuki.command(paste(lina.public)).await;
+    kenji.command(create_tea()).await;
+    let mut nodes = [kenji, lina, yuki];
+    assert!(wait_all(&mut nodes, s(120), |n| n.sees_online("tea")).await);
+    nodes[1].join("#tea").await;
+    assert!(
+        wait_all(&mut nodes[1..2], s(120), |n| n
+            .room("tea")
+            .is_some_and(|r| r.open))
+        .await
+    );
+    let tea = nodes[1].room("tea").unwrap().room;
+    // kenji, its only owner or moderator, goes away: the room closes.
+    let [kenji, lina, yuki] = nodes;
+    kenji.quit().await;
+    let mut nodes = [lina, yuki];
+    assert!(
+        wait_all(&mut nodes, s(5 * 60), |n| (n.directory.iter()).any(|e| e
+            .listing
+            .name
+            .as_str()
+            == "tea"
+            && !e.online))
+        .await
+    );
+    nodes[0].drain();
+    nodes[0].errors.clear();
+    nodes[0].say(tea, "anyone?").await;
+    nodes[1].join("#tea").await;
+    assert!(
+        wait_all(&mut nodes, s(10), |n| n
+            .errors
+            .contains(&UserError::RoomClosed))
+        .await,
+        "not told: {:?}",
+        nodes.iter().map(|n| n.errors.clone()).collect::<Vec<_>>()
+    );
+    assert!(nodes[1].room("tea").is_none());
+    assert!(
+        !nodes
+            .iter()
+            .any(|n| n.heard("anyone?") && n.room("tea").is_none())
+    );
+    for node in nodes {
+        node.quit().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_newcomer_catches_up_the_last_24_h() {
+    let net = MemNetwork::new();
+    let clock = TokioClock(Instant::now());
+    let kenji = Node::start(net.transport(), "kenji", clock.clone()).await;
+    let lina = Node::start(net.transport(), "lina", clock.clone()).await;
+    lina.command(paste(kenji.public)).await;
+    kenji.command(create_tea()).await;
+    let mut nodes = vec![kenji, lina];
+    assert!(wait_all(&mut nodes, s(120), |n| n.sees_online("tea")).await);
+    nodes[1].join("#tea").await;
+    assert!(wait_all(&mut nodes, s(120), |n| n.room("tea").is_some()).await);
+    let tea = nodes[0].room("tea").unwrap().room;
+    nodes[0].say(tea, "first pot").await;
+    nodes[1].say(tea, "second pot").await;
+    assert!(
+        wait_all(&mut nodes, s(60), |n| n.heard("first pot")
+            && n.heard("second pot"))
+        .await
+    );
+    // Two hours later, yuki comes: what was said is there for her.
+    wait_all(&mut nodes, s(2 * 3600), |_| false).await;
+    let yuki = Node::start(net.transport(), "yuki", clock).await;
+    yuki.command(paste(nodes[1].public)).await;
+    nodes.push(yuki);
+    assert!(wait_all(&mut nodes[2..], s(120), |n| n.sees_online("tea")).await);
+    nodes[2].join("#tea").await;
+    assert!(
+        wait_all(&mut nodes[2..], s(180), |n| n.heard("first pot")
+            && n.heard("second pot"))
+        .await,
+        "yuki missed what was said: {:?}",
+        nodes[2].heard
+    );
+    for node in nodes {
+        node.quit().await;
     }
 }

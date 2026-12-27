@@ -232,6 +232,11 @@ pub(super) struct DirectoryRun {
 }
 
 impl DirectoryRun {
+    /// What this node knows of the directory.
+    pub(super) fn book(&self) -> &Directory {
+        &self.book
+    }
+
     pub(super) fn new(now: Duration) -> DirectoryRun {
         DirectoryRun {
             book: Directory::new(),
@@ -272,13 +277,6 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
     /// is drawn once, when the room is first listed, and kept with it: the
     /// identifier returned is made from it and this node's identity. Public
     /// and listed rooms call it (tasks 12 and 15).
-    #[cfg_attr(
-        not(feature = "test-hooks"),
-        expect(
-            dead_code,
-            reason = "called by public and listed rooms, tasks 12 and 15"
-        )
-    )]
     pub(super) fn list_room(
         &mut self,
         salt: [u8; 32],
@@ -411,13 +409,14 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         // Announced again at once, with the listing.
         *beacon = None;
         let wall = self.local.clock.wall();
-        match self.directory.book.offer_listing(listing, wall) {
+        match self.directory.book.offer_listing(listing.clone(), wall) {
             Offer::New => {
                 debug!("own listing signed");
                 self.relay(None, &[id], &[]);
             }
             offer => warn!(?offer, "own listing not taken"),
         }
+        self.public_listing_signed(&listing);
         self.send_beacons();
     }
 
@@ -431,6 +430,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
             return;
         };
         let (now, wall, me) = (self.now(), self.local.clock.wall(), self.local.me());
+        let present = self.public_rooms.present_counts(wall, &me);
         let mut sent = Vec::new();
         let run = &mut self.directory;
         for (id, announced) in &mut run.announced {
@@ -448,8 +448,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
                 continue;
             }
             let present = match listing.kind {
-                // Those present come with public rooms (task 13).
-                ListingKind::Public => Some(0),
+                ListingKind::Public => Some(present.get(id).copied().unwrap_or(1)),
                 ListingKind::Listed => None,
             };
             let beacon = Beacon {
@@ -639,7 +638,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
     }
 
     /// `false` if the connection is lost.
-    fn send_public(&self, id: u64, body: &PublicBody) -> bool {
+    pub(super) fn send_public(&self, id: u64, body: &PublicBody) -> bool {
         let Some(connection) = self.connections.get(&id) else {
             return false;
         };
@@ -865,19 +864,5 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         }
         self.keep(id, link, None, Stage::PublicLinked(Box::new(public_link)));
         self.directory_opened(id, Some(peer));
-    }
-
-    // For tests.
-
-    #[cfg(feature = "test-hooks")]
-    pub(super) fn list_room_for_tests(
-        &mut self,
-        kind: ListingKind,
-        name: RoomName,
-        topic: Topic,
-        moderators: Vec<PublicIdentity>,
-    ) {
-        let salt = *crate::random::<32>();
-        self.list_room(salt, kind, name, topic, moderators);
     }
 }

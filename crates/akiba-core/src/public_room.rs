@@ -19,14 +19,24 @@
 //! owner, and the branch holding it wins over any branch of the one who lost
 //! it.
 
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
+use std::time::Duration;
 
 use akiba_messages::ephemeral::MAX_FUTURE_SKEW;
-use akiba_proto::identity::Identity;
+use akiba_proto::identity::{Identity, Nick, PublicIdentity};
 use akiba_proto::listing::ListingId;
-use akiba_proto::message::Timestamp;
-use akiba_proto::public::{PublicOp, PublicOpError, SignedPublicOp, genesis_hash};
+use akiba_proto::message::{MessageKey, RoomId, Timestamp};
+use akiba_proto::pow::{ProfileWork, Work};
+use akiba_proto::presence::{AttendanceError, SignedAttendance};
+use akiba_proto::public::{
+    OnionKey, PublicMessage, PublicMessageError, PublicOp, PublicOpError, SignedPublicOp,
+    XWingPublic, genesis_hash,
+};
 use akiba_proto::room::{Authority, OpRefusal, Rank, RoomState};
+
+use crate::mesh::{AuthorRates, Rules, Seen};
+use crate::rooms::silenced;
 
 /// Operations of one public room at most: past it, none is taken. A room
 /// changes its state seldom; a snapshot would let it go on (not yet). It is
@@ -450,5 +460,315 @@ impl PublicChain {
             again.push(signed);
         }
         again
+    }
+}
+
+// Those present and the messages of a public room (task 13), in memory only.
+
+/// Identities whose profile work this node checked, [`MAX_PROFILES`] at most
+/// (plan 5, decision 13): each is checked once, then known. Full, it starts
+/// again; a forgotten one is checked again at its next attendance.
+#[derive(Default)]
+pub struct ProfileWorks {
+    known: HashSet<PublicIdentity>,
+}
+
+/// Profiles remembered at once.
+pub const MAX_PROFILES: usize = 4096;
+
+impl fmt::Debug for ProfileWorks {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProfileWorks")
+            .field("len", &self.known.len())
+            .finish()
+    }
+}
+
+impl ProfileWorks {
+    pub fn new() -> ProfileWorks {
+        ProfileWorks::default()
+    }
+
+    /// Whether `work` is the work of the profile of `who`: checked unless it
+    /// was already.
+    pub fn check(&mut self, who: &PublicIdentity, work: &ProfileWork) -> bool {
+        if self.known.contains(who) {
+            return true;
+        }
+        if !work.verify(who) {
+            return false;
+        }
+        if self.known.len() >= MAX_PROFILES {
+            self.known.clear();
+        }
+        self.known.insert(*who);
+        true
+    }
+
+    /// Ours, without the work checked: our own was when it was made.
+    pub fn trust(&mut self, who: &PublicIdentity) {
+        if self.known.len() >= MAX_PROFILES {
+            self.known.clear();
+        }
+        self.known.insert(*who);
+    }
+
+    pub fn knows(&self, who: &PublicIdentity) -> bool {
+        self.known.contains(who)
+    }
+}
+
+/// One present in a public room, as its last attendance says.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Attendee {
+    pub who: PublicIdentity,
+    pub nick: Nick,
+    pub address: OnionKey,
+    pub contact_key: XWingPublic,
+    pub at: Timestamp,
+}
+
+/// Neither who nor where.
+impl fmt::Debug for Attendee {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Attendee(..)")
+    }
+}
+
+/// Why an attendance is not taken. None is relayed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AttendanceRefusal {
+    /// Larger than the format allows.
+    Unbounded,
+    /// For another room.
+    WrongRoom,
+    Invalid(AttendanceError),
+    NoProfileWork,
+    /// Too old, or dated too far ahead.
+    Stale,
+    /// No later than the one held.
+    Old,
+    Banned,
+    /// [`MAX_ATTENDEES`] present already.
+    Full,
+}
+
+/// Those present counted at once in one room.
+pub const MAX_ATTENDEES: usize = 1024;
+/// Ephemeral messages of one author held for one public room (decision 19).
+pub const MAX_AUTHOR_EPHEMERALS: usize = 50;
+/// Ephemeral messages held for one public room (decision 19).
+pub const MAX_ROOM_EPHEMERALS: usize = 5000;
+/// Works of messages kept, to serve the catch-up: those held, at most.
+const MAX_WORKS: usize = MAX_ROOM_EPHEMERALS + 1000;
+
+/// Why a public message is neither shown nor relayed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dropped {
+    Unbounded,
+    Invalid(PublicMessageError),
+    /// Of someone whose profile work is not known here: no attendance came.
+    UnknownProfile,
+    Banned,
+    Silenced,
+    /// Taken already.
+    Seen,
+}
+
+/// What becomes of a public message offered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Taken {
+    /// New and within its author's rate: shown, and relayed.
+    Relay,
+    /// New, past its author's rate: shown, not relayed.
+    Keep,
+    Drop(Dropped),
+}
+
+/// What a public room holds in memory only: those present, the keys of the
+/// messages taken, the rates of their authors and their works.
+pub struct PublicLive {
+    room: ListingId,
+    id: RoomId,
+    attendances: HashMap<PublicIdentity, SignedAttendance>,
+    seen: Seen,
+    rates: AuthorRates,
+    works: HashMap<MessageKey, Work>,
+    /// The keys of `works`, oldest first.
+    order: VecDeque<MessageKey>,
+}
+
+/// Counts only.
+impl fmt::Debug for PublicLive {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PublicLive")
+            .field("attendances", &self.attendances.len())
+            .field("seen", &self.seen.len())
+            .finish()
+    }
+}
+
+fn banned(state: &RoomState, who: &PublicIdentity) -> bool {
+    state.bans.iter().any(|b| b.who == *who)
+}
+
+impl PublicLive {
+    pub fn new(room: ListingId) -> PublicLive {
+        PublicLive {
+            room,
+            id: RoomId::public(&room),
+            attendances: HashMap::new(),
+            seen: Seen::new(),
+            rates: AuthorRates::new(),
+            works: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    /// Takes `signed` if it is a newer attendance, checked, of someone not
+    /// banned from `state`: then it is to be relayed.
+    pub fn offer_attendance(
+        &mut self,
+        signed: &SignedAttendance,
+        state: &RoomState,
+        profiles: &mut ProfileWorks,
+        now: Timestamp,
+    ) -> Result<(), AttendanceRefusal> {
+        if !signed.is_bounded() {
+            return Err(AttendanceRefusal::Unbounded);
+        }
+        let a = &signed.attendance;
+        if a.room != self.room {
+            return Err(AttendanceRefusal::WrongRoom);
+        }
+        signed
+            .verify_signature()
+            .map_err(AttendanceRefusal::Invalid)?;
+        if !signed.is_current(now, MAX_FUTURE_SKEW) {
+            return Err(AttendanceRefusal::Stale);
+        }
+        if banned(state, &a.by) {
+            return Err(AttendanceRefusal::Banned);
+        }
+        let held = self.attendances.get(&a.by);
+        if held.is_some_and(|h| h.attendance.at >= a.at) {
+            return Err(AttendanceRefusal::Old);
+        }
+        if !profiles.check(&a.by, &a.profile_work) {
+            return Err(AttendanceRefusal::NoProfileWork);
+        }
+        if held.is_none() && self.attendances.len() >= MAX_ATTENDEES {
+            self.expire(now);
+            if self.attendances.len() >= MAX_ATTENDEES {
+                return Err(AttendanceRefusal::Full);
+            }
+        }
+        self.attendances.insert(a.by, signed.clone());
+        Ok(())
+    }
+
+    /// Those present at `now`, in the order of their identities.
+    pub fn present(&self, now: Timestamp) -> Vec<Attendee> {
+        let mut present: Vec<Attendee> = (self.attendances.values())
+            .filter(|s| s.is_current(now, MAX_FUTURE_SKEW))
+            .map(|s| {
+                let a = &s.attendance;
+                Attendee {
+                    who: a.by,
+                    nick: a.nick.clone(),
+                    address: a.address,
+                    contact_key: a.contact_key.clone(),
+                    at: a.at,
+                }
+            })
+            .collect();
+        present.sort_by_key(|a| a.who.to_bytes());
+        present
+    }
+
+    /// The attendances that still count at `now`: what a new link is told.
+    pub fn attendances(&self, now: Timestamp) -> Vec<SignedAttendance> {
+        let mut held: Vec<SignedAttendance> = (self.attendances.values())
+            .filter(|s| s.is_current(now, MAX_FUTURE_SKEW))
+            .cloned()
+            .collect();
+        held.sort_by_key(|s| s.attendance.by.to_bytes());
+        held
+    }
+
+    /// Forgets the attendances that no longer count.
+    pub fn expire(&mut self, now: Timestamp) {
+        self.attendances
+            .retain(|_, s| s.is_current(now, MAX_FUTURE_SKEW));
+    }
+
+    /// Forgets the attendance of `who`: banned, or gone.
+    pub fn forget(&mut self, who: &PublicIdentity) {
+        self.attendances.remove(who);
+    }
+
+    /// Checks `m`, in this order: its size, its room, its length, its
+    /// signature, its work, the profile work of its author, then whether it
+    /// is banned or muted in `state`, taken already, or past its rate (plan 5,
+    /// decision 19). `wall` dates the mute; `mono` the rate and the keys seen.
+    pub fn take_message(
+        &mut self,
+        state: &RoomState,
+        profiles: &ProfileWorks,
+        m: &PublicMessage,
+        wall: Timestamp,
+        mono: Duration,
+    ) -> Taken {
+        if !m.is_bounded() {
+            return Taken::Drop(Dropped::Unbounded);
+        }
+        if let Err(e) = m.verify(&self.id) {
+            return Taken::Drop(Dropped::Invalid(e));
+        }
+        let message = &m.msg.message;
+        let author = message.author;
+        if !profiles.knows(&author) {
+            return Taken::Drop(Dropped::UnknownProfile);
+        }
+        if banned(state, &author) {
+            return Taken::Drop(Dropped::Banned);
+        }
+        if silenced(state, &author, message.sent_at, wall) {
+            return Taken::Drop(Dropped::Silenced);
+        }
+        let key = m.msg.key();
+        if self.seen.contains(&key, mono) {
+            return Taken::Drop(Dropped::Seen);
+        }
+        self.seen.insert(key, mono);
+        self.keep_work(key, m.work);
+        if self.rates.hit_under(Rules::Public, &author, mono) {
+            Taken::Relay
+        } else {
+            Taken::Keep
+        }
+    }
+
+    /// Takes our own `m`, checked when it was made: it is never relayed back.
+    pub fn take_own(&mut self, m: &PublicMessage, mono: Duration) {
+        let key = m.msg.key();
+        self.seen.insert(key, mono);
+        self.keep_work(key, m.work);
+    }
+
+    fn keep_work(&mut self, key: MessageKey, work: Work) {
+        if self.works.insert(key, work).is_none() {
+            self.order.push_back(key);
+        }
+        while self.order.len() > MAX_WORKS {
+            if let Some(old) = self.order.pop_front() {
+                self.works.remove(&old);
+            }
+        }
+    }
+
+    /// The work of a message taken, to serve it again.
+    pub fn work(&self, key: &MessageKey) -> Option<Work> {
+        self.works.get(key).copied()
     }
 }

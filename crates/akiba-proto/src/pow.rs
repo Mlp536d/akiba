@@ -48,7 +48,7 @@ pub enum Effort {
 impl Effort {
     pub fn value(self) -> u32 {
         match self {
-            Effort::Message => MESSAGE_EFFORT,
+            Effort::Message => message_effort(),
             Effort::Request => request_effort(),
             Effort::Profile => profile_effort(),
         }
@@ -63,6 +63,30 @@ fn profile_effort() -> u32 {
 #[cfg(not(feature = "test-hooks"))]
 fn request_effort() -> u32 {
     REQUEST_EFFORT
+}
+
+#[cfg(not(feature = "test-hooks"))]
+fn message_effort() -> u32 {
+    MESSAGE_EFFORT
+}
+
+#[cfg(feature = "test-hooks")]
+static TEST_MESSAGE_EFFORT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+#[cfg(feature = "test-hooks")]
+fn message_effort() -> u32 {
+    match TEST_MESSAGE_EFFORT.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => MESSAGE_EFFORT,
+        effort => effort,
+    }
+}
+
+/// For tests: the work of the messages of public rooms at a tiny effort, in
+/// the whole process, for [`solve`] and [`verify`] alike. Only with the
+/// `test-hooks` feature, never in a build of the app.
+#[cfg(feature = "test-hooks")]
+pub fn fast_message_work_for_tests() {
+    TEST_MESSAGE_EFFORT.store(4, std::sync::atomic::Ordering::Relaxed);
 }
 
 #[cfg(feature = "test-hooks")]

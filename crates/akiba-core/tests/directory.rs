@@ -19,6 +19,7 @@ use akiba_core::events::{
     UserError,
 };
 use akiba_core::framing::read_frame;
+use akiba_core::rooms::RoomKind;
 use akiba_core::runtime::{Runtime, RuntimeHandle};
 use akiba_messages::clock::Clock;
 use akiba_proto::identity::{Identity, Nick, PublicIdentity};
@@ -751,11 +752,9 @@ fn paste(text: impl Into<String>) -> Command {
 }
 
 fn tea_room() -> Command {
-    Command::ListRoomForTests {
-        kind: ListingKind::Public,
+    Command::CreateRoom {
         name: RoomName::parse("#tea").unwrap(),
-        topic: Topic::parse("green and black").unwrap(),
-        moderators: Vec::new(),
+        kind: RoomKind::Public,
     }
 }
 
@@ -811,7 +810,10 @@ async fn a_directory_link_never_carries_a_private_room_id() {
     let clock = TokioClock(Instant::now());
     let kenji = Node::start(net.transport(), "kenji", clock).await;
     kenji
-        .command(Command::CreateRoom(RoomName::parse("#secret").unwrap()))
+        .command(Command::CreateRoom {
+            name: RoomName::parse("#secret").unwrap(),
+            kind: RoomKind::Unlisted,
+        })
         .await;
     kenji.command(tea_room()).await;
     let mut nodes = [kenji];

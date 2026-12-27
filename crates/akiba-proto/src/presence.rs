@@ -14,8 +14,11 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::PROTOCOL_VERSION;
-use crate::identity::{Identity, PublicIdentity};
+use crate::identity::{Identity, Nick, PublicIdentity};
+use crate::listing::ListingId;
 use crate::message::{RoomId, Timestamp, sig_bytes};
+use crate::pow::ProfileWork;
+use crate::public::{MAX_ATTENDANCE_BYTES, OnionKey, XWingPublic};
 use crate::wire::{WireError, peek_version};
 
 const PRESENCE_DOMAIN: &[u8] = b"akiba/presence/v1";
@@ -129,6 +132,133 @@ impl SignedPresence {
             return Err(WireError::TrailingBytes);
         }
         Ok(presence)
+    }
+}
+
+const ATTENDANCE_DOMAIN: &[u8] = b"akiba/attendance/v1";
+
+/// How often a participant of a public room signs its attendance.
+pub const ATTENDANCE_PERIOD: Duration = Duration::from_secs(5 * 60);
+/// Without a new attendance for this long, a participant is no longer present.
+pub const ATTENDANCE_TIMEOUT: Duration = Duration::from_secs(12 * 60);
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq, Clone, Copy)]
+pub enum AttendanceError {
+    #[error("unsupported protocol version {0}")]
+    UnsupportedVersion(u16),
+    #[error("bad signature")]
+    BadSignature,
+    #[error("no work of the profile")]
+    NoProfileWork,
+}
+
+/// `by` takes part in the public room `room`, at `at` by its own clock (plan
+/// 5, decision 18): under `nick`, called at `address`, sealed to with
+/// `contact_key`, with the work of its profile.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Attendance {
+    pub room: ListingId,
+    pub by: PublicIdentity,
+    pub nick: Nick,
+    pub address: OnionKey,
+    pub contact_key: XWingPublic,
+    pub profile_work: ProfileWork,
+    pub at: Timestamp,
+}
+
+/// Neither the room, who, nor where.
+impl fmt::Debug for Attendance {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Attendance(..)")
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedAttendance {
+    pub version: u16,
+    pub attendance: Attendance,
+    #[serde(with = "sig_bytes")]
+    pub signature: [u8; 64],
+}
+
+impl fmt::Debug for SignedAttendance {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "SignedAttendance(v{}, ..)", self.version)
+    }
+}
+
+impl SignedAttendance {
+    /// Signs `attendance` as `by`, who must be its author.
+    pub fn sign(by: &Identity, attendance: Attendance) -> SignedAttendance {
+        let mut signed = SignedAttendance {
+            version: PROTOCOL_VERSION,
+            attendance,
+            signature: [0u8; 64],
+        };
+        signed.signature = by.sign(ATTENDANCE_DOMAIN, &signed.signing_bytes());
+        signed
+    }
+
+    /// Postcard of every field but the signature.
+    fn signing_bytes(&self) -> Vec<u8> {
+        postcard::to_allocvec(&(self.version, &self.attendance))
+            .expect("tuple encoding cannot fail")
+    }
+
+    /// Checks the version and the signature of `by` only: for a node that
+    /// checked the work of this profile already (plan 5, decision 13).
+    pub fn verify_signature(&self) -> Result<(), AttendanceError> {
+        if !PRESENCE_VERSIONS.contains(&self.version) {
+            return Err(AttendanceError::UnsupportedVersion(self.version));
+        }
+        let a = &self.attendance;
+        a.by.verify(ATTENDANCE_DOMAIN, &self.signing_bytes(), &self.signature)
+            .map_err(|_| AttendanceError::BadSignature)
+    }
+
+    /// Checks the version, the signature of `by`, then the work of its profile.
+    pub fn verify(&self) -> Result<(), AttendanceError> {
+        self.verify_signature()?;
+        let a = &self.attendance;
+        if !a.profile_work.verify(&a.by) {
+            return Err(AttendanceError::NoProfileWork);
+        }
+        Ok(())
+    }
+
+    /// Whether it still counts at `now`: dated at most `skew` ahead of this
+    /// clock, and less than [`ATTENDANCE_TIMEOUT`] before it.
+    pub fn is_current(&self, now: Timestamp, skew: Duration) -> bool {
+        let millis = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+        let at = self.attendance.at.0;
+        at <= now.0.saturating_add(millis(skew))
+            && now.0.saturating_sub(at) < millis(ATTENDANCE_TIMEOUT)
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        postcard::to_allocvec(self).expect("attendance encoding cannot fail")
+    }
+
+    pub fn is_bounded(&self) -> bool {
+        self.encode().len() <= MAX_ATTENDANCE_BYTES
+    }
+
+    /// Strict parse: bounded size, known version read first, no trailing bytes.
+    /// Does not check the signature nor the work: see [`SignedAttendance::verify`].
+    pub fn decode(bytes: &[u8]) -> Result<SignedAttendance, WireError> {
+        if bytes.len() > MAX_ATTENDANCE_BYTES {
+            return Err(WireError::TooLarge);
+        }
+        let version = peek_version(bytes)?;
+        if !PRESENCE_VERSIONS.contains(&version) {
+            return Err(WireError::UnsupportedVersion(version));
+        }
+        let (attendance, rest) = postcard::take_from_bytes::<SignedAttendance>(bytes)
+            .map_err(|_| WireError::Malformed)?;
+        if !rest.is_empty() {
+            return Err(WireError::TrailingBytes);
+        }
+        Ok(attendance)
     }
 }
 
@@ -259,7 +389,56 @@ mod tests {
         }
     }
 
+    fn attendance(work: ProfileWork) -> SignedAttendance {
+        SignedAttendance::sign(
+            &kenji(),
+            Attendance {
+                room: ListingId([9; 32]),
+                by: kenji().public(),
+                nick: Nick::parse("kenji").unwrap(),
+                address: crate::public::OnionKey::from_bytes(&lina().public().to_bytes()).unwrap(),
+                contact_key: XWingPublic([3; crate::public::XWING_PUBLIC_LEN]),
+                profile_work: work,
+                at: T,
+            },
+        )
+    }
+
+    #[test]
+    fn an_attendance_needs_its_signature_and_the_work_of_its_profile() {
+        crate::pow::fast_profile_work_for_tests();
+        let signed = attendance(ProfileWork::solve(&kenji().public()));
+        assert_eq!(signed.verify(), Ok(()));
+        assert_eq!(
+            SignedAttendance::decode(&signed.encode()),
+            Ok(signed.clone())
+        );
+        assert!(signed.is_bounded());
+        assert_eq!(
+            format!("{signed:?}"),
+            format!("SignedAttendance(v{PROTOCOL_VERSION}, ..)")
+        );
+        assert!(signed.is_current(T, SKEW));
+        assert!(!signed.is_current(Timestamp(T.0 + 12 * 60 * 1000), SKEW));
+
+        let without = attendance(ProfileWork::from_bytes(&[0; 24]));
+        assert_eq!(without.verify(), Err(AttendanceError::NoProfileWork));
+        let mut forged = signed.clone();
+        forged.attendance.at = Timestamp(T.0 + 1);
+        assert_eq!(forged.verify(), Err(AttendanceError::BadSignature));
+    }
+
     proptest! {
+        #[test]
+        fn attendance_decode_never_panics(
+            bytes in proptest::collection::vec(any::<u8>(), 0..2100)
+        ) {
+            if let Ok(attendance) = SignedAttendance::decode(&bytes) {
+                prop_assert_eq!(SignedAttendance::decode(&attendance.encode()), Ok(attendance.clone()));
+                let _ = attendance.verify();
+            }
+        }
+
         #[test]
         fn presence_decode_never_panics(
             bytes in proptest::collection::vec(any::<u8>(), 0..256)

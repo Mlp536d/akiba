@@ -5,6 +5,7 @@ use std::rc::Rc;
 
 use akiba_core::events::{Command, Event, PhraseText, Target, UserError};
 use akiba_core::phrase::Phrase;
+use akiba_core::rooms::RoomKind;
 use akiba_messages::clock::Clock;
 use akiba_proto::identity::{Nick, PublicIdentity};
 use akiba_proto::message::{Body, MAX_TEXT_BYTES, MessageKey, MessageMode, RoomId};
@@ -153,7 +154,8 @@ impl MainScreen {
             | Event::Directory(_)
             | Event::LobbyAddress(_)
             | Event::LobbyAddressUnreachable
-            | Event::LobbyAddressBusy => {}
+            | Event::LobbyAddressBusy
+            | Event::PublicRooms(_) => {}
             Event::Rooms(rooms) => self.talk.set_rooms(rooms),
             Event::RoomsUnreadable(rooms) => self.talk.set_unreadable(rooms),
             Event::RoomNotice { room, at, notice } => self.talk.add_notice(room, at, notice),
@@ -204,7 +206,10 @@ impl MainScreen {
     /// From the panel: a name, with or without its `#`.
     pub fn create_room(&mut self, typed: &str) -> Result<(), String> {
         let name = RoomName::parse(typed.trim()).map_err(room_name_error)?;
-        self.command([Command::CreateRoom(name)]);
+        self.command([Command::CreateRoom {
+            name,
+            kind: RoomKind::Unlisted,
+        }]);
         self.create_open = false;
         Ok(())
     }

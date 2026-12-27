@@ -8,8 +8,7 @@ use akiba_messages::permanent::PermanentError;
 use akiba_mls::MlsError;
 use akiba_mls::checks::Refusal;
 use akiba_proto::identity::{Fingerprint, Nick, PublicIdentity};
-#[cfg(feature = "test-hooks")]
-use akiba_proto::listing::ListingKind;
+use akiba_proto::listing::ListingId;
 use akiba_proto::message::{Body, MessageError, MessageKey, MessageMode, RoomId, Timestamp};
 use akiba_proto::phrase::AbortReason;
 use akiba_proto::room::{Ban, OpRecord, OpRefusal, Role, RoomName, RoomOp, RoomSettings, Topic};
@@ -27,7 +26,7 @@ use crate::directory::Entry;
 use crate::handshake::InviteId;
 use crate::invites::InviteError;
 use crate::phrase::{PhraseError, VerificationCode};
-use crate::rooms::{RoomError, RoomStatus};
+use crate::rooms::{RoomError, RoomKind, RoomStatus};
 use crate::session::SessionError;
 
 /// A contact phrase as typed or shown. Wiped on drop, hidden in `Debug`.
@@ -124,8 +123,21 @@ pub enum Command {
         conversation: RoomId,
         mode: MessageMode,
     },
-    /// A new private room, with this profile as its owner, alone in it.
-    CreateRoom(RoomName),
+    /// A new room, with this profile as its owner, alone in it. Public: listed
+    /// in the directory at once, its listing signed with its work (plan 5).
+    /// Unlisted: a private room. Listed: a private room too, whose listing
+    /// comes with task 15.
+    CreateRoom {
+        name: RoomName,
+        kind: RoomKind,
+    },
+    /// Enters the public room `name` of the directory; `owner`: the one whose
+    /// fingerprint starts so, when several rooms have this name (answered by
+    /// [`UserError::AmbiguousRoom`] otherwise).
+    Join {
+        name: RoomName,
+        owner: Option<Fingerprint>,
+    },
     /// Invites a contact into a room; as owner or moderator only.
     Invite {
         room: RoomId,
@@ -177,15 +189,6 @@ pub enum Command {
     /// From now on and at the next starts; `None` for a direct connection. Answered
     /// by [`Event::Bridges`].
     UseBridges(Option<BridgeConfig>),
-    /// For tests: lists a room as its owner, as public and listed rooms will
-    /// (tasks 12 and 15). Never in a build of the app.
-    #[cfg(feature = "test-hooks")]
-    ListRoomForTests {
-        kind: ListingKind,
-        name: RoomName,
-        topic: Topic,
-        moderators: Vec<PublicIdentity>,
-    },
     /// Answered by [`Event::LobbyAddress`]: the address of this session's
     /// public service, to give to someone who knows none ("Copy lobby
     /// address").
@@ -298,6 +301,31 @@ pub struct MessageView {
     pub mode: MessageMode,
     pub body: Body,
     pub state: MessageState,
+}
+
+/// A public room this profile is in.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PublicRoomView {
+    pub listing: ListingId,
+    /// Where its messages go: [`RoomId::public`] of its listing.
+    pub room: RoomId,
+    pub name: RoomName,
+    pub topic: Topic,
+    pub owner: PublicIdentity,
+    /// It takes messages: its owner or a moderator is online.
+    pub open: bool,
+    /// Those present, as their attendances say, this profile included.
+    pub present: usize,
+}
+
+/// Neither its name nor its owner.
+impl fmt::Debug for PublicRoomView {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PublicRoomView")
+            .field("open", &self.open)
+            .field("present", &self.present)
+            .finish()
+    }
 }
 
 /// Why a phrase issued here was cancelled without the person asking.
@@ -422,6 +450,8 @@ pub enum Event {
     /// The directory of listed rooms, at most once a second, whenever what it
     /// shows changed: rooms, whether they are open, who announces them.
     Directory(Vec<Entry>),
+    /// The public rooms this profile is in, whenever what it shows changed.
+    PublicRooms(Vec<PublicRoomView>),
     /// The answer to [`Command::CopyLobbyAddress`]: this session's public
     /// address, to put in the clipboard. Displayed in full, it is the text
     /// [`Command::PasteLobbyAddress`] takes.
@@ -531,6 +561,13 @@ pub enum UserError {
     /// was sent.
     #[error("Closed: no owner or moderator online")]
     RoomClosed,
+    /// Several public rooms of the directory have this name: say which, by
+    /// the fingerprint of its owner.
+    #[error("Several rooms have this name")]
+    AmbiguousRoom(Vec<Entry>),
+    /// No public room of the directory has this name, or none can be reached.
+    #[error("No such room in the lobby")]
+    NoSuchRoom,
     /// Muted in this room by its owner or a moderator: nothing was sent. The
     /// interface says until when, by its own clock.
     #[error("You are muted in this room")]

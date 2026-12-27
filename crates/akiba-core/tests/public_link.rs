@@ -14,7 +14,10 @@ use akiba_core::session::CloseReason;
 use akiba_messages::clock::Clock;
 use akiba_proto::identity::{Identity, Nick, PublicIdentity};
 use akiba_proto::listing::ListingId;
-use akiba_proto::message::{MessageId, MessageKey, Timestamp};
+use akiba_proto::message::{
+    Body, MessageId, MessageKey, MessageMode, RoomId, SignedMessage, Timestamp,
+};
+use akiba_proto::pow::{WORK_BYTES, Work};
 use akiba_proto::public::{
     MAX_PUBLIC_FRAME_BYTES, PublicBody, PublicMessage, Purpose, decode_body, encode_body,
     encode_opening,
@@ -280,9 +283,12 @@ fn a_public_link_counts_frames_and_messages() {
         let step = server.on_frame(&Identity::generate(), &opening, unasked, never);
         (caller, step.unwrap().link.unwrap())
     };
-    let items = |n: usize| PublicBody::Items(vec![PublicMessage(vec![1; 64]); n]);
+    // A hundred public messages do not fit in one frame: halves.
+    let items = |n: usize| PublicBody::Items(vec![unworked(1); n]);
+    let half = PUBLIC_MESSAGE_LIMIT / 2;
     let (caller, mut link) = open();
-    let full = caller.seal(&items(PUBLIC_MESSAGE_LIMIT)).unwrap();
+    let full = caller.seal(&items(half)).unwrap();
+    assert!(link.open(s(1), &full).is_ok());
     assert!(link.open(s(1), &full).is_ok());
     assert_eq!(link.open(s(2), &live), Err(CloseReason::RateLimited));
     let (caller, mut link) = open();
@@ -292,7 +298,20 @@ fn a_public_link_counts_frames_and_messages() {
     // An empty answer counts as a frame only.
     let (caller, mut link) = open();
     assert!(link.open(s(1), &full).is_ok());
+    assert!(link.open(s(1), &full).is_ok());
     assert!(link.open(s(2), &caller.seal(&items(0)).unwrap()).is_ok());
+}
+
+/// A public message whose work proves nothing: the link never checks it.
+fn unworked(n: u8) -> PublicMessage {
+    let author = Identity::from_secret_bytes(&[n; 32]);
+    let room = RoomId::public(&ListingId([n; 32]));
+    let body = Body::Text("x".into());
+    let msg = SignedMessage::sign(&author, room, Timestamp(0), MessageMode::Permanent, body);
+    PublicMessage {
+        msg: msg.unwrap(),
+        work: Work::from_bytes(&[n; WORK_BYTES]),
+    }
 }
 
 fn live(n: u8) -> PublicBody {
@@ -301,7 +320,7 @@ fn live(n: u8) -> PublicBody {
             author: Identity::from_secret_bytes(&[n; 32]).public(),
             id: MessageId([n; 16]),
         },
-        msg: PublicMessage(vec![n; 64]),
+        msg: Box::new(unworked(n)),
     }
 }
 
@@ -500,10 +519,12 @@ async fn a_flooding_public_link_is_cut() {
 
     // The catch-up has the same limit.
     let mut stream = open(&net, &address, Purpose::Request).await;
-    let items = PublicBody::Items(vec![PublicMessage(vec![1; 64]); PUBLIC_MESSAGE_LIMIT]);
-    write_frame(&mut stream, &encode_body(&items).unwrap())
-        .await
-        .unwrap();
+    let items = PublicBody::Items(vec![unworked(1); PUBLIC_MESSAGE_LIMIT / 2]);
+    for _ in 0..2 {
+        write_frame(&mut stream, &encode_body(&items).unwrap())
+            .await
+            .unwrap();
+    }
     assert!(stays_open(&mut stream, s(1)).await);
     let _ = write_frame(&mut stream, &encode_body(&live(0)).unwrap()).await;
     assert!(is_cut(&mut stream).await);

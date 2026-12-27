@@ -25,8 +25,9 @@ use sha2::{Digest, Sha256};
 
 use crate::identity::{Identity, PublicIdentity};
 use crate::listing::{ListingId, SignedBeacon, SignedListing};
-use crate::message::{MessageKey, Timestamp, sig_bytes};
-use crate::presence::SignedPresence;
+use crate::message::{MAX_TEXT_BYTES, MessageKey, RoomId, SignedMessage, Timestamp, sig_bytes};
+use crate::pow::{self, Effort, Work};
+use crate::presence::{SignedAttendance, SignedPresence};
 use crate::room::{RoomOp, RoomState, mute_until};
 use crate::room_link::{Bucket, KeyEntry, MAX_BATCH, MAX_BUCKETS, MAX_KEYS, RoomDigest};
 use crate::wire::{MAX_ENVELOPE_BYTES, WireError, peek_version};
@@ -157,16 +158,79 @@ macro_rules! opaque {
     };
 }
 
-opaque!(
-    /// A message of a public room, signed, with its proof of work (task 13).
-    PublicMessage,
-    MAX_PUBLIC_MESSAGE_BYTES
-);
-opaque!(
-    /// A participant of a public room, present (task 13).
-    SignedAttendance,
-    MAX_ATTENDANCE_BYTES
-);
+/// Characters (code points) a message of a public room holds at most; the
+/// 4 096 bytes of [`crate::message::MAX_TEXT_BYTES`] stay the format's bound.
+pub const MAX_PUBLIC_CHARS: usize = 300;
+/// Domain of the challenge of a message's work.
+const MESSAGE_WORK_DOMAIN: &[u8] = b"akiba/pow/message/v1";
+
+/// Why a message of a public room is not taken.
+#[derive(Debug, thiserror::Error, PartialEq, Eq, Clone, Copy)]
+pub enum PublicMessageError {
+    #[error("not a message of this room")]
+    WrongRoom,
+    #[error("more than {MAX_PUBLIC_CHARS} characters")]
+    TooLong,
+    #[error("invalid message")]
+    Invalid,
+    #[error("no work, or not enough")]
+    NoWork,
+}
+
+/// A message of a public room, signed, with its proof of work: about 0.2 s
+/// of its author's computer for each, so that one cannot flood a room.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicMessage {
+    pub msg: SignedMessage,
+    pub work: Work,
+}
+
+/// Neither the text nor who: the size of the text only.
+impl fmt::Debug for PublicMessage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "PublicMessage({:?})", self.msg.message.body)
+    }
+}
+
+impl PublicMessage {
+    /// What the work is made on: the signature, which covers the whole message.
+    fn challenge(msg: &SignedMessage) -> [u8; 32] {
+        let mut signed = msg.message.content_hash().to_vec();
+        signed.extend_from_slice(&msg.signature);
+        pow::challenge(MESSAGE_WORK_DOMAIN, &signed)
+    }
+
+    /// Makes the work of `msg`. Blocking: about 0.2 s, never on the thread
+    /// of the interface.
+    pub fn solve(msg: SignedMessage) -> PublicMessage {
+        let work = pow::solve(&PublicMessage::challenge(&msg), Effort::Message);
+        PublicMessage { msg, work }
+    }
+
+    /// Checks, in order: the room, the length, the message and its signature,
+    /// the work. Who the author is, and whether it may write, is the reader's.
+    pub fn verify(&self, room: &RoomId) -> Result<(), PublicMessageError> {
+        if self.msg.message.room != *room {
+            return Err(PublicMessageError::WrongRoom);
+        }
+        if self.msg.message.body.char_count() > MAX_PUBLIC_CHARS {
+            return Err(PublicMessageError::TooLong);
+        }
+        self.msg.verify().map_err(|_| PublicMessageError::Invalid)?;
+        let challenge = PublicMessage::challenge(&self.msg);
+        if !pow::verify(&challenge, Effort::Message, &self.work) {
+            return Err(PublicMessageError::NoWork);
+        }
+        Ok(())
+    }
+
+    /// The text is bounded as in any message; the length of a public room is
+    /// checked by [`PublicMessage::verify`].
+    pub fn is_bounded(&self) -> bool {
+        self.msg.message.body.text_bytes() <= MAX_TEXT_BYTES
+    }
+}
+
 opaque!(
     /// A request to enter a room or to become a contact, sealed to the
     /// contact key of a session (tasks 15 and 20).
@@ -403,11 +467,12 @@ pub enum PublicBody {
     Peers(Vec<OnionKey>),
     /// A message of a public room, and its key: a participant that has it
     /// already does not read it again.
+    /// Boxed, as the attendance: the largest bodies, the others stay small.
     Live {
         key: MessageKey,
-        msg: PublicMessage,
+        msg: Box<PublicMessage>,
     },
-    Attendance(SignedAttendance),
+    Attendance(Box<SignedAttendance>),
     Presence(SignedPresence),
     Ops(Vec<SignedPublicOp>),
     /// The sender's last operation of the room.
@@ -434,7 +499,7 @@ impl fmt::Debug for PublicBody {
             PublicBody::Beacons(b) => write!(f, "Beacons({})", b.len()),
             PublicBody::PeersWanted => f.write_str("PeersWanted"),
             PublicBody::Peers(p) => write!(f, "Peers({})", p.len()),
-            PublicBody::Live { msg, .. } => write!(f, "Live({} bytes)", msg.0.len()),
+            PublicBody::Live { msg, .. } => write!(f, "Live({msg:?})"),
             PublicBody::Attendance(_) => f.write_str("Attendance(..)"),
             PublicBody::Presence(_) => f.write_str("Presence(..)"),
             PublicBody::Ops(o) => write!(f, "Ops({})", o.len()),
@@ -546,8 +611,9 @@ mod tests {
     use crate::identity::Identity;
     use crate::identity::Nick;
     use crate::listing::{Beacon, Listing, ListingKind};
-    use crate::message::{MessageId, RoomId, Timestamp};
-    use crate::pow::Work;
+    use crate::message::{Body, MessageId, MessageMode, RoomId, Timestamp};
+    use crate::pow::{ProfileWork, Work};
+    use crate::presence::Attendance;
     use crate::room::{RoomName, Topic};
     use crate::room_link::{BucketSum, Held};
 
@@ -618,6 +684,37 @@ mod tests {
         )
     }
 
+    /// A message of `text`, signed by `identity(n)`; its work not solved.
+    fn public_message(n: u8, text: &str) -> PublicMessage {
+        let msg = SignedMessage::sign(
+            &identity(n),
+            RoomId([4; 32]),
+            T,
+            MessageMode::default(),
+            Body::Text(text.to_owned()),
+        )
+        .unwrap();
+        PublicMessage {
+            msg,
+            work: Work::from_bytes(&[n; 24]),
+        }
+    }
+
+    fn attendance(n: u8) -> SignedAttendance {
+        SignedAttendance::sign(
+            &identity(n),
+            Attendance {
+                room: ListingId([n; 32]),
+                by: identity(n).public(),
+                nick: Nick::parse("sam").unwrap(),
+                address: onion(n),
+                contact_key: XWingPublic([n; XWING_PUBLIC_LEN]),
+                profile_work: ProfileWork::from_bytes(&[n; 24]),
+                at: T,
+            },
+        )
+    }
+
     fn every_body() -> Vec<PublicBody> {
         let presence = SignedPresence::sign(&identity(1), RoomId([4; 32]), Timestamp(9));
         vec![
@@ -627,9 +724,9 @@ mod tests {
             PublicBody::Peers((1..=MAX_PEERS as u8).map(onion).collect()),
             PublicBody::Live {
                 key: key(5),
-                msg: PublicMessage(vec![6; MAX_PUBLIC_MESSAGE_BYTES]),
+                msg: Box::new(public_message(6, &"é".repeat(MAX_TEXT_BYTES / 2))),
             },
-            PublicBody::Attendance(SignedAttendance(vec![7; 1500])),
+            PublicBody::Attendance(Box::new(attendance(7))),
             PublicBody::Presence(presence),
             PublicBody::Ops(vec![public_op(1), public_op(2), public_op(3)]),
             PublicBody::Head {
@@ -648,7 +745,7 @@ mod tests {
                 held: Held::Ephemeral,
             }]),
             PublicBody::ItemsWanted(vec![key(12), key(13)]),
-            PublicBody::Items(vec![PublicMessage(vec![14; 500])]),
+            PublicBody::Items(vec![public_message(14, "hello")]),
             PublicBody::Request(SealedRequest(vec![15; MAX_SEALED_REQUEST_BYTES])),
             PublicBody::Busy,
         ]
@@ -681,7 +778,7 @@ mod tests {
         frame.resize(MAX_PUBLIC_FRAME_BYTES + 1, 0);
         assert_eq!(decode_body(&frame), Err(WireError::TooLarge));
         // A body that would encode larger is never written.
-        let big = PublicBody::Items(vec![PublicMessage(vec![1; MAX_PUBLIC_MESSAGE_BYTES]); 2]);
+        let big = PublicBody::Items(vec![public_message(1, &"a".repeat(MAX_TEXT_BYTES)); 4]);
         assert_eq!(encode_body(&big), Err(WireError::TooLarge));
 
         // Each part has its bound, written or read.
@@ -690,12 +787,15 @@ mod tests {
             PublicBody::Peers(vec![onion(1); MAX_PEERS + 1]),
             PublicBody::Live {
                 key: key(1),
-                msg: PublicMessage(vec![0; MAX_PUBLIC_MESSAGE_BYTES + 1]),
+                msg: {
+                    let mut msg = Box::new(public_message(1, "a"));
+                    msg.msg.message.body = Body::Text("a".repeat(MAX_TEXT_BYTES + 1));
+                    msg
+                },
             },
             // Beacons are bounded by the frame first: 12 at most fit in one.
             PublicBody::Listings(vec![listing(1); MAX_PUBLIC_BATCH + 1]),
             PublicBody::Ops(vec![public_op(1); MAX_PUBLIC_BATCH + 1]),
-            PublicBody::Attendance(SignedAttendance(vec![0; MAX_ATTENDANCE_BYTES + 1])),
             PublicBody::ItemsWanted(vec![key(1); MAX_BATCH + 1]),
         ];
         for body in over {

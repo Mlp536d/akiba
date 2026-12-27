@@ -9,7 +9,7 @@ use akiba_core::events::{
 };
 use akiba_core::handshake::InviteId;
 use akiba_core::phrase::VerificationCode;
-use akiba_core::rooms::RoomStatus;
+use akiba_core::rooms::{RoomKind, RoomStatus};
 use akiba_messages::clock::{Clock, ManualClock};
 use akiba_proto::identity::{Identity, Nick, PublicIdentity};
 use akiba_proto::message::{Body, Lifetime, MessageId, MessageKey, MessageMode, RoomId, Timestamp};
@@ -2666,7 +2666,12 @@ fn a_room_is_created_from_the_left_column_or_by_command() {
         .set_accessible_value("#family");
     main.app.click("Create");
     match main.commands().as_slice() {
-        [Command::CreateRoom(name)] => assert_eq!(name.as_str(), "family"),
+        [
+            Command::CreateRoom {
+                name,
+                kind: RoomKind::Unlisted,
+            },
+        ] => assert_eq!(name.as_str(), "family"),
         other => panic!("{other:?}"),
     }
     main.app.click("Create a room");
@@ -2692,7 +2697,12 @@ fn a_room_is_created_from_the_left_column_or_by_command() {
     );
     main.say("/create -private #x");
     match main.commands().as_slice() {
-        [Command::CreateRoom(name)] => assert_eq!(name.as_str(), "x"),
+        [
+            Command::CreateRoom {
+                name,
+                kind: RoomKind::Unlisted,
+            },
+        ] => assert_eq!(name.as_str(), "x"),
         other => panic!("{other:?}"),
     }
 }

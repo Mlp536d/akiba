@@ -26,7 +26,7 @@ use akiba_mls::checks::Refusal;
 use akiba_mls::room::{IncomingRoomCommit, OwnRoomCommit, RoomGroup};
 use akiba_proto::chain::CommitCert;
 use akiba_proto::identity::{Identity, Nick, PublicIdentity};
-use akiba_proto::listing::{ListingId, SignedListing};
+use akiba_proto::listing::{ListingId, ListingKind, SignedListing};
 use akiba_proto::message::{MessageError, RoomId, Timestamp};
 use akiba_proto::presence::PRESENCE_TIMEOUT;
 use akiba_proto::public::SignedPublicOp;
@@ -1680,6 +1680,13 @@ fn parse_public_index(index: &[u8]) -> Option<Vec<ListingId>> {
     unique.then(|| ids.iter().map(|id| ListingId(*id)).collect())
 }
 
+/// Whether `genesis` is the state every node starts a public room of
+/// `listing` from: a public listing, and its owner as the owner, alone.
+fn genesis_of(listing: &SignedListing, genesis: &RoomState) -> bool {
+    let l = &listing.listing;
+    l.kind == ListingKind::Public && *genesis == RoomState::public(l.name.clone(), l.owner)
+}
+
 fn load_public(store: &EncryptedStore, id: ListingId) -> Result<PublicRoom, RoomError> {
     let record = (store.get(Table::Rooms, &public_key(&id))?).ok_or(RoomError::Damaged)?;
     let (&PUBLIC_VERSION, record) = record.split_first().ok_or(RoomError::Damaged)? else {
@@ -1693,6 +1700,9 @@ fn load_public(store: &EncryptedStore, id: ListingId) -> Result<PublicRoom, Room
     }
     let listing = SignedListing::decode(&record.listing).map_err(|_| RoomError::Damaged)?;
     let genesis = RoomState::decode_public(&record.genesis).map_err(|_| RoomError::Damaged)?;
+    if listing.listing.id != id || !genesis_of(&listing, &genesis) {
+        return Err(RoomError::Damaged);
+    }
     let ops = (1..=record.ops)
         .map(|seq| {
             let bytes = store.get(Table::RoomChain, &public_op_key(&id, seq))?;
@@ -1701,9 +1711,6 @@ fn load_public(store: &EncryptedStore, id: ListingId) -> Result<PublicRoom, Room
         })
         .collect::<Result<Vec<_>, RoomError>>()?;
     let chain = PublicChain::restore(id, genesis, ops).map_err(|_| RoomError::Damaged)?;
-    if listing.listing.id != id {
-        return Err(RoomError::Damaged);
-    }
     let saved = chain.held().map(|(_, hash)| *hash).collect();
     Ok(PublicRoom {
         listing,
@@ -1812,7 +1819,7 @@ impl PublicRoomBook {
         chain: PublicChain,
     ) -> Result<(), RoomError> {
         let id = listing.listing.id;
-        if chain.room() != id {
+        if chain.room() != id || !genesis_of(&listing, chain.genesis()) {
             return Err(RoomError::NotTheListing);
         }
         if self.ids().any(|known| *known == id) {
@@ -2000,7 +2007,7 @@ mod tests {
     }
 
     fn public_room(n: u8) -> (SignedListing, PublicChain) {
-        use akiba_proto::listing::{Listing, ListingKind};
+        use akiba_proto::listing::Listing;
         let owner = Identity::from_secret_bytes(&[1; 32]);
         let name = RoomName::parse("tea-house").unwrap();
         let id = ListingId::derive(&owner.public(), &[n; 32]);

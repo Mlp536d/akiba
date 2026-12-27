@@ -9,6 +9,7 @@ mod contacts;
 mod directory;
 mod phrases;
 mod public;
+mod public_rooms;
 mod rooms;
 mod work;
 
@@ -62,7 +63,7 @@ use crate::outbox::Outbox;
 use crate::phrase::{PHRASE_KDF, PHRASE_TTL, Phrase, PhraseKeys};
 use crate::public_link::{PublicLink, PublicServerAuth};
 use crate::room_link::{RoomClientAuth, RoomLink, RoomServerAuth};
-use crate::rooms::RoomBook;
+use crate::rooms::{RoomBook, RoomKind};
 use crate::session::{
     Admission, AuthStep, ClientAuth, DmSession, Env, RATE_PERIOD, ServerAuth, SessionError,
     SessionOut, SessionRegistry,
@@ -210,12 +211,13 @@ impl OpenProfile {
             profile,
             contact_quota,
             // A computation under way seals the work on its own.
-            work: _,
+            work,
         } = self;
         let book = ContactBook::load(&store)?;
         finish_erases(&store, &book, clock.wall())?;
         drop_older_queues(&store, &profile.identity, &book, clock.wall())?;
         let rooms = RoomBook::load(&store)?;
+        let public_rooms = public_rooms::PublicRooms::load(&store, Duration::ZERO)?;
         let room_invites = Invites::load(&store)?;
         let keys = OnionKeys::load_or_create(&store)?;
         let own = keys.service.address();
@@ -277,6 +279,8 @@ impl OpenProfile {
             room_clocks: HashSet::new(),
             room_arrivals: HashMap::new(),
             joining_services: HashMap::new(),
+            public_rooms,
+            work,
             writers: JoinSet::new(),
             inbox,
             out: VecDeque::from([Event::Bridges(bridges)]),
@@ -285,6 +289,7 @@ impl OpenProfile {
         core.sync_access();
         core.launch_public(core.now());
         core.open_rooms(rooms);
+        core.open_public_rooms();
         core.show_everything();
         let (commands, received) = mpsc::channel(CHANNEL);
         let (sender, events) = mpsc::channel(CHANNEL);
@@ -317,6 +322,20 @@ enum Inbox<S> {
     DirectoryCalled(OnionAddress, u64, Result<S, ConnectError>),
     /// The work of a listing of this node, for this draft.
     ListingWork(akiba_proto::listing::ListingId, u64, akiba_proto::pow::Work),
+    /// A call to someone present in a public room: the room, who, at which
+    /// address, the call's number.
+    PublicRoomCalled(
+        akiba_proto::listing::ListingId,
+        PublicIdentity,
+        OnionAddress,
+        u64,
+        Result<S, ConnectError>,
+    ),
+    /// The work of an own message of a public room is done.
+    MessageWork(
+        akiba_proto::listing::ListingId,
+        Box<akiba_proto::public::PublicMessage>,
+    ),
 }
 
 type Sender<T> = mpsc::Sender<Inbox<<T as Transport>::Stream>>;
@@ -553,6 +572,12 @@ enum Stage {
     /// Someone reached the public service, and has not opened its link yet.
     PublicIncoming(Box<PublicServerAuth>),
     PublicLinked(Box<PublicLink>),
+    /// This side called someone present in a public room.
+    PublicOutgoing(
+        akiba_proto::listing::ListingId,
+        PublicIdentity,
+        Box<crate::public_link::PublicClientAuth>,
+    ),
 }
 
 /// A phrase exchange, on either side.
@@ -700,6 +725,9 @@ struct Core<T: Transport, C: Clock + Clone> {
     /// Events the interface has not taken yet.
     out: VecDeque<Event>,
     _helpers: [Task; 2],
+    public_rooms: public_rooms::PublicRooms,
+    /// The profile's work, once done: given in attendances.
+    work: WorkSlot,
 }
 
 async fn accept<S: OnionService>(service: &mut Option<S>) -> Option<S::Stream> {
@@ -782,14 +810,32 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
                 to: Target::Room(room),
                 mode,
                 body,
-            } => self.send_to_room(room, mode, body)?,
+            } => match self.public_rooms.listing_of(&room) {
+                Some(id) => self.send_public_message(id, mode, body)?,
+                None => self.send_to_room(room, mode, body)?,
+            },
             Command::SetMode { conversation, mode } => self.set_mode(conversation, mode)?,
-            Command::CreateRoom(name) => self.create_room(name)?,
+            Command::CreateRoom {
+                name,
+                kind: RoomKind::Public,
+            } => self.create_public_room(name),
+            // A listed room's listing comes with task 15.
+            Command::CreateRoom { name, .. } => self.create_room(name)?,
+            Command::Join { name, owner } => self.join_public(name, owner)?,
             Command::Invite { room, who } => self.invite(room, who)?,
             Command::AnswerInvite { id, accept } => self.answer_invite(id, accept)?,
-            Command::ChangeRoom { room, op } => self.change_room(room, op)?,
-            Command::Mute { room, who } => self.mute_in_room(room, who)?,
-            Command::LeaveRoom(room) => self.leave_room(room)?,
+            Command::ChangeRoom { room, op } => match self.public_rooms.listing_of(&room) {
+                Some(id) => self.change_public(id, op)?,
+                None => self.change_room(room, op)?,
+            },
+            Command::Mute { room, who } => match self.public_rooms.listing_of(&room) {
+                Some(id) => self.mute_public(id, who)?,
+                None => self.mute_in_room(room, who)?,
+            },
+            Command::LeaveRoom(room) => match self.public_rooms.listing_of(&room) {
+                Some(id) => self.leave_public(id)?,
+                None => self.leave_room(room)?,
+            },
             Command::ForgetRoom(room) => self.forget_room(room)?,
             Command::SetNick(nick) => {
                 self.local.profile.set_nick(&self.local.store, nick)?;
@@ -834,13 +880,6 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
             }
             Command::CopyLobbyAddress => self.copy_lobby_address(),
             Command::PasteLobbyAddress(text) => self.paste_lobby_address(&text)?,
-            #[cfg(feature = "test-hooks")]
-            Command::ListRoomForTests {
-                kind,
-                name,
-                topic,
-                moderators,
-            } => self.list_room_for_tests(kind, name, topic, moderators),
             // Handled by `run`.
             Command::Quit => {}
         }
@@ -868,6 +907,10 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
                 self.on_directory_called(peer, call, stream);
             }
             Inbox::ListingWork(id, number, work) => self.on_listing_work(id, number, work),
+            Inbox::PublicRoomCalled(room, who, peer, number, stream) => {
+                self.on_public_room_called(room, who, peer, number, stream);
+            }
+            Inbox::MessageWork(room, message) => self.on_message_work(room, *message),
         }
     }
 
@@ -882,6 +925,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         }
         self.tick_public(now);
         self.tick_directory(now);
+        self.tick_public_rooms(now);
         let late: Vec<u64> = self
             .connections
             .iter()
@@ -1094,6 +1138,9 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
             Stage::PublicLinked(public_link) => {
                 self.on_public_frame(id, link, public_link, frame);
             }
+            Stage::PublicOutgoing(room, who, auth) => {
+                self.on_public_outgoing(id, link, deadline, (room, who, auth), frame);
+            }
         }
     }
 
@@ -1103,7 +1150,11 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         };
         match connection.stage {
             Stage::Incoming(_) | Stage::Session(_) | Stage::PublicIncoming(_) => {}
-            Stage::PublicLinked(_) => self.directory_link_over(id),
+            Stage::PublicLinked(_) => {
+                self.directory_link_over(id);
+                self.public_room_link_over(id);
+            }
+            Stage::PublicOutgoing(room, who, _) => self.on_public_outgoing_deadline(room, who),
             Stage::Outgoing(_, contact) => self.call_ended(contact),
             Stage::Exchange(exchange) => {
                 let silent = exchange.silent_caller_of();

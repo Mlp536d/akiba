@@ -26,7 +26,7 @@ const MAX_PUBLIC_CALLERS: usize = 32;
 const MAX_PUBLIC_LINKS: usize = 64;
 /// An open link that sends nothing for this long is cut: silent links would
 /// otherwise keep every place taken.
-const PUBLIC_IDLE: Duration = Duration::from_secs(3 * 60);
+pub(super) const PUBLIC_IDLE: Duration = Duration::from_secs(3 * 60);
 
 /// The public service and what lives with it for the session, in memory only.
 pub(super) struct PublicService {
@@ -146,10 +146,16 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         let Some(frame) = frame else {
             return;
         };
-        // No public room yet (task 13): every room opening is refused, before
-        // anything is sent.
+        // Only the rooms followed here, and not to those banned from them:
+        // refused before anything is sent.
         let me = &self.local.profile.identity;
-        let step = auth.on_frame(me, &frame, |_| false, |_, _| false);
+        let rooms = &self.public_rooms;
+        let step = auth.on_frame(
+            me,
+            &frame,
+            |id| rooms.hosts(id),
+            |id, who| rooms.admits(id, who),
+        );
         match step {
             Ok(PublicAuthStep { send, link: opened }) => {
                 if !send.is_none_or(|frame| link.send(frame)) {
@@ -176,9 +182,17 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         }
         debug!(connection = id, link = ?public_link, "public link up");
         let idle = Some(self.now() + PUBLIC_IDLE);
+        let purpose = public_link.purpose();
+        let peer = public_link.peer();
         self.keep(id, link, idle, Stage::PublicLinked(Box::new(public_link)));
-        if directory {
-            self.directory_opened(id, None);
+        match purpose {
+            Purpose::Directory => self.directory_opened(id, None),
+            Purpose::Room(room) => {
+                if !self.admit_room_link(id, room, peer) {
+                    self.connections.remove(&id);
+                }
+            }
+            Purpose::Request => {}
         }
     }
 
@@ -190,6 +204,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         frame: Option<Vec<u8>>,
     ) {
         let Some(frame) = frame else {
+            self.public_room_link_over(id);
             return self.directory_link_over(id);
         };
         match public_link.open(self.now(), &frame) {
@@ -205,6 +220,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
             Err(reason) => {
                 debug!(?reason, "public link cut");
                 self.directory_link_over(id);
+                self.public_room_link_over(id);
             }
         }
     }
@@ -215,7 +231,8 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
     fn on_public_body(&mut self, id: u64, purpose: Purpose, body: PublicBody) {
         match purpose {
             Purpose::Directory => self.on_directory_body(id, body),
-            Purpose::Room(_) | Purpose::Request => {}
+            Purpose::Room(room) => self.on_room_body(id, room, body),
+            Purpose::Request => {}
         }
     }
 }

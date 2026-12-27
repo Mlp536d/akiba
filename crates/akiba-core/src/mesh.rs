@@ -48,6 +48,11 @@ pub const MAX_AUTHORS: usize = MAX_MEMBERS + MAX_AUTHORIZED_CLIENTS;
 pub const DIRECTORY_NEIGHBOURS: usize = 6;
 /// Directory links at most, those that came in and those called.
 pub const DIRECTORY_MAX_LINKS: usize = 12;
+/// Messages of one author relayed per [`RATE_PERIOD`] in a public room (plan
+/// 5, decision 19).
+pub const PUBLIC_AUTHOR_LIMIT: usize = 5;
+/// Authors counted at once in a public room: those present, at most.
+pub const MAX_PUBLIC_AUTHORS: usize = 1024;
 
 /// What a mesh carries, and the numbers that come with it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,6 +62,9 @@ pub enum Rules {
     /// The directory of listed rooms: anonymous links between the public
     /// services of sessions, which cannot tell a link that came in from whom.
     Directory,
+    /// Public rooms: neighbours chosen among those present, each one
+    /// relaying (plan 5, decision 19).
+    Public,
 }
 
 impl Rules {
@@ -65,6 +73,7 @@ impl Rules {
         match self {
             Rules::Private => NEIGHBOURS,
             Rules::Directory => DIRECTORY_NEIGHBOURS,
+            Rules::Public => NEIGHBOURS,
         }
     }
 
@@ -73,6 +82,7 @@ impl Rules {
         match self {
             Rules::Private => MAX_LINKS,
             Rules::Directory => DIRECTORY_MAX_LINKS,
+            Rules::Public => MAX_LINKS,
         }
     }
 
@@ -83,6 +93,23 @@ impl Rules {
         match self {
             Rules::Private => MAX_LINKS,
             Rules::Directory => DIRECTORY_MAX_LINKS - DIRECTORY_NEIGHBOURS,
+            Rules::Public => MAX_LINKS - NEIGHBOURS,
+        }
+    }
+
+    /// Messages of one author relayed per [`RATE_PERIOD`].
+    pub fn author_limit(self) -> usize {
+        match self {
+            Rules::Private | Rules::Directory => AUTHOR_LIMIT,
+            Rules::Public => PUBLIC_AUTHOR_LIMIT,
+        }
+    }
+
+    /// Authors counted at once.
+    pub fn max_authors(self) -> usize {
+        match self {
+            Rules::Private | Rules::Directory => MAX_AUTHORS,
+            Rules::Public => MAX_PUBLIC_AUTHORS,
         }
     }
 
@@ -449,16 +476,22 @@ impl AuthorRates {
     /// false for a new author while [`MAX_AUTHORS`] others sent in the period,
     /// which members alone never reach.
     pub fn hit(&mut self, author: &PublicIdentity, now: Duration) -> bool {
-        if !self.rates.contains_key(author) && self.rates.len() >= MAX_AUTHORS {
+        self.hit_under(Rules::Private, author, now)
+    }
+
+    /// [`AuthorRates::hit`], with the limits of `rules`.
+    pub fn hit_under(&mut self, rules: Rules, author: &PublicIdentity, now: Duration) -> bool {
+        let max = rules.max_authors();
+        if !self.rates.contains_key(author) && self.rates.len() >= max {
             self.rates.retain(|_, rate| rate.count(now) > 0);
-            if self.rates.len() >= MAX_AUTHORS {
+            if self.rates.len() >= max {
                 return false;
             }
         }
         self.rates
             .entry(*author)
             .or_default()
-            .hit_over(now, AUTHOR_LIMIT, RATE_PERIOD)
+            .hit_over(now, rules.author_limit(), RATE_PERIOD)
     }
 }
 

@@ -103,7 +103,8 @@ fn apply(event: &Event, ui: &AppWindow) {
         | Event::Directory(_)
         | Event::LobbyAddress(_)
         | Event::LobbyAddressUnreachable
-        | Event::LobbyAddressBusy => {}
+        | Event::LobbyAddressBusy
+        | Event::PublicRooms(_) => {}
     }
 }
 

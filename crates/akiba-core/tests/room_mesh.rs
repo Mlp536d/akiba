@@ -12,7 +12,7 @@ use akiba_core::events::{
 use akiba_core::framing::{read_frame, write_frame};
 use akiba_core::mesh::{AUTHOR_LIMIT, ROTATE_PERIOD};
 use akiba_core::room_link::{RoomClientAuth, RoomLink};
-use akiba_core::rooms::{RoomBook, RoomKeys, RoomStatus};
+use akiba_core::rooms::{RoomBook, RoomKeys, RoomKind, RoomStatus};
 use akiba_core::runtime::{Runtime, RuntimeHandle};
 use akiba_messages::clock::Clock;
 use akiba_mls::room::RoomGroup;
@@ -224,7 +224,11 @@ impl<T: Transport + Clone, C: Clock + Clone + Send + 'static> Node<T, C> {
 
     async fn create_room(&mut self, name: &str) -> RoomId {
         let name = RoomName::parse(name).unwrap();
-        self.send(Command::CreateRoom(name.clone())).await;
+        self.send(Command::CreateRoom {
+            name: name.clone(),
+            kind: RoomKind::Unlisted,
+        })
+        .await;
         let view = self
             .wait("room created", |e| match e {
                 Event::Rooms(list) => list.iter().find(|r| r.name == name).cloned(),

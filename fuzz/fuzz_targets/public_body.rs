@@ -1,14 +1,15 @@
 //! Public link frames: any input either decodes or is refused, never panics,
 //! and what decodes encodes back to the same value, within the bound of a
 //! frame. So do openings and the hellos of room links. A peer address decoded
-//! is a point of the curve; a presence, a listing or a beacon never panics
-//! when checked. A body of listings is tried as it is, then with their
+//! is a point of the curve; a presence, a listing, a beacon, a message or an
+//! attendance never panics when checked. A body of listings is tried as it is, then with their
 //! identifiers made from their owners and salts, and any input as the one
 //! listing of a body, its identifier made likewise, so that listings decode.
 #![no_main]
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use akiba_proto::presence::SignedAttendance;
 use akiba_proto::public::{
     MAX_PUBLIC_FRAME_BYTES, OnionKey, PublicBody, decode_body, decode_hello, decode_opening,
     encode_body, encode_hello, encode_opening,
@@ -93,9 +94,27 @@ fn check(data: &[u8]) {
                     let _ = beacon.verify();
                 }
             }
+            PublicBody::Live { msg, .. } => {
+                assert!(msg.is_bounded());
+                let _ = msg.verify(&msg.msg.message.room);
+            }
+            PublicBody::Items(items) => {
+                for msg in items {
+                    assert!(msg.is_bounded());
+                    let _ = msg.verify(&msg.msg.message.room);
+                }
+            }
+            PublicBody::Attendance(attendance) => {
+                assert!(attendance.is_bounded());
+                let _ = attendance.verify();
+            }
             _ => {}
         }
         assert!(decode_body(&frame) == Ok(body));
+    }
+    if let Ok(attendance) = SignedAttendance::decode(data) {
+        assert!(SignedAttendance::decode(&attendance.encode()) == Ok(attendance.clone()));
+        let _ = attendance.verify();
     }
     if let Ok(opening) = decode_opening(data) {
         assert!(decode_opening(&encode_opening(opening.purpose)) == Ok(opening));

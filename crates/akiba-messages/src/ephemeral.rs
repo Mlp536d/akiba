@@ -111,8 +111,16 @@ impl<C: Clock + Clone> EphemeralStore<C> {
         }
     }
 
-    fn room_count(&self, room: &RoomId) -> usize {
+    /// Messages held for `room`: a public room holds fewer than the store
+    /// does (plan 5, decision 19).
+    pub fn room_count(&self, room: &RoomId) -> usize {
         self.per_room.get(room).copied().unwrap_or(0)
+    }
+
+    /// Messages of `author` held for `room`: a public room holds fewer per
+    /// author than the store does (plan 5, decision 19).
+    pub fn author_count(&self, room: &RoomId, author: &PublicIdentity) -> usize {
+        self.per_author.get(&(*room, *author)).copied().unwrap_or(0)
     }
 
     fn full_for(&self, room: &RoomId, author: &PublicIdentity) -> bool {
