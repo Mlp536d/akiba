@@ -15,6 +15,7 @@
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::PROTOCOL_VERSION;
 use crate::identity::{Identity, Nick, PublicIdentity};
@@ -30,6 +31,8 @@ pub const LISTING_DOMAIN: &[u8] = b"akiba/listing/v1";
 pub const BEACON_DOMAIN: &[u8] = b"akiba/beacon/v1";
 /// Domain of the proof of work of a listing, as the profile's has its own.
 const LISTING_WORK_DOMAIN: &[u8] = b"akiba/pow/listing/v1";
+/// Domain of the identifier of a listed room, made from its owner and a salt.
+const LISTING_ID_DOMAIN: &[u8] = b"akiba/listing-id/v1";
 
 /// Moderators named in a listing at most.
 pub const MAX_MODERATORS: usize = 32;
@@ -39,10 +42,11 @@ pub const MAX_LISTING_BYTES: usize = 2304;
 pub const MAX_BEACON_BYTES: usize = 1536;
 
 /// The largest listing there can be, as postcard writes it: version (3),
-/// identifier (32), kind (1), name (2 + 32 characters of 4 bytes), topic (2 +
+/// identifier (32), salt (32), kind (1), name (2 + 32 characters of 4 bytes), topic (2 +
 /// 200 of 4), owner (32), nick (1 + 24 of 4), moderators (1 + 32 of 32), date
 /// (10), work (10 + 16), signature (64).
 const LARGEST_LISTING: usize = 3
+    + 32
     + 32
     + 1
     + (2 + 4 * 32)
@@ -63,10 +67,26 @@ const _: () = assert!(LARGEST_BEACON <= MAX_BEACON_BYTES);
 /// version 4.
 const LISTING_VERSIONS: std::ops::RangeInclusive<u16> = 4..=PROTOCOL_VERSION;
 
-/// The identifier of a listed room, drawn at random when it is created
-/// (decision 16): nothing in it ties it to a private room's MLS group.
+/// The identifier of a listed room: the SHA-256 of its domain, prefixed with
+/// its length (u64 LE) as in [`pow::challenge`], then of the owner's identity
+/// key and of a salt drawn at random when the room is listed. Nobody but the
+/// owner signs a listing of that identifier; nothing in it ties it to a
+/// private room's MLS group (decision 16).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct ListingId(pub [u8; 32]);
+
+impl ListingId {
+    pub fn derive(owner: &PublicIdentity, salt: &[u8; 32]) -> ListingId {
+        let length = u64::try_from(LISTING_ID_DOMAIN.len()).unwrap_or(u64::MAX);
+        let digest = Sha256::new()
+            .chain_update(length.to_le_bytes())
+            .chain_update(LISTING_ID_DOMAIN)
+            .chain_update(owner.to_bytes())
+            .chain_update(salt)
+            .finalize();
+        ListingId(digest.into())
+    }
+}
 
 /// Never which room.
 impl fmt::Debug for ListingId {
@@ -100,7 +120,11 @@ pub enum ListingError {
 /// at each change.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Listing {
+    /// [`ListingId::derive`] of `owner` and `salt`.
     pub id: ListingId,
+    /// Drawn once, when the room is listed: the same identifier at each
+    /// session.
+    pub salt: [u8; 32],
     pub kind: ListingKind,
     pub name: RoomName,
     pub topic: Topic,
@@ -131,6 +155,7 @@ impl Listing {
         postcard::to_allocvec(&(
             version,
             self.id,
+            self.salt,
             self.kind,
             &self.name,
             &self.topic,
@@ -149,10 +174,12 @@ impl Listing {
         pow::challenge(LISTING_WORK_DOMAIN, &self.unworked_bytes(version))
     }
 
-    /// Moderators distinct, the owner not among them, not too many.
+    /// The identifier made from the owner and the salt; moderators
+    /// distinct, the owner not among them, not too many.
     fn is_well_formed(&self) -> bool {
         let m = &self.moderators;
-        m.len() <= MAX_MODERATORS
+        self.id == ListingId::derive(&self.owner, &self.salt)
+            && m.len() <= MAX_MODERATORS
             && !m.contains(&self.owner)
             && m.iter().enumerate().all(|(i, a)| !m[..i].contains(a))
     }
@@ -186,7 +213,7 @@ impl TryFrom<RawListing> for SignedListing {
             return Err("unsupported listing version");
         }
         if !raw.listing.is_well_formed() {
-            return Err("bad moderators");
+            return Err("bad identifier or moderators");
         }
         Ok(SignedListing {
             version: raw.version,
@@ -416,7 +443,8 @@ mod tests {
 
     fn listing(owner: &Identity) -> Listing {
         Listing {
-            id: ListingId([7u8; 32]),
+            id: ListingId::derive(&owner.public(), &[7u8; 32]),
+            salt: [7u8; 32],
             kind: ListingKind::Public,
             name: RoomName::parse("#tea").unwrap(),
             topic: Topic::parse("green and black").unwrap(),
@@ -505,6 +533,33 @@ mod tests {
         let mut old = signed;
         old.version = 3;
         assert_eq!(old.verify(), Err(ListingError::UnsupportedVersion(3)));
+    }
+
+    #[test]
+    fn a_listing_id_is_bound_to_its_owner() {
+        let kenjis = solved(&kenji());
+        let id = kenjis.listing.id;
+        assert_eq!(id, ListingId::derive(&kenji().public(), &[7u8; 32]));
+        assert_ne!(id, ListingId::derive(&lina().public(), &[7u8; 32]));
+        assert_ne!(id, ListingId::derive(&kenji().public(), &[8u8; 32]));
+        // lina copies kenji's identifier, with his salt or her own: her
+        // listing neither reads nor verifies.
+        for salt in [[7u8; 32], [9u8; 32]] {
+            let mut copy = listing(&lina());
+            copy.moderators = vec![noor().public()];
+            copy.id = id;
+            copy.salt = salt;
+            let copy = SignedListing::solve_and_sign(&lina(), copy);
+            assert_eq!(copy.verify(), Err(ListingError::Malformed));
+            assert_eq!(
+                SignedListing::decode(&copy.encode()),
+                Err(WireError::Malformed)
+            );
+        }
+        // Nor does a salt changed under the same identifier.
+        let mut salted = kenjis;
+        salted.listing.salt = [8u8; 32];
+        assert_eq!(salted.verify(), Err(ListingError::Malformed));
     }
 
     #[test]

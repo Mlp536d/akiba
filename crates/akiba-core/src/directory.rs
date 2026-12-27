@@ -57,8 +57,6 @@ pub enum Reason {
     Expired,
     /// Dated past this clock by more than [`MAX_FUTURE_SKEW`].
     Future,
-    /// Another owner holds this identifier here already.
-    Conflict,
     /// A beacon of a room whose listing is not held.
     UnknownListing,
     /// A beacon from neither the owner nor a moderator of the room.
@@ -108,8 +106,11 @@ impl fmt::Debug for Entry {
     }
 }
 
-struct Announced {
-    beacon: SignedBeacon,
+/// The last beacon taken from one author for one room.
+#[derive(Clone, Copy)]
+struct Rated {
+    /// Its date.
+    at: Timestamp,
     /// When it was taken, by this clock.
     taken: Timestamp,
 }
@@ -118,7 +119,12 @@ struct Held {
     listing: SignedListing,
     /// Its content without the work: two copies of it are one.
     key: [u8; 32],
-    announcers: HashMap<PublicIdentity, Announced>,
+    /// [`MAX_ANNOUNCERS`] at most.
+    announcers: HashMap<PublicIdentity, SignedBeacon>,
+    /// The pace of every author named, kept apart from the announcers: one
+    /// pushed out of them by others is still held to [`BEACON_INTERVAL`].
+    /// The owner and its moderators at most, dropped with the entry.
+    rates: HashMap<PublicIdentity, Rated>,
 }
 
 impl Held {
@@ -129,7 +135,6 @@ impl Held {
 
     fn current(&self, now: Timestamp) -> Vec<&SignedBeacon> {
         let mut current: Vec<&SignedBeacon> = (self.announcers.values())
-            .map(|a| &a.beacon)
             .filter(|b| is_current(b.beacon.at, now))
             .collect();
         let owner = self.listing.listing.owner;
@@ -209,15 +214,17 @@ impl Directory {
         if is_expired(signed_at, now) {
             return Offer::Refused(Reason::Expired);
         }
+        // Made from its owner: a listing of the same identifier is the same
+        // owner's.
+        if id != ListingId::derive(&owner, &listing.salt) {
+            return Offer::Refused(Reason::Malformed);
+        }
         let key = signed.key();
         let replaces = self.entries.get(&id);
-        if let Some(held) = replaces {
-            if held.listing.listing.owner != owner {
-                return Offer::Refused(Reason::Conflict);
-            }
-            if held.key == key || signed_at <= held.listing.listing.signed_at {
-                return Offer::Old;
-            }
+        if replaces
+            .is_some_and(|held| held.key == key || signed_at <= held.listing.listing.signed_at)
+        {
+            return Offer::Old;
         }
         // Which one leaves for it, if one must: decided before the checks,
         // done after them.
@@ -245,18 +252,20 @@ impl Directory {
         if let Some(oldest) = leaves {
             self.entries.remove(&oldest);
         }
-        // The beacons of those still named stay.
-        let mut announcers = (self.entries.remove(&id))
-            .map(|held| held.announcers)
+        // The beacons and the pace of those still named stay.
+        let (mut announcers, mut rates) = (self.entries.remove(&id))
+            .map(|held| (held.announcers, held.rates))
             .unwrap_or_default();
         let named = |who: &PublicIdentity| *who == owner || signed.listing.moderators.contains(who);
         announcers.retain(|who, _| named(who));
+        rates.retain(|who, _| named(who));
         self.entries.insert(
             id,
             Held {
                 listing: signed,
                 key,
                 announcers,
+                rates,
             },
         );
         self.changed = true;
@@ -286,25 +295,25 @@ impl Directory {
             return Offer::Old;
         }
         let owner = held.listing.listing.owner;
-        let before = held.announcers.get(&beacon.by);
-        if let Some(before) = before {
-            if beacon.at <= before.beacon.beacon.at {
+        if let Some(rated) = held.rates.get(&beacon.by) {
+            if beacon.at <= rated.at {
                 return Offer::Old;
             }
             // A clock set back here does not hold anyone off.
-            let since = now.0.checked_sub(before.taken.0);
+            let since = now.0.checked_sub(rated.taken.0);
             if since.is_some_and(|since| since < millis(BEACON_INTERVAL)) {
                 return Offer::Refused(Reason::TooSoon);
             }
         }
+        let before = held.announcers.get(&beacon.by);
         // Who leaves for a new announcer: the oldest beacon but the owner's.
         let mut leaves = None;
         if before.is_none() && held.announcers.len() >= MAX_ANNOUNCERS {
             let oldest = (held.announcers.iter())
                 .filter(|(who, _)| **who != owner)
-                .min_by_key(|(who, a)| (a.beacon.beacon.at, who.to_bytes()));
+                .min_by_key(|(who, b)| (b.beacon.at, who.to_bytes()));
             match oldest {
-                Some((who, a)) if beacon.by == owner || beacon.at > a.beacon.beacon.at => {
+                Some((who, b)) if beacon.by == owner || beacon.at > b.beacon.at => {
                     leaves = Some(*who);
                 }
                 _ => return Offer::Old,
@@ -315,7 +324,7 @@ impl Directory {
         }
         let was_online = !held.current(now).is_empty();
         let shown = before.is_none_or(|b| {
-            let b = &b.beacon.beacon;
+            let b = &b.beacon;
             (b.address, &b.contact_key, b.present)
                 != (beacon.address, &beacon.contact_key, beacon.present)
         });
@@ -325,14 +334,9 @@ impl Directory {
         if let Some(who) = leaves {
             held.announcers.remove(&who);
         }
-        let by = signed.beacon.by;
-        held.announcers.insert(
-            by,
-            Announced {
-                beacon: signed,
-                taken: now,
-            },
-        );
+        let (by, at) = (signed.beacon.by, signed.beacon.at);
+        held.rates.insert(by, Rated { at, taken: now });
+        held.announcers.insert(by, signed);
         self.changed |= shown || !was_online;
         Offer::New
     }
@@ -346,8 +350,7 @@ impl Directory {
         let mut changed = self.entries.len() != before;
         for held in self.entries.values_mut() {
             let count = held.announcers.len();
-            held.announcers
-                .retain(|_, a| is_current(a.beacon.beacon.at, now));
+            held.announcers.retain(|_, b| is_current(b.beacon.at, now));
             changed |= held.announcers.len() != count;
         }
         self.changed |= changed;
@@ -389,7 +392,7 @@ impl Directory {
     pub fn peers(&self) -> Vec<OnionAddress> {
         let addresses: HashSet<[u8; 32]> = (self.entries.values())
             .flat_map(|held| held.announcers.values())
-            .map(|a| a.beacon.beacon.address.to_bytes())
+            .map(|b| b.beacon.address.to_bytes())
             .collect();
         (addresses.iter())
             .filter_map(|bytes| OnionAddress::from_bytes(bytes).ok())
@@ -402,7 +405,7 @@ impl Directory {
 
     pub fn beacon(&self, id: &ListingId, by: &PublicIdentity) -> Option<&SignedBeacon> {
         let held = self.entries.get(id)?;
-        held.announcers.get(by).map(|a| &a.beacon)
+        held.announcers.get(by)
     }
 
     /// Every listing held, the oldest signature first.

@@ -31,13 +31,16 @@ use akiba_proto::room::{RoomName, Topic};
 
 use super::*;
 use crate::directory::{Directory, Offer};
-use crate::mesh::{LinkInfo, Neighbours, Rules};
+use crate::mesh::{LinkInfo, Neighbours, ROTATE_PERIOD, Rules};
 use crate::public_link::PUBLIC_FRAME_LIMIT;
 use crate::session::Rate;
 
 /// Frames a directory link sends per period at most: the other side cuts one
 /// past [`PUBLIC_FRAME_LIMIT`], and frames can arrive closer than they left.
 const DIRECTORY_FRAMES: usize = PUBLIC_FRAME_LIMIT * 2 / 3;
+/// Frames waiting in a link's write queue past which nothing more is put in
+/// it: the circuit drains them first. The queue holds 256, and cuts past it.
+const MAX_PENDING: usize = 32;
 /// What a body takes besides its listings or beacons: version, kind, count.
 const BODY_OVERHEAD: usize = 16;
 /// The side that called keeps the link alive past this silence.
@@ -222,7 +225,9 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
     // Rooms announced here.
 
     /// Lists a room this node owns, or lists it again after a change: its
-    /// listing is signed once its work is solved, beside the runtime. Public
+    /// listing is signed once its work is solved, beside the runtime. `salt`
+    /// is drawn once, when the room is first listed, and kept with it: the
+    /// identifier returned is made from it and this node's identity. Public
     /// and listed rooms call it (tasks 12 and 15).
     #[cfg_attr(
         not(feature = "test-hooks"),
@@ -233,19 +238,21 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
     )]
     pub(super) fn list_room(
         &mut self,
-        id: ListingId,
+        salt: [u8; 32],
         kind: ListingKind,
         name: RoomName,
         topic: Topic,
         moderators: Vec<PublicIdentity>,
-    ) {
+    ) -> ListingId {
         let me = self.local.me();
+        let id = ListingId::derive(&me, &salt);
         let mut seen = HashSet::from([me]);
         let mut moderators = moderators;
         moderators.retain(|m| seen.insert(*m));
         moderators.truncate(akiba_proto::listing::MAX_MODERATORS);
         let draft = Listing {
             id,
+            salt,
             kind,
             name,
             topic,
@@ -260,7 +267,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         let check = SignedListing::sign(&self.local.profile.identity, draft.clone());
         if SignedListing::decode(&check.encode()).is_err() {
             warn!("room not listed: its listing would not read");
-            return;
+            return id;
         }
         let (signed, beacon) = match self.directory.announced.remove(&id) {
             Some(Announced {
@@ -279,6 +286,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
             .announced
             .insert(id, Announced { role, beacon });
         self.solve_listing(id);
+        id
     }
 
     /// Announces a room this node moderates, once its owner's listing names
@@ -449,9 +457,27 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
     // Links.
 
     /// Whether a directory link that came in is taken: places are kept for
-    /// the links this node calls.
-    pub(super) fn takes_directory_link(&self) -> bool {
-        self.directory.incoming() < Rules::Directory.max_incoming()
+    /// the links this node calls. With all the places for links that came in
+    /// taken, the oldest one goes for it once it is [`ROTATE_PERIOD`] old, as
+    /// in the private rooms' mesh: callers that keep their links alive cannot
+    /// hold the places for good.
+    pub(super) fn admit_directory_link(&mut self) -> bool {
+        if self.directory.incoming() < Rules::Directory.max_incoming() {
+            return true;
+        }
+        let now = self.now();
+        let oldest = (self.directory.links.iter())
+            .filter(|(_, l)| l.peer.is_none())
+            .min_by_key(|(id, l)| (l.since, **id))
+            .map(|(id, l)| (*id, l.since));
+        match oldest {
+            Some((id, since)) if now >= since + ROTATE_PERIOD => {
+                debug!("directory link that came in let go for another");
+                self.cut_directory_link(id);
+                true
+            }
+            _ => false,
+        }
     }
 
     /// A directory link is open, `peer` the address called if this side
@@ -521,7 +547,8 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         }
     }
 
-    /// Sends on `id` what is queued, within its share of frames.
+    /// Sends on `id` what is queued, within its share of frames and while
+    /// its write queue drains.
     fn flush_directory(&mut self, id: u64) {
         let now = self.now();
         loop {
@@ -530,6 +557,11 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
                 return;
             };
             if link.sent.count(now) >= DIRECTORY_FRAMES {
+                return;
+            }
+            // A slow circuit drains its queue first: the next tick goes on.
+            let pending = self.connections.get(&id).map(|c| c.link.pending());
+            if pending.is_none_or(|pending| pending >= MAX_PENDING) {
                 return;
             }
             let Some(body) = link.next_body(&run.book) else {
@@ -764,8 +796,8 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         topic: Topic,
         moderators: Vec<PublicIdentity>,
     ) {
-        let id = ListingId(*crate::random::<32>());
-        self.list_room(id, kind, name, topic, moderators);
+        let salt = *crate::random::<32>();
+        self.list_room(salt, kind, name, topic, moderators);
     }
 
     #[cfg(feature = "test-hooks")]

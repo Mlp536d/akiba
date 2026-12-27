@@ -167,7 +167,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
     fn public_linked(&mut self, id: u64, link: Link, public_link: PublicLink) {
         let (count, _) = self.count(|s| matches!(s, Stage::PublicLinked(_)));
         let directory = public_link.purpose() == Purpose::Directory;
-        if count >= MAX_PUBLIC_LINKS || (directory && !self.takes_directory_link()) {
+        if count >= MAX_PUBLIC_LINKS || (directory && !self.admit_directory_link()) {
             debug!("public link refused: all links taken");
             if let Ok(frame) = public_link.seal(&PublicBody::Busy) {
                 link.send(frame);

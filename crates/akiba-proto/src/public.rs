@@ -380,7 +380,8 @@ mod tests {
         SignedListing::sign(
             &owner,
             Listing {
-                id: ListingId([n; 32]),
+                id: ListingId::derive(&owner.public(), &[n; 32]),
+                salt: [n; 32],
                 kind: ListingKind::Listed,
                 name: RoomName::parse("tea").unwrap(),
                 topic: Topic::default(),

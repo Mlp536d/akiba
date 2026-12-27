@@ -65,11 +65,11 @@ fn sam() -> Identity {
 }
 
 fn draft(owner: &Identity, id: u8, at: Timestamp) -> Listing {
-    let mut bytes = [id; 32];
-    bytes[..16].copy_from_slice(&owner.public().to_bytes()[..16]);
+    let salt = [id; 32];
     let moderators = [lina().public(), noor().public()];
     Listing {
-        id: ListingId(bytes),
+        id: ListingId::derive(&owner.public(), &salt),
+        salt,
         kind: ListingKind::Public,
         name: RoomName::parse("#tea").unwrap(),
         topic: Topic::parse("green and black").unwrap(),
@@ -156,16 +156,31 @@ fn a_listing_signed_by_someone_else_than_the_owner_is_refused() {
     );
     assert!(directory.entries(T).is_empty());
 
-    // Once kenji's is held, nobody else takes its identifier.
+    // kenji's identifier is made from his key: mika copying it, with his
+    // salt or her own, gets no listing of hers accepted, held or not.
     let kenjis = listed(&kenji(), 1, T);
-    assert_eq!(directory.offer_listing(kenjis.clone(), T), Offer::New);
-    let mut squat = draft(&mika, 1, after(T, s(60)));
-    squat.id = kenjis.listing.id;
-    let squat = SignedListing::solve_and_sign(&mika, squat);
-    assert_eq!(
-        directory.offer_listing(squat, after(T, s(60))),
-        Offer::Refused(Reason::Conflict)
-    );
+    for held in [false, true] {
+        if held {
+            assert_eq!(directory.offer_listing(kenjis.clone(), T), Offer::New);
+        }
+        for salt in [kenjis.listing.salt, [9u8; 32]] {
+            let mut squat = draft(&mika, 9, after(T, s(60)));
+            squat.id = kenjis.listing.id;
+            squat.salt = salt;
+            let squat = SignedListing::solve_and_sign(&mika, squat);
+            assert_eq!(
+                SignedListing::decode(&squat.encode()),
+                Err(akiba_proto::wire::WireError::Malformed)
+            );
+            assert_eq!(
+                directory.offer_listing(squat, after(T, s(60))),
+                Offer::Refused(Reason::Malformed)
+            );
+        }
+        let entries = directory.entries(after(T, s(60)));
+        assert_eq!(entries.len(), usize::from(held));
+        assert!(entries.iter().all(|e| e.listing.owner == kenji().public()));
+    }
     // From the future: refused past the skew.
     let ahead = listed(&kenji(), 1, after(T, s(6 * 60)));
     assert_eq!(
@@ -449,13 +464,78 @@ fn an_entry_keeps_8_announcers_and_always_its_owner() {
     assert_eq!(now_held.len(), MAX_ANNOUNCERS);
     assert!(now_held.contains(&kenji().public()));
     assert!(!now_held.contains(&moderators[2].public()));
-    // A newer moderator's never pushes the owner out.
+    // Newer, at once: every one taken within 30 s, kept or pushed out, is
+    // too soon, and nothing is relayed.
+    directory.take_changed();
     for (i, m) in moderators.iter().enumerate() {
         let at = after(T, s(50 + i as u64));
-        let _ = directory.offer_beacon(beacon(m, &room, at), now);
+        assert_eq!(
+            directory.offer_beacon(beacon(m, &room, at), now),
+            Offer::Refused(Reason::TooSoon)
+        );
     }
-    assert!(held(&directory).contains(&kenji().public()));
-    assert_eq!(held(&directory).len(), MAX_ANNOUNCERS);
+    assert!(!directory.take_changed());
+    assert_eq!(held(&directory), now_held);
+    // 30 s on, they are taken, and a newer moderator's never pushes the
+    // owner out.
+    let later = after(now, BEACON_INTERVAL);
+    for (i, m) in moderators.iter().enumerate() {
+        let at = after(T, s(50 + i as u64));
+        assert_eq!(
+            directory.offer_beacon(beacon(m, &room, at), later),
+            Offer::New
+        );
+    }
+    let later_held: HashSet<PublicIdentity> = directory.entries(later)[0]
+        .announcers
+        .iter()
+        .map(|b| b.by)
+        .collect();
+    assert!(later_held.contains(&kenji().public()));
+    assert_eq!(later_held.len(), MAX_ANNOUNCERS);
+}
+
+#[test]
+fn announcers_pushed_out_are_still_held_to_one_beacon_per_30_s() {
+    // 12 moderators flood beacons at the same instant: pushing each other
+    // out of the 8 kept does not let any back in sooner.
+    let mut directory = Directory::new();
+    let moderators: Vec<Identity> = (20..32).map(person).collect();
+    let mut room = draft(&kenji(), 1, T);
+    room.moderators = moderators.iter().map(Identity::public).collect();
+    fast_request_work_for_tests();
+    let room = SignedListing::solve_and_sign(&kenji(), room);
+    assert_eq!(directory.offer_listing(room.clone(), T), Offer::New);
+    let now = after(T, s(100));
+    let mut taken = HashSet::new();
+    for round in 0..5u64 {
+        for (i, m) in moderators.iter().enumerate() {
+            let at = after(T, Duration::from_millis(round * 1000 + i as u64));
+            let offer = directory.offer_beacon(beacon(m, &room, at), now);
+            if round == 0 {
+                assert_eq!(offer, Offer::New);
+                taken.insert(m.public());
+            } else {
+                assert_ne!(offer, Offer::New, "round {round}, moderator {i}");
+            }
+        }
+    }
+    assert_eq!(taken.len(), moderators.len());
+    // Those still named keep their pace through a listing signed again;
+    // one no longer named loses it, and its beacons with it.
+    let mut again = draft(&kenji(), 1, after(T, s(1)));
+    again.moderators = moderators[1..].iter().map(Identity::public).collect();
+    let again = SignedListing::solve_and_sign(&kenji(), again);
+    assert_eq!(directory.offer_listing(again, now), Offer::New);
+    let at = after(T, s(10));
+    assert_eq!(
+        directory.offer_beacon(beacon(&moderators[1], &room, at), now),
+        Offer::Refused(Reason::TooSoon)
+    );
+    assert_eq!(
+        directory.offer_beacon(beacon(&moderators[0], &room, at), now),
+        Offer::Refused(Reason::NotAnnouncer)
+    );
 }
 
 #[test]
@@ -797,47 +877,73 @@ async fn a_node_paces_what_it_sends_on_a_directory_link() {
     let net = MemNetwork::new();
     let clock = TokioClock(Instant::now());
     let kenji = Node::start(net.transport(), "kenji", clock).await;
-    // 1 800 listings as large as they come, 7 to a frame: more frames than a
-    // period takes.
+    // 2 000 listings as large as they come, all a directory holds, 8 to a
+    // frame, and a beacon of each, 11 to a frame: more frames than a period
+    // takes, and than a link's queue holds.
     fast_request_work_for_tests();
     let now = Timestamp(START);
-    let count = 1800u16;
+    let count = 2000u16;
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()) as u16;
     let big = |n: u16| {
         let owner = person(1000 + n / 3);
         let mut l = draft(&owner, (n % 3) as u8, now);
         l.topic = Topic::parse(&"😀".repeat(200)).unwrap();
         l.moderators = (5000..5032).map(|i| person(i).public()).collect();
-        SignedListing::solve_and_sign(&owner, l)
+        let l = SignedListing::solve_and_sign(&owner, l);
+        let b = beacon(&owner, &l, now);
+        (l, b)
     };
-    let listings: Vec<SignedListing> = std::thread::scope(|scope| {
-        let workers: Vec<_> = (0..threads)
-            .map(|w| {
-                scope.spawn(move || {
-                    (0..count)
-                        .filter(|n| n % threads == w)
-                        .map(big)
-                        .collect::<Vec<_>>()
+    let (listings, beacons): (Vec<SignedListing>, Vec<SignedBeacon>) =
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..threads)
+                .map(|w| {
+                    scope.spawn(move || {
+                        (0..count)
+                            .filter(|n| n % threads == w)
+                            .map(big)
+                            .collect::<Vec<_>>()
+                    })
                 })
-            })
-            .collect();
-        workers
-            .into_iter()
-            .flat_map(|w| w.join().unwrap())
-            .collect()
-    });
+                .collect();
+            workers
+                .into_iter()
+                .flat_map(|w| w.join().unwrap())
+                .collect()
+        });
     let mut feeder = directory_link(&net, &kenji.public).await;
     for chunk in listings.chunks(7) {
         send(&mut feeder, &PublicBody::Listings(chunk.to_vec())).await;
     }
     tokio::time::sleep(s(11)).await;
+    for chunk in beacons.chunks(11) {
+        send(&mut feeder, &PublicBody::Beacons(chunk.to_vec())).await;
+    }
+    tokio::time::sleep(s(11)).await;
+    let total = 2 * usize::from(count);
+
+    // A neighbour on a circuit that drains nothing for 30 s, then reads: it
+    // is never cut, as kenji fills its queue only as it drains.
+    let mut slow = directory_link(&net, &kenji.public).await;
+    tokio::time::sleep(s(30)).await;
+    let mut slow_received = 0;
+    while slow_received < total {
+        let frame = timeout(s(30), read_frame(&mut slow))
+            .await
+            .expect("kenji stopped sending")
+            .expect("slow link cut");
+        match akiba_proto::public::decode_body(&frame).unwrap() {
+            PublicBody::Listings(l) => slow_received += l.len(),
+            PublicBody::Beacons(b) => slow_received += b.len(),
+            other => panic!("{other:?}"),
+        }
+    }
 
     // A new neighbour gets them all, never more frames in a period than it
     // takes, and its link is never cut.
     let mut stream = directory_link(&net, &kenji.public).await;
     let start = Instant::now();
     let (mut received, mut frames, mut first_period) = (0usize, 0usize, 0usize);
-    while received < usize::from(count) {
+    while received < total {
         let frame = timeout(s(30), read_frame(&mut stream))
             .await
             .expect("kenji stopped sending")
@@ -848,6 +954,7 @@ async fn a_node_paces_what_it_sends_on_a_directory_link() {
         }
         match akiba_proto::public::decode_body(&frame).unwrap() {
             PublicBody::Listings(l) => received += l.len(),
+            PublicBody::Beacons(b) => received += b.len(),
             other => panic!("{other:?}"),
         }
     }
@@ -860,5 +967,54 @@ async fn a_node_paces_what_it_sends_on_a_directory_link() {
     );
     assert!(start.elapsed() >= s(10));
     drop(feeder);
+    kenji.quit().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn callers_that_keep_their_links_alive_do_not_hold_kenji_for_good() {
+    let net = MemNetwork::new();
+    let clock = TokioClock(Instant::now());
+    let kenji = Node::start(net.transport(), "kenji", clock).await;
+    let incoming = akiba_core::mesh::Rules::Directory.max_incoming();
+    assert_eq!(incoming, 6);
+    // 6 callers take every place for links that came in, and keep them.
+    let mut held = Vec::new();
+    for _ in 0..incoming {
+        held.push(directory_link(&net, &kenji.public).await);
+    }
+    let busy = |frame: Vec<u8>| {
+        matches!(
+            akiba_proto::public::decode_body(&frame),
+            Ok(PublicBody::Busy)
+        )
+    };
+    let mut minutes = 0;
+    let mut keep_alive = async |held: &mut Vec<tokio::io::DuplexStream>, until: u64| {
+        while minutes < until {
+            tokio::time::sleep(s(60)).await;
+            for stream in held.iter_mut() {
+                send(stream, &PublicBody::PeersWanted).await;
+            }
+            minutes += 1;
+        }
+    };
+    keep_alive(&mut held, 1).await;
+    // A 7th, soon after: told busy.
+    let mut seventh = directory_link(&net, &kenji.public).await;
+    let frame = timeout(s(5), read_frame(&mut seventh))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(busy(frame));
+    // Past the rotation period, the oldest makes room for a new caller.
+    keep_alive(&mut held, 16).await;
+    let mut eighth = directory_link(&net, &kenji.public).await;
+    let read = timeout(s(5), read_frame(&mut eighth)).await;
+    assert!(read.is_err(), "the 8th is told {read:?}");
+    assert!(is_cut(&mut held[0]).await, "the oldest stays");
+    for stream in &mut held[1..] {
+        send(stream, &PublicBody::PeersWanted).await;
+        assert!(!is_cut(stream).await);
+    }
     kenji.quit().await;
 }
