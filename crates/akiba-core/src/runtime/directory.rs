@@ -201,6 +201,9 @@ pub(super) struct DirectoryRun {
     links: HashMap<u64, DirectoryLink>,
     mesh: Neighbours,
     next_solve: u64,
+    /// When a link that came in last went for another: once per
+    /// [`ROTATE_PERIOD`] at most, so a burst of callers takes one place only.
+    rotated: Option<Duration>,
 }
 
 impl DirectoryRun {
@@ -213,6 +216,7 @@ impl DirectoryRun {
             links: HashMap::new(),
             mesh: Neighbours::new(*crate::random::<32>(), now),
             next_solve: 0,
+            rotated: None,
         }
     }
 
@@ -458,14 +462,18 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
 
     /// Whether a directory link that came in is taken: places are kept for
     /// the links this node calls. With all the places for links that came in
-    /// taken, the oldest one goes for it once it is [`ROTATE_PERIOD`] old, as
-    /// in the private rooms' mesh: callers that keep their links alive cannot
-    /// hold the places for good.
+    /// taken, the oldest one goes for it once it is [`ROTATE_PERIOD`] old, one
+    /// per [`ROTATE_PERIOD`] at most, as in the private rooms' mesh: callers
+    /// that keep their links alive cannot hold the places for good, and a
+    /// burst of callers cannot take them all at once.
     pub(super) fn admit_directory_link(&mut self) -> bool {
         if self.directory.incoming() < Rules::Directory.max_incoming() {
             return true;
         }
         let now = self.now();
+        if (self.directory.rotated).is_some_and(|at| now < at + ROTATE_PERIOD) {
+            return false;
+        }
         let oldest = (self.directory.links.iter())
             .filter(|(_, l)| l.peer.is_none())
             .min_by_key(|(id, l)| (l.since, **id))
@@ -473,6 +481,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         match oldest {
             Some((id, since)) if now >= since + ROTATE_PERIOD => {
                 debug!("directory link that came in let go for another");
+                self.directory.rotated = Some(now);
                 self.cut_directory_link(id);
                 true
             }

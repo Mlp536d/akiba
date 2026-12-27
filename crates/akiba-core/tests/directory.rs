@@ -1006,11 +1006,38 @@ async fn callers_that_keep_their_links_alive_do_not_hold_kenji_for_good() {
         .unwrap()
         .unwrap();
     assert!(busy(frame));
-    // Past the rotation period, the oldest makes room for a new caller.
+    // Past the rotation period, the oldest makes room for a new caller; a
+    // burst of callers right after it takes no other place.
     keep_alive(&mut held, 16).await;
     let mut eighth = directory_link(&net, &kenji.public).await;
     let read = timeout(s(5), read_frame(&mut eighth)).await;
     assert!(read.is_err(), "the 8th is told {read:?}");
+    for _ in 0..incoming {
+        let mut burst = directory_link(&net, &kenji.public).await;
+        let frame = timeout(s(5), read_frame(&mut burst))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(busy(frame));
+    }
+    assert!(is_cut(&mut held[0]).await, "the oldest stays");
+    for stream in &mut held[1..] {
+        send(stream, &PublicBody::PeersWanted).await;
+        assert!(!is_cut(stream).await);
+    }
+    // One rotation period on, one more goes, and only one.
+    held.remove(0);
+    held.push(eighth);
+    keep_alive(&mut held, 32).await;
+    let mut next = directory_link(&net, &kenji.public).await;
+    let read = timeout(s(5), read_frame(&mut next)).await;
+    assert!(read.is_err(), "the next is told {read:?}");
+    let mut burst = directory_link(&net, &kenji.public).await;
+    let frame = timeout(s(5), read_frame(&mut burst))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(busy(frame));
     assert!(is_cut(&mut held[0]).await, "the oldest stays");
     for stream in &mut held[1..] {
         send(stream, &PublicBody::PeersWanted).await;
