@@ -1649,6 +1649,57 @@ fn three_honest_sources_fill_six_places() {
 }
 
 #[test]
+fn a_linked_listing_address_still_counts_against_its_owner() {
+    let owner = orin().public();
+    let mut candidates = Candidates::new();
+    // orin's beacons name 0..3; 0 and 1 are called, and their links open.
+    let listed: Vec<_> = (0..3).map(|n| (onion(n), owner)).collect();
+    let pool = candidates.pool(&listed, &HashSet::new());
+    let linked: HashSet<OnionAddress> = [onion(0), onion(1)].into();
+    for peer in &linked {
+        candidates.keep(&pool[peer], &linked);
+        candidates.answered(*peer);
+    }
+    // orin moves its beacons to 10..20: the two linked are still orin's.
+    let listed: Vec<_> = (10..20).map(|n| (onion(n), owner)).collect();
+    let pool = candidates.pool(&listed, &linked);
+    let targeted: Vec<&Pooled> = linked.iter().map(|peer| &pool[peer]).collect();
+    let callable: Vec<&Pooled> = (pool.values())
+        .filter(|p| !linked.contains(&p.peer))
+        .collect();
+    assert!(choose(&targeted, &callable, 4, same_rank).is_empty());
+    // Let go, the two that answered come first, and are still charged to
+    // orin: 2 places for all of orin's.
+    let pool = candidates.pool(&listed, &HashSet::new());
+    let callable: Vec<&Pooled> = pool.values().collect();
+    let chosen = choose(&[], &callable, 6, same_rank);
+    assert_eq!(chosen.len(), MAX_PER_SOURCE);
+    assert!(chosen.iter().all(|c| linked.contains(c)));
+}
+
+#[test]
+fn addresses_no_source_vouches_for_share_two_places() {
+    let unsourced: Vec<Pooled> = (0..10).map(|n| pooled(n, &[], true)).collect();
+    let honest: Vec<Pooled> = (100..110)
+        .map(|n| pooled(n, &[Source::Contact], false))
+        .collect();
+    let callable: Vec<&Pooled> = unsourced.iter().chain(&honest).collect();
+    let chosen = choose(&[], &callable, 6, same_rank);
+    let of_unsourced = |chosen: &[OnionAddress]| {
+        let unsourced: HashSet<OnionAddress> = (0..10).map(onion).collect();
+        chosen.iter().filter(|c| unsourced.contains(c)).count()
+    };
+    assert_eq!(chosen.len(), 6);
+    assert_eq!(of_unsourced(&chosen), MAX_PER_SOURCE);
+    // Two linked already: none more.
+    let targeted = [&unsourced[0], &unsourced[1]];
+    let rest: Vec<&Pooled> = unsourced[2..].iter().chain(&honest).collect();
+    let chosen = choose(&targeted, &rest, 4, same_rank);
+    assert_eq!(chosen.len(), 4);
+    assert_eq!(of_unsourced(&chosen), 0);
+}
+
+#[test]
 fn peers_that_answered_are_called_first() {
     let pool: Vec<Pooled> = (0..10)
         .map(|n| pooled(n, &[Source::Contact], n >= 7))

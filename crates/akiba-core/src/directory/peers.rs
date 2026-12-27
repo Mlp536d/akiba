@@ -12,8 +12,8 @@
 //! owner, the peer that answered), not one listing or one answer: the same
 //! one saying it again, in another listing or another minute, is still one.
 
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use akiba_proto::identity::PublicIdentity;
@@ -125,26 +125,34 @@ impl Pooled {
     }
 }
 
+/// Who a place is charged to: a capped source, or `None`, the one shared
+/// by every address no source vouches for any more (a link that came in, a
+/// candidate forgotten while linked).
+type Payer = Option<Source>;
+
 /// The source `pooled` is charged to: of those vouching for it, the one with
 /// the fewest places charged; [`Charge::Full`] if `room` is asked for and
 /// even that one holds [`MAX_PER_SOURCE`] places.
-fn charge(pooled: &Pooled, used: &HashMap<Source, usize>, room: bool) -> Charge {
+fn charge(pooled: &Pooled, used: &HashMap<Payer, usize>, room: bool) -> Charge {
     // A contact or the person vouches for it: nothing to charge. Every other
     // source is capped.
     if pooled.vouched {
         return Charge::Free;
     }
-    let count = |s: &Source| used.get(s).copied().unwrap_or(0);
-    match pooled.sources.iter().min_by_key(|s| count(s)) {
-        None => Charge::Free,
-        Some(source) if !room || count(source) < MAX_PER_SOURCE => Charge::To(*source),
-        Some(_) => Charge::Full,
+    let count = |p: &Payer| used.get(p).copied().unwrap_or(0);
+    let payer = (pooled.sources.iter().map(|s| Some(*s)))
+        .min_by_key(count)
+        .unwrap_or(None);
+    if !room || count(&payer) < MAX_PER_SOURCE {
+        Charge::To(payer)
+    } else {
+        Charge::Full
     }
 }
 
 enum Charge {
     Free,
-    To(Source),
+    To(Payer),
     /// Every source vouching for it holds [`MAX_PER_SOURCE`] places.
     Full,
 }
@@ -154,18 +162,19 @@ enum Charge {
 /// the neighbours, `targeted` (linked or called now) included, is charged to
 /// one capped source vouching for its address, the one with the fewest
 /// places: no owner and no answering peer holds more than [`MAX_PER_SOURCE`]
-/// of them, however many sources vouch for the same addresses.
+/// of them, however many sources vouch for the same addresses. Those no
+/// source vouches for share [`MAX_PER_SOURCE`] places between them.
 pub fn choose(
     targeted: &[&Pooled],
     callable: &[&Pooled],
     want: usize,
     rank: impl Fn(&[u8; 32]) -> [u8; 32],
 ) -> Vec<OnionAddress> {
-    let mut used: HashMap<Source, usize> = HashMap::new();
+    let mut used: HashMap<Payer, usize> = HashMap::new();
     // Those linked are charged whatever room is left: they are there.
     for pooled in targeted {
-        if let Charge::To(source) = charge(pooled, &used, false) {
-            *used.entry(source).or_default() += 1;
+        if let Charge::To(payer) = charge(pooled, &used, false) {
+            *used.entry(payer).or_default() += 1;
         }
     }
     let mut order: Vec<(bool, [u8; 32], &Pooled)> = (callable.iter())
@@ -179,7 +188,7 @@ pub fn choose(
         }
         match charge(pooled, &used, true) {
             Charge::Free => {}
-            Charge::To(source) => *used.entry(source).or_default() += 1,
+            Charge::To(payer) => *used.entry(payer).or_default() += 1,
             Charge::Full => continue,
         }
         chosen.push(pooled.peer);
@@ -227,7 +236,7 @@ impl Candidates {
         &mut self,
         peer: OnionAddress,
         source: Source,
-        busy: &std::collections::HashSet<OnionAddress>,
+        busy: &HashSet<OnionAddress>,
     ) -> bool {
         if let Some((pooled, _)) = self.held.get_mut(&peer) {
             pooled.add(source);
@@ -292,6 +301,35 @@ impl Candidates {
 
     pub fn iter(&self) -> impl Iterator<Item = &Pooled> {
         self.held.values().map(|(pooled, _)| pooled)
+    }
+
+    /// The addresses that may be called or are linked now: the candidates,
+    /// those of the beacons held (`listed`, with the owner of each), and
+    /// those linked or called (`busy`) whatever is kept of them.
+    pub fn pool(
+        &self,
+        listed: &[(OnionAddress, PublicIdentity)],
+        busy: &HashSet<OnionAddress>,
+    ) -> HashMap<OnionAddress, Pooled> {
+        let mut pool: HashMap<OnionAddress, Pooled> =
+            self.iter().map(|p| (p.peer, p.clone())).collect();
+        for (peer, owner) in listed {
+            let pooled = pool.entry(*peer).or_insert_with(|| Pooled::new(*peer));
+            pooled.add(Source::Listing(*owner));
+        }
+        for peer in busy {
+            pool.entry(*peer).or_insert_with(|| Pooled::new(*peer));
+        }
+        pool
+    }
+
+    /// `pooled` is called or linked: the sources it had in the pool are
+    /// kept, so it is still charged to them once a beacon that named it is
+    /// gone. A link never takes a source away.
+    pub fn keep(&mut self, pooled: &Pooled, busy: &HashSet<OnionAddress>) {
+        for source in &pooled.sources {
+            self.learn(pooled.peer, *source, busy);
+        }
     }
 }
 

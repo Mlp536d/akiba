@@ -739,17 +739,8 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         }
         let me = self.public.address();
         let run = &mut self.directory;
-        let mut pool: HashMap<OnionAddress, Pooled> = (run.candidates.iter())
-            .map(|p| (p.peer, p.clone()))
-            .collect();
-        for (peer, owner) in run.book.peer_sources() {
-            let pooled = pool.entry(peer).or_insert_with(|| Pooled::new(peer));
-            pooled.add(Source::Listing(owner));
-        }
-        // Linked or called, they count whatever the candidates keep.
-        for peer in run.busy() {
-            pool.entry(peer).or_insert_with(|| Pooled::new(peer));
-        }
+        let mut busy = run.busy();
+        let mut pool = run.candidates.pool(&run.book.peer_sources(), &busy);
         pool.remove(&me);
         run.calls
             .retain(|peer, call| call.running.is_some() || pool.contains_key(peer));
@@ -802,6 +793,15 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
             .filter_map(|key| callable.get(key).copied())
             .take(free)
             .collect();
+        // Linked, called or about to be: what vouched for them is kept.
+        busy.extend(due.iter().copied());
+        let kept = (targeted.iter().copied())
+            .chain(due.iter().filter_map(|peer| pool.get(peer)))
+            .cloned()
+            .collect::<Vec<Pooled>>();
+        for pooled in &kept {
+            run.candidates.keep(pooled, &busy);
+        }
         let close = plan.close.and_then(|key| {
             let mut links = run.links.iter();
             links
