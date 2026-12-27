@@ -148,8 +148,8 @@ impl MainScreen {
             Event::Error(error) => self.phrase.failed(&error),
             // Of the Tor screen: see `bridge`.
             Event::TorProgress(_) | Event::Bridges(_) => {}
-            // For the lobby, still to come.
-            Event::PublicAddress(_) => {}
+            // For the lobby, still to come (task 16).
+            Event::PublicAddress(_) | Event::Directory(_) => {}
             Event::Rooms(rooms) => self.talk.set_rooms(rooms),
             Event::RoomsUnreadable(rooms) => self.talk.set_unreadable(rooms),
             Event::RoomNotice { room, at, notice } => self.talk.add_notice(room, at, notice),

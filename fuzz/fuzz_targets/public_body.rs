@@ -1,7 +1,8 @@
 //! Public link frames: any input either decodes or is refused, never panics,
 //! and what decodes encodes back to the same value, within the bound of a
 //! frame. So do openings and the hellos of room links. A peer address decoded
-//! is a point of the curve; a presence never panics when checked.
+//! is a point of the curve; a presence, a listing or a beacon never panics
+//! when checked.
 #![no_main]
 
 use akiba_proto::public::{
@@ -24,6 +25,16 @@ fuzz_target!(|data: &[u8]| {
             }
             PublicBody::Presence(presence) => {
                 let _ = presence.verify();
+            }
+            PublicBody::Listings(listings) => {
+                for listing in listings {
+                    let _ = listing.verify();
+                }
+            }
+            PublicBody::Beacons(beacons) => {
+                for beacon in beacons {
+                    let _ = beacon.verify();
+                }
             }
             _ => {}
         }

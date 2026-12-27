@@ -195,6 +195,7 @@ dependencies = [
 name = "akiba-core"
 version = "0.1.0"
 dependencies = [
+ "akiba-core",
  "akiba-messages",
  "akiba-mls",
  "akiba-proto",

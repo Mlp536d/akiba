@@ -99,7 +99,8 @@ fn apply(event: &Event, ui: &AppWindow) {
         | Event::RoomsUnreadable(_)
         | Event::RoomNotice { .. }
         | Event::RoomInvited { .. }
-        | Event::RoomInviteOver(_) => {}
+        | Event::RoomInviteOver(_)
+        | Event::Directory(_) => {}
     }
 }
 

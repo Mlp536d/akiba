@@ -476,8 +476,9 @@ async fn a_flooding_public_link_is_cut() {
     let _ = write_frame(&mut stream, &ping).await;
     assert!(is_cut(&mut stream).await);
 
-    // Messages have a lower limit.
-    let mut stream = open(&net, &address, Purpose::Directory).await;
+    // Messages have a lower limit. On a request link: a directory link cuts
+    // what is not of the directory at once.
+    let mut stream = open(&net, &address, Purpose::Request).await;
     for n in 0..PUBLIC_MESSAGE_LIMIT {
         let frame = encode_body(&live(n as u8)).unwrap();
         write_frame(&mut stream, &frame).await.unwrap();
@@ -487,7 +488,7 @@ async fn a_flooding_public_link_is_cut() {
     assert!(is_cut(&mut stream).await);
 
     // The catch-up has the same limit.
-    let mut stream = open(&net, &address, Purpose::Directory).await;
+    let mut stream = open(&net, &address, Purpose::Request).await;
     let items = PublicBody::Items(vec![PublicMessage(vec![1; 64]); PUBLIC_MESSAGE_LIMIT]);
     write_frame(&mut stream, &encode_body(&items).unwrap())
         .await

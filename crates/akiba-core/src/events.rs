@@ -8,6 +8,8 @@ use akiba_messages::permanent::PermanentError;
 use akiba_mls::MlsError;
 use akiba_mls::checks::Refusal;
 use akiba_proto::identity::{Fingerprint, Nick, PublicIdentity};
+#[cfg(feature = "test-hooks")]
+use akiba_proto::listing::ListingKind;
 use akiba_proto::message::{Body, MessageError, MessageKey, MessageMode, RoomId, Timestamp};
 use akiba_proto::phrase::AbortReason;
 use akiba_proto::room::{Ban, OpRecord, OpRefusal, Role, RoomName, RoomOp, RoomSettings, Topic};
@@ -21,6 +23,7 @@ use akiba_tor::{
 use zeroize::Zeroizing;
 
 use crate::contacts::ContactError;
+use crate::directory::Entry;
 use crate::handshake::InviteId;
 use crate::invites::InviteError;
 use crate::phrase::{PhraseError, VerificationCode};
@@ -145,6 +148,19 @@ pub enum Command {
     /// From now on and at the next starts; `None` for a direct connection. Answered
     /// by [`Event::Bridges`].
     UseBridges(Option<BridgeConfig>),
+    /// For tests: lists a room as its owner, as public and listed rooms will
+    /// (tasks 12 and 15). Never in a build of the app.
+    #[cfg(feature = "test-hooks")]
+    ListRoomForTests {
+        kind: ListingKind,
+        name: RoomName,
+        topic: Topic,
+        moderators: Vec<PublicIdentity>,
+    },
+    /// For tests: a peer of the directory to call, as a contact or a pasted
+    /// address will give (task 11). Never in a build of the app.
+    #[cfg(feature = "test-hooks")]
+    CallDirectoryForTests(OnionAddress),
     /// The event channel closes once the profile is closed.
     Quit,
 }
@@ -369,6 +385,9 @@ pub enum Event {
     },
     /// Nothing more comes of this invitation, on either side.
     RoomInviteOver(RoomInviteId),
+    /// The directory of listed rooms, at most once a second, whenever what it
+    /// shows changed: rooms, whether they are open, who announces them.
+    Directory(Vec<Entry>),
     Error(UserError),
 }
 

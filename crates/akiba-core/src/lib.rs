@@ -6,6 +6,7 @@
 
 pub mod catch_up;
 pub mod contacts;
+pub mod directory;
 pub mod events;
 pub mod framing;
 pub mod handshake;

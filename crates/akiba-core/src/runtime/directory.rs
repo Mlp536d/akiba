@@ -1,0 +1,775 @@
+//! The directory in the runtime (plan 5, decisions 14 and 15): the anonymous
+//! links to other sessions' public services, what goes over them, and the
+//! rooms this node announces.
+//!
+//! - This node calls [`DIRECTORY_NEIGHBOURS`](crate::mesh::DIRECTORY_NEIGHBOURS)
+//!   peers, in the order and with the rotation of the private rooms' mesh,
+//!   and takes as many links that come in: 12 at most in all. It learns
+//!   peers from the addresses of the beacons it holds.
+//! - A link that opens gets, from each side, its listings then its beacons.
+//!   Whatever is new afterwards goes to every other link. Each link sends at
+//!   most [`DIRECTORY_FRAMES`] frames per period, two thirds of what the other
+//!   side takes, so that a node never gets its own link cut.
+//! - The side that called sends [`PublicBody::PeersWanted`] when nothing left
+//!   for [`KEEP_ALIVE`]: the side called cuts a link silent for 3 min.
+//! - The owner of a listed room signs its listing at each session and each
+//!   change, its work solved beside the runtime; the owner and the moderators
+//!   send a beacon every minute while the public service is up.
+//!
+//! Nothing of it is written to disk. Logs never hold a room, a name or an
+//! address.
+
+use std::collections::VecDeque;
+
+use akiba_proto::listing::{Beacon, Listing, ListingId, ListingKind, SignedBeacon, SignedListing};
+use akiba_proto::pow::{self, Effort, Work};
+use akiba_proto::presence::PRESENCE_PERIOD;
+use akiba_proto::public::{
+    MAX_PUBLIC_BATCH, MAX_PUBLIC_FRAME_BYTES, OnionKey, PublicBody, Purpose,
+};
+use akiba_proto::room::{RoomName, Topic};
+
+use super::*;
+use crate::directory::{Directory, Offer};
+use crate::mesh::{LinkInfo, Neighbours, Rules};
+use crate::public_link::PUBLIC_FRAME_LIMIT;
+use crate::session::Rate;
+
+/// Frames a directory link sends per period at most: the other side cuts one
+/// past [`PUBLIC_FRAME_LIMIT`], and frames can arrive closer than they left.
+const DIRECTORY_FRAMES: usize = PUBLIC_FRAME_LIMIT * 2 / 3;
+/// What a body takes besides its listings or beacons: version, kind, count.
+const BODY_OVERHEAD: usize = 16;
+/// The side that called keeps the link alive past this silence.
+const KEEP_ALIVE: Duration = Duration::from_secs(60);
+/// Calls to directory peers running at once.
+const MAX_DIRECTORY_CALLS: usize = 3;
+/// Before calling a peer again: after a link or a first failure, then twice
+/// as long after each failure in a row, up to [`DIRECTORY_LATE`].
+const DIRECTORY_SOON: Duration = Duration::from_secs(15);
+const DIRECTORY_LATE: Duration = Duration::from_secs(10 * 60);
+/// A peer that answered it had all the links it takes.
+const DIRECTORY_BUSY: Duration = Duration::from_secs(2 * 60);
+/// One attempt per call: the pauses above are the retries.
+const DIRECTORY_CALL: RetryPolicy = RetryPolicy {
+    attempt_timeout: Duration::from_secs(20),
+    first_pause: Duration::from_secs(20),
+    max_pause: Duration::from_secs(20),
+    deadline: Duration::from_secs(20),
+};
+/// An owner signs its listing again past this age, well before others drop it.
+const RESIGN_AFTER: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+/// Between two works of one listing: 3 s of work each.
+const RESOLVE_PAUSE: Duration = Duration::from_secs(10 * 60);
+
+/// What this node does for a room of the directory.
+// Kept unboxed: one per room announced, a few at most.
+#[allow(clippy::large_enum_variant)]
+enum Role {
+    /// Signs its listing: `solving` the work of this draft, if any.
+    Owner {
+        draft: Listing,
+        solving: Option<u64>,
+        /// When the last work was started.
+        started: Option<Duration>,
+        signed: Option<SignedListing>,
+    },
+    /// Only sends beacons, once the owner's listing names it.
+    #[expect(
+        dead_code,
+        reason = "named by listed and public rooms, tasks 12 and 15"
+    )]
+    Moderator,
+}
+
+struct Announced {
+    role: Role,
+    /// The last beacon sent.
+    beacon: Option<Duration>,
+}
+
+#[derive(Default)]
+struct DirectoryCall {
+    /// End of the last attempt or link.
+    ended: Option<Duration>,
+    /// Attempts failed in a row.
+    failures: u32,
+    not_before: Duration,
+    running: Option<(u64, Task)>,
+}
+
+impl DirectoryCall {
+    fn turn(&self) -> Option<Duration> {
+        let pause = DIRECTORY_SOON.saturating_mul(1 << self.failures.saturating_sub(1).min(8));
+        let pause = pause.min(DIRECTORY_LATE);
+        self.ended.map(|ended| (ended + pause).max(self.not_before))
+    }
+}
+
+/// A directory link, either way, and what it still has to send.
+struct DirectoryLink {
+    /// The address called; `None` for a link that came in: nobody says who.
+    peer: Option<OnionAddress>,
+    since: Duration,
+    sent: Rate,
+    last_sent: Duration,
+    listings: VecDeque<ListingId>,
+    beacons: VecDeque<(ListingId, PublicIdentity)>,
+    queued: HashSet<(ListingId, Option<PublicIdentity>)>,
+}
+
+impl DirectoryLink {
+    fn new(peer: Option<OnionAddress>, now: Duration) -> DirectoryLink {
+        DirectoryLink {
+            peer,
+            since: now,
+            sent: Rate::default(),
+            last_sent: now,
+            listings: VecDeque::new(),
+            beacons: VecDeque::new(),
+            queued: HashSet::new(),
+        }
+    }
+
+    fn queue_listing(&mut self, id: ListingId) {
+        if self.queued.insert((id, None)) {
+            self.listings.push_back(id);
+        }
+    }
+
+    fn queue_beacon(&mut self, id: ListingId, by: PublicIdentity) {
+        if self.queued.insert((id, Some(by))) {
+            self.beacons.push_back((id, by));
+        }
+    }
+
+    /// The next frame's body, from what is queued: listings before beacons,
+    /// as many as one frame takes.
+    fn next_body(&mut self, book: &Directory) -> Option<PublicBody> {
+        let room = MAX_PUBLIC_FRAME_BYTES - BODY_OVERHEAD;
+        let mut size = 0;
+        let mut listings = Vec::new();
+        while let Some(id) = self.listings.front().copied() {
+            let Some(listing) = book.listing(&id) else {
+                self.listings.pop_front();
+                self.queued.remove(&(id, None));
+                continue;
+            };
+            let len = listing.encode().len();
+            if listings.len() >= MAX_PUBLIC_BATCH || size + len > room {
+                break;
+            }
+            size += len;
+            listings.push(listing.clone());
+            self.listings.pop_front();
+            self.queued.remove(&(id, None));
+        }
+        if !listings.is_empty() {
+            return Some(PublicBody::Listings(listings));
+        }
+        let mut beacons = Vec::new();
+        while let Some((id, by)) = self.beacons.front().copied() {
+            let Some(beacon) = book.beacon(&id, &by) else {
+                self.beacons.pop_front();
+                self.queued.remove(&(id, Some(by)));
+                continue;
+            };
+            let len = beacon.encode().len();
+            if beacons.len() >= MAX_PUBLIC_BATCH || size + len > room {
+                break;
+            }
+            size += len;
+            beacons.push(beacon.clone());
+            self.beacons.pop_front();
+            self.queued.remove(&(id, Some(by)));
+        }
+        (!beacons.is_empty()).then_some(PublicBody::Beacons(beacons))
+    }
+}
+
+/// The directory and its links, for the session.
+pub(super) struct DirectoryRun {
+    book: Directory,
+    announced: HashMap<ListingId, Announced>,
+    /// Peers given to call, besides those the beacons give.
+    given: HashSet<OnionAddress>,
+    calls: HashMap<OnionAddress, DirectoryCall>,
+    /// By connection.
+    links: HashMap<u64, DirectoryLink>,
+    mesh: Neighbours,
+    next_solve: u64,
+}
+
+impl DirectoryRun {
+    pub(super) fn new(now: Duration) -> DirectoryRun {
+        DirectoryRun {
+            book: Directory::new(),
+            announced: HashMap::new(),
+            given: HashSet::new(),
+            calls: HashMap::new(),
+            links: HashMap::new(),
+            mesh: Neighbours::new(*crate::random::<32>(), now),
+            next_solve: 0,
+        }
+    }
+
+    fn incoming(&self) -> usize {
+        self.links.values().filter(|l| l.peer.is_none()).count()
+    }
+}
+
+impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
+    // Rooms announced here.
+
+    /// Lists a room this node owns, or lists it again after a change: its
+    /// listing is signed once its work is solved, beside the runtime. Public
+    /// and listed rooms call it (tasks 12 and 15).
+    #[cfg_attr(
+        not(feature = "test-hooks"),
+        expect(
+            dead_code,
+            reason = "called by public and listed rooms, tasks 12 and 15"
+        )
+    )]
+    pub(super) fn list_room(
+        &mut self,
+        id: ListingId,
+        kind: ListingKind,
+        name: RoomName,
+        topic: Topic,
+        moderators: Vec<PublicIdentity>,
+    ) {
+        let me = self.local.me();
+        let mut seen = HashSet::from([me]);
+        let mut moderators = moderators;
+        moderators.retain(|m| seen.insert(*m));
+        moderators.truncate(akiba_proto::listing::MAX_MODERATORS);
+        let draft = Listing {
+            id,
+            kind,
+            name,
+            topic,
+            owner: me,
+            owner_nick: self.local.profile.nick.clone(),
+            moderators,
+            signed_at: self.local.clock.wall(),
+            work: Work::from_bytes(&[0u8; pow::WORK_BYTES]),
+        };
+        // What others would not read is never sent: a nick saved under the
+        // rules of plan 2 may not pass those of a received one.
+        let check = SignedListing::sign(&self.local.profile.identity, draft.clone());
+        if SignedListing::decode(&check.encode()).is_err() {
+            warn!("room not listed: its listing would not read");
+            return;
+        }
+        let (signed, beacon) = match self.directory.announced.remove(&id) {
+            Some(Announced {
+                role: Role::Owner { signed, .. },
+                beacon,
+            }) => (signed, beacon),
+            _ => (None, None),
+        };
+        let role = Role::Owner {
+            draft,
+            solving: None,
+            started: None,
+            signed,
+        };
+        self.directory
+            .announced
+            .insert(id, Announced { role, beacon });
+        self.solve_listing(id);
+    }
+
+    /// Announces a room this node moderates, once its owner's listing names
+    /// it.
+    #[expect(
+        dead_code,
+        reason = "called by public and listed rooms, tasks 12 and 15"
+    )]
+    pub(super) fn announce_room(&mut self, id: ListingId) {
+        let announced = Announced {
+            role: Role::Moderator,
+            beacon: None,
+        };
+        self.directory.announced.entry(id).or_insert(announced);
+    }
+
+    /// No longer announces this room: what others hold of it ends with time.
+    #[expect(
+        dead_code,
+        reason = "called by public and listed rooms, tasks 12 and 15"
+    )]
+    pub(super) fn unlist_room(&mut self, id: &ListingId) {
+        self.directory.announced.remove(id);
+    }
+
+    /// Solves the work of the draft of `id` beside the runtime, dated now.
+    fn solve_listing(&mut self, id: ListingId) {
+        let number = self.directory.next_solve;
+        self.directory.next_solve += 1;
+        let (now, wall) = (self.now(), self.local.clock.wall());
+        let Some(Announced {
+            role:
+                Role::Owner {
+                    draft,
+                    solving,
+                    started,
+                    ..
+                },
+            ..
+        }) = self.directory.announced.get_mut(&id)
+        else {
+            return;
+        };
+        draft.signed_at = wall;
+        *solving = Some(number);
+        *started = Some(now);
+        let challenge = draft.challenge(akiba_proto::PROTOCOL_VERSION);
+        let inbox = self.inbox.clone();
+        tokio::task::spawn_blocking(move || {
+            let work = pow::solve(&challenge, Effort::Request);
+            let _ = inbox.blocking_send(Inbox::ListingWork(id, number, work));
+        });
+    }
+
+    pub(super) fn on_listing_work(&mut self, id: ListingId, number: u64, work: Work) {
+        let identity = &self.local.profile.identity;
+        let Some(Announced {
+            role:
+                Role::Owner {
+                    draft,
+                    solving,
+                    signed,
+                    ..
+                },
+            beacon,
+        }) = self.directory.announced.get_mut(&id)
+        else {
+            return;
+        };
+        // A later change is being solved: this one is stale.
+        if *solving != Some(number) {
+            return;
+        }
+        *solving = None;
+        let mut listing = draft.clone();
+        listing.work = work;
+        let listing = SignedListing::sign(identity, listing);
+        *signed = Some(listing.clone());
+        // Announced again at once, with the listing.
+        *beacon = None;
+        let wall = self.local.clock.wall();
+        match self.directory.book.offer_listing(listing, wall) {
+            Offer::New => {
+                debug!("own listing signed");
+                self.relay(None, &[id], &[]);
+            }
+            offer => warn!(?offer, "own listing not taken"),
+        }
+        self.send_beacons();
+    }
+
+    /// The beacons due, of every room announced here, while the public
+    /// service is up.
+    fn send_beacons(&mut self) {
+        if !self.public.is_up() {
+            return;
+        }
+        let Some(address) = OnionKey::from_bytes(&self.public.address().to_bytes()) else {
+            return;
+        };
+        let (now, wall, me) = (self.now(), self.local.clock.wall(), self.local.me());
+        let mut sent = Vec::new();
+        let run = &mut self.directory;
+        for (id, announced) in &mut run.announced {
+            if announced
+                .beacon
+                .is_some_and(|last| now < last + PRESENCE_PERIOD)
+            {
+                continue;
+            }
+            let Some(listing) = run.book.listing(id) else {
+                continue;
+            };
+            let listing = &listing.listing;
+            if listing.owner != me && !listing.moderators.contains(&me) {
+                continue;
+            }
+            let present = match listing.kind {
+                // Those present come with public rooms (task 13).
+                ListingKind::Public => Some(0),
+                ListingKind::Listed => None,
+            };
+            let beacon = Beacon {
+                id: *id,
+                by: me,
+                at: wall,
+                address,
+                contact_key: self.public.contact_public().clone(),
+                present,
+            };
+            let beacon = SignedBeacon::sign(&self.local.profile.identity, beacon);
+            announced.beacon = Some(now);
+            if run.book.offer_beacon(beacon, wall) == Offer::New {
+                sent.push((*id, me));
+            }
+        }
+        if !sent.is_empty() {
+            self.relay(None, &[], &sent);
+        }
+    }
+
+    /// Owners sign again a listing grown old, or dropped from this node's
+    /// own directory by newer ones: not more than once per [`RESOLVE_PAUSE`].
+    fn resign_listings(&mut self) {
+        let (now, wall) = (self.now(), self.local.clock.wall());
+        let ms = u64::try_from(RESIGN_AFTER.as_millis()).unwrap_or(u64::MAX);
+        let book = &self.directory.book;
+        let due: Vec<ListingId> = (self.directory.announced.iter())
+            .filter_map(|(id, announced)| match &announced.role {
+                Role::Owner {
+                    solving: None,
+                    started,
+                    signed: Some(signed),
+                    ..
+                } => {
+                    let old = wall.0.saturating_sub(signed.listing.signed_at.0) >= ms;
+                    let paused = started.is_some_and(|at| now < at + RESOLVE_PAUSE);
+                    ((old || book.listing(id).is_none()) && !paused).then_some(*id)
+                }
+                _ => None,
+            })
+            .collect();
+        for id in due {
+            self.solve_listing(id);
+        }
+    }
+
+    // Links.
+
+    /// Whether a directory link that came in is taken: places are kept for
+    /// the links this node calls.
+    pub(super) fn takes_directory_link(&self) -> bool {
+        self.directory.incoming() < Rules::Directory.max_incoming()
+    }
+
+    /// A directory link is open, `peer` the address called if this side
+    /// called: it gets the listings, then the beacons.
+    pub(super) fn directory_opened(&mut self, id: u64, peer: Option<OnionAddress>) {
+        let (now, wall) = (self.now(), self.local.clock.wall());
+        let run = &mut self.directory;
+        let mut link = DirectoryLink::new(peer, now);
+        for listing in run.book.listing_ids() {
+            link.queue_listing(listing);
+        }
+        for (listing, by) in run.book.beacon_keys(wall) {
+            link.queue_beacon(listing, by);
+        }
+        run.links.insert(id, link);
+        debug!(
+            connection = id,
+            called = peer.is_some(),
+            "directory link up"
+        );
+        self.flush_directory(id);
+    }
+
+    /// Whether this side called the link `id`: the side called cuts it when
+    /// silent, this one keeps it alive.
+    pub(super) fn called_directory(&self, id: u64) -> bool {
+        (self.directory.links.get(&id)).is_some_and(|l| l.peer.is_some())
+    }
+
+    /// The link `id` is gone, or let go.
+    pub(super) fn directory_link_over(&mut self, id: u64) {
+        let now = self.now();
+        let Some(link) = self.directory.links.remove(&id) else {
+            return;
+        };
+        if let Some(peer) = link.peer {
+            let call = self.directory.calls.entry(peer).or_default();
+            call.ended = Some(now);
+        }
+    }
+
+    fn cut_directory_link(&mut self, id: u64) {
+        self.connections.remove(&id);
+        self.directory_link_over(id);
+    }
+
+    /// Queues what is new for every link but `from`, and sends what each
+    /// may.
+    fn relay(
+        &mut self,
+        from: Option<u64>,
+        listings: &[ListingId],
+        beacons: &[(ListingId, PublicIdentity)],
+    ) {
+        let ids: Vec<u64> = (self.directory.links.keys())
+            .copied()
+            .filter(|id| Some(*id) != from)
+            .collect();
+        for id in ids {
+            if let Some(link) = self.directory.links.get_mut(&id) {
+                listings.iter().for_each(|l| link.queue_listing(*l));
+                beacons
+                    .iter()
+                    .for_each(|(l, by)| link.queue_beacon(*l, *by));
+            }
+            self.flush_directory(id);
+        }
+    }
+
+    /// Sends on `id` what is queued, within its share of frames.
+    fn flush_directory(&mut self, id: u64) {
+        let now = self.now();
+        loop {
+            let run = &mut self.directory;
+            let Some(link) = run.links.get_mut(&id) else {
+                return;
+            };
+            if link.sent.count(now) >= DIRECTORY_FRAMES {
+                return;
+            }
+            let Some(body) = link.next_body(&run.book) else {
+                return;
+            };
+            link.sent.hit(now, DIRECTORY_FRAMES);
+            link.last_sent = now;
+            if !self.send_public(id, &body) {
+                return self.cut_directory_link(id);
+            }
+        }
+    }
+
+    /// `false` if the connection is lost.
+    fn send_public(&self, id: u64, body: &PublicBody) -> bool {
+        let Some(connection) = self.connections.get(&id) else {
+            return false;
+        };
+        let Stage::PublicLinked(public_link) = &connection.stage else {
+            return false;
+        };
+        match public_link.seal(body) {
+            Ok(frame) => connection.link.send(frame),
+            Err(_) => {
+                debug!("directory body not sent: over its bounds");
+                true
+            }
+        }
+    }
+
+    /// A body of the directory link `id`. Only what is new goes on; a link
+    /// that passes on forged listings or beacons is cut.
+    pub(super) fn on_directory_body(&mut self, id: u64, body: PublicBody) {
+        let wall = self.local.clock.wall();
+        let book = &mut self.directory.book;
+        let (mut listings, mut beacons, mut forged) = (Vec::new(), Vec::new(), false);
+        match body {
+            PublicBody::Listings(received) => {
+                for listing in received {
+                    let key = listing.listing.id;
+                    match book.offer_listing(listing, wall) {
+                        Offer::New => listings.push(key),
+                        Offer::Refused(reason) => forged |= reason.is_forged(),
+                        Offer::Old => {}
+                    }
+                }
+            }
+            PublicBody::Beacons(received) => {
+                for beacon in received {
+                    let key = (beacon.beacon.id, beacon.beacon.by);
+                    match book.offer_beacon(beacon, wall) {
+                        Offer::New => beacons.push(key),
+                        Offer::Refused(reason) => forged |= reason.is_forged(),
+                        Offer::Old => {}
+                    }
+                }
+            }
+            // Answered with addresses from task 11; a link kept alive.
+            PublicBody::PeersWanted | PublicBody::Peers(_) => {}
+            PublicBody::Busy => {
+                let now = self.now();
+                if let Some(peer) = self.directory.links.get(&id).and_then(|l| l.peer) {
+                    let call = self.directory.calls.entry(peer).or_default();
+                    call.not_before = now + DIRECTORY_BUSY;
+                }
+                return self.cut_directory_link(id);
+            }
+            // Not a body of the directory.
+            _ => forged = true,
+        }
+        self.relay(Some(id), &listings, &beacons);
+        if forged {
+            debug!("directory link cut: it passes on what does not hold");
+            self.cut_directory_link(id);
+        }
+    }
+
+    // Each tick.
+
+    pub(super) fn tick_directory(&mut self, now: Duration) {
+        let wall = self.local.clock.wall();
+        self.directory.book.expire(wall);
+        self.resign_listings();
+        self.send_beacons();
+        let ids: Vec<u64> = self.directory.links.keys().copied().collect();
+        for id in ids {
+            let alive = (self.directory.links.get(&id))
+                .is_some_and(|l| l.peer.is_none() || now < l.last_sent + KEEP_ALIVE);
+            if !alive {
+                if let Some(link) = self.directory.links.get_mut(&id) {
+                    link.sent.hit(now, usize::MAX);
+                    link.last_sent = now;
+                }
+                if !self.send_public(id, &PublicBody::PeersWanted) {
+                    self.cut_directory_link(id);
+                    continue;
+                }
+            }
+            self.flush_directory(id);
+        }
+        self.place_directory_calls(now);
+        if self.directory.book.take_changed() {
+            let entries = self.directory.book.entries(wall);
+            self.out.push_back(Event::Directory(entries));
+        }
+    }
+
+    /// Calls the peers the mesh wants, among those whose turn came; lets go
+    /// of the link it rotates out.
+    fn place_directory_calls(&mut self, now: Duration) {
+        if !self.public.is_up() {
+            return;
+        }
+        let me = self.public.address();
+        let run = &mut self.directory;
+        let mut known: HashSet<OnionAddress> = run.book.peers().into_iter().collect();
+        known.extend(run.given.iter().copied());
+        known.remove(&me);
+        run.calls
+            .retain(|peer, call| call.running.is_some() || known.contains(peer));
+        let linked: Vec<LinkInfo> = (run.links.values())
+            .filter_map(|l| {
+                l.peer.map(|peer| LinkInfo {
+                    peer: peer.to_bytes(),
+                    called: true,
+                    since: l.since,
+                })
+            })
+            .collect();
+        let linked_peers: HashSet<[u8; 32]> = linked.iter().map(|l| l.peer).collect();
+        let (mut members, mut ringing, mut callable) = (Vec::new(), Vec::new(), HashMap::new());
+        for peer in &known {
+            let key = peer.to_bytes();
+            if linked_peers.contains(&key) {
+                members.push(key);
+                continue;
+            }
+            let call = run.calls.get(peer);
+            if call.is_some_and(|c| c.running.is_some()) {
+                members.push(key);
+                ringing.push(key);
+                continue;
+            }
+            if call
+                .and_then(DirectoryCall::turn)
+                .is_none_or(|turn| now >= turn)
+            {
+                members.push(key);
+                callable.insert(key, *peer);
+            }
+        }
+        let plan = (run.mesh).plan_with(Rules::Directory, &members, &linked, &ringing, now, || {
+            *crate::random::<32>()
+        });
+        let running = run.calls.values().filter(|c| c.running.is_some()).count();
+        let free = MAX_DIRECTORY_CALLS.saturating_sub(running);
+        let due: Vec<OnionAddress> = (plan.call.iter())
+            .filter_map(|key| callable.get(key).copied())
+            .take(free)
+            .collect();
+        let close = plan.close.and_then(|key| {
+            let mut links = run.links.iter();
+            links
+                .find(|(_, l)| l.peer.is_some_and(|p| p.to_bytes() == key))
+                .map(|(id, _)| *id)
+        });
+        if let Some(id) = close {
+            debug!("directory link let go for another");
+            self.cut_directory_link(id);
+        }
+        for peer in due {
+            self.call_directory(peer);
+        }
+    }
+
+    fn call_directory(&mut self, peer: OnionAddress) {
+        let number = self.new_id();
+        let (transport, inbox) = (self.transport.clone(), self.inbox.clone());
+        let task = Task::spawn(async move {
+            let stream = connect_with_retry(&*transport, &peer, &DIRECTORY_CALL).await;
+            let _ = inbox
+                .send(Inbox::DirectoryCalled(peer, number, stream))
+                .await;
+        });
+        self.directory.calls.entry(peer).or_default().running = Some((number, task));
+    }
+
+    pub(super) fn on_directory_called(
+        &mut self,
+        peer: OnionAddress,
+        number: u64,
+        stream: Result<T::Stream, ConnectError>,
+    ) {
+        let now = self.now();
+        let Some(call) = self.directory.calls.get_mut(&peer) else {
+            return;
+        };
+        if call.running.take_if(|(n, _)| *n == number).is_none() {
+            return;
+        }
+        let stream = match stream {
+            Ok(stream) => stream,
+            Err(e) => {
+                debug!(
+                    reason = connect_error_kind(&e),
+                    "directory peer not reached"
+                );
+                call.failures = call.failures.saturating_add(1);
+                call.ended = Some(now);
+                return;
+            }
+        };
+        call.failures = 0;
+        let Some((public_link, opening)) = PublicLink::call(Purpose::Directory) else {
+            return;
+        };
+        let (id, link) = self.connect_within(stream, None, MAX_PUBLIC_FRAME_BYTES);
+        if !link.send(opening) {
+            return;
+        }
+        self.keep(id, link, None, Stage::PublicLinked(Box::new(public_link)));
+        self.directory_opened(id, Some(peer));
+    }
+
+    // For tests.
+
+    #[cfg(feature = "test-hooks")]
+    pub(super) fn list_room_for_tests(
+        &mut self,
+        kind: ListingKind,
+        name: RoomName,
+        topic: Topic,
+        moderators: Vec<PublicIdentity>,
+    ) {
+        let id = ListingId(*crate::random::<32>());
+        self.list_room(id, kind, name, topic, moderators);
+    }
+
+    #[cfg(feature = "test-hooks")]
+    pub(super) fn call_directory_for_tests(&mut self, peer: OnionAddress) {
+        self.directory.given.insert(peer);
+    }
+}

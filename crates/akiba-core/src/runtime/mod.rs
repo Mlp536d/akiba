@@ -6,6 +6,7 @@
 //! Logs never hold a message, a phrase, a code, an address or who a contact is.
 
 mod contacts;
+mod directory;
 mod phrases;
 mod public;
 mod rooms;
@@ -252,6 +253,7 @@ impl OpenProfile {
             service_retry: Duration::ZERO,
             onion: keys.service,
             public,
+            directory: directory::DirectoryRun::new(Duration::ZERO),
             probe,
             access_stale: false,
             shown: HashSet::new(),
@@ -311,6 +313,10 @@ enum Inbox<S> {
     /// Someone reached the public service.
     PublicCaller(S),
     PublicServiceDown,
+    /// The end of the call to this peer of the directory.
+    DirectoryCalled(OnionAddress, u64, Result<S, ConnectError>),
+    /// The work of a listing of this node, for this draft.
+    ListingWork(akiba_proto::listing::ListingId, u64, akiba_proto::pow::Work),
 }
 
 type Sender<T> = mpsc::Sender<Inbox<<T as Transport>::Stream>>;
@@ -653,6 +659,7 @@ struct Core<T: Transport, C: Clock + Clone> {
     service_retry: Duration,
     onion: OnionIdentity,
     public: public::PublicService,
+    directory: directory::DirectoryRun,
     probe: ClientAuthPublic,
     /// The transport does not have the current keys yet.
     access_stale: bool,
@@ -825,6 +832,15 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
                 self.out
                     .push_back(Event::Bridges(bridges.map(BridgeConfig::kind)));
             }
+            #[cfg(feature = "test-hooks")]
+            Command::ListRoomForTests {
+                kind,
+                name,
+                topic,
+                moderators,
+            } => self.list_room_for_tests(kind, name, topic, moderators),
+            #[cfg(feature = "test-hooks")]
+            Command::CallDirectoryForTests(peer) => self.call_directory_for_tests(peer),
             // Handled by `run`.
             Command::Quit => {}
         }
@@ -848,6 +864,10 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
             }
             Inbox::PublicCaller(stream) => self.on_public_caller(stream),
             Inbox::PublicServiceDown => self.on_public_service_down(),
+            Inbox::DirectoryCalled(peer, call, stream) => {
+                self.on_directory_called(peer, call, stream);
+            }
+            Inbox::ListingWork(id, number, work) => self.on_listing_work(id, number, work),
         }
     }
 
@@ -861,6 +881,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
             self.relaunch(now);
         }
         self.tick_public(now);
+        self.tick_directory(now);
         let late: Vec<u64> = self
             .connections
             .iter()
@@ -1081,10 +1102,8 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
             return;
         };
         match connection.stage {
-            Stage::Incoming(_)
-            | Stage::Session(_)
-            | Stage::PublicIncoming(_)
-            | Stage::PublicLinked(_) => {}
+            Stage::Incoming(_) | Stage::Session(_) | Stage::PublicIncoming(_) => {}
+            Stage::PublicLinked(_) => self.directory_link_over(id),
             Stage::Outgoing(_, contact) => self.call_ended(contact),
             Stage::Exchange(exchange) => {
                 let silent = exchange.silent_caller_of();

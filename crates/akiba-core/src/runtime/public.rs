@@ -11,8 +11,8 @@ use std::time::Duration;
 
 use akiba_messages::clock::Clock;
 use akiba_mls::hpke::SessionKey;
-use akiba_proto::public::{MAX_PUBLIC_FRAME_BYTES, PublicBody, XWingPublic};
-use akiba_tor::{OnionIdentity, OnionService, Transport};
+use akiba_proto::public::{MAX_PUBLIC_FRAME_BYTES, PublicBody, Purpose, XWingPublic};
+use akiba_tor::{OnionAddress, OnionIdentity, OnionService, Transport};
 use tracing::{debug, info, warn};
 
 use super::{AUTH_TIMEOUT, Core, Inbox, SERVICE_RETRY, Stage};
@@ -36,10 +36,6 @@ pub(super) struct PublicService {
     running: Option<Task>,
     retry: Duration,
     /// The contact key of the session (decision 23), wiped on drop.
-    #[expect(
-        dead_code,
-        reason = "published with beacons and attendances, from task 10"
-    )]
     contact: (SessionKey, XWingPublic),
 }
 
@@ -52,6 +48,21 @@ impl PublicService {
             retry: Duration::ZERO,
             contact: SessionKey::generate()?,
         })
+    }
+
+    /// The address of the service, for the session.
+    pub(super) fn address(&self) -> OnionAddress {
+        self.identity.address()
+    }
+
+    /// Whether the service takes callers now.
+    pub(super) fn is_up(&self) -> bool {
+        self.running.is_some()
+    }
+
+    /// The public half of the session's contact key, given in beacons.
+    pub(super) fn contact_public(&self) -> &XWingPublic {
+        &self.contact.1
     }
 }
 
@@ -155,7 +166,8 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
 
     fn public_linked(&mut self, id: u64, link: Link, public_link: PublicLink) {
         let (count, _) = self.count(|s| matches!(s, Stage::PublicLinked(_)));
-        if count >= MAX_PUBLIC_LINKS {
+        let directory = public_link.purpose() == Purpose::Directory;
+        if count >= MAX_PUBLIC_LINKS || (directory && !self.takes_directory_link()) {
             debug!("public link refused: all links taken");
             if let Ok(frame) = public_link.seal(&PublicBody::Busy) {
                 link.send(frame);
@@ -165,6 +177,9 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         debug!(connection = id, link = ?public_link, "public link up");
         let idle = Some(self.now() + PUBLIC_IDLE);
         self.keep(id, link, idle, Stage::PublicLinked(Box::new(public_link)));
+        if directory {
+            self.directory_opened(id, None);
+        }
     }
 
     pub(super) fn on_public_frame(
@@ -175,22 +190,32 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         frame: Option<Vec<u8>>,
     ) {
         let Some(frame) = frame else {
-            return;
+            return self.directory_link_over(id);
         };
         match public_link.open(self.now(), &frame) {
             Ok(body) => {
-                let idle = Some(self.now() + PUBLIC_IDLE);
+                // The side that called a directory peer keeps its link alive
+                // itself: only the side called cuts one that is silent.
+                let called = self.called_directory(id);
+                let idle = (!called).then(|| self.now() + PUBLIC_IDLE);
+                let purpose = public_link.purpose();
                 self.keep(id, link, idle, Stage::PublicLinked(public_link));
-                self.on_public_body(id, body);
+                self.on_public_body(id, purpose, body);
             }
-            Err(reason) => debug!(?reason, "public link cut"),
+            Err(reason) => {
+                debug!(?reason, "public link cut");
+                self.directory_link_over(id);
+            }
         }
     }
 
     /// A body of the open public link `id`, bounded, read and within the
-    /// link's limits. Nothing takes it yet: the directory (task 10), the public
-    /// rooms (task 13) and the requests (task 15) do.
-    fn on_public_body(&mut self, id: u64, body: PublicBody) {
-        let _ = (id, body);
+    /// link's limits. The public rooms (task 13) and the requests (task 15)
+    /// take theirs later.
+    fn on_public_body(&mut self, id: u64, purpose: Purpose, body: PublicBody) {
+        match purpose {
+            Purpose::Directory => self.on_directory_body(id, body),
+            Purpose::Room(_) | Purpose::Request => {}
+        }
     }
 }

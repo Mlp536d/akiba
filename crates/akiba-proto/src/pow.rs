@@ -49,7 +49,7 @@ impl Effort {
     pub fn value(self) -> u32 {
         match self {
             Effort::Message => MESSAGE_EFFORT,
-            Effort::Request => REQUEST_EFFORT,
+            Effort::Request => request_effort(),
             Effort::Profile => profile_effort(),
         }
     }
@@ -60,13 +60,29 @@ fn profile_effort() -> u32 {
     PROFILE_EFFORT
 }
 
+#[cfg(not(feature = "test-hooks"))]
+fn request_effort() -> u32 {
+    REQUEST_EFFORT
+}
+
 #[cfg(feature = "test-hooks")]
 static TEST_PROFILE_EFFORT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+#[cfg(feature = "test-hooks")]
+static TEST_REQUEST_EFFORT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 #[cfg(feature = "test-hooks")]
 fn profile_effort() -> u32 {
     match TEST_PROFILE_EFFORT.load(std::sync::atomic::Ordering::Relaxed) {
         0 => PROFILE_EFFORT,
+        effort => effort,
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+fn request_effort() -> u32 {
+    match TEST_REQUEST_EFFORT.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => REQUEST_EFFORT,
         effort => effort,
     }
 }
@@ -79,6 +95,15 @@ fn profile_effort() -> u32 {
 #[cfg(feature = "test-hooks")]
 pub fn fast_profile_work_for_tests() {
     TEST_PROFILE_EFFORT.store(4, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// For tests: the work of requests and directory entries at a tiny effort, in
+/// the whole process, for [`solve`] and [`verify`] alike: a directory of 2 000
+/// entries is filled in seconds. Only with the `test-hooks` feature, never in
+/// a build of the app. Call it before any test solves or checks such a work.
+#[cfg(feature = "test-hooks")]
+pub fn fast_request_work_for_tests() {
+    TEST_REQUEST_EFFORT.store(4, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// A proof of work: the nonce and the Equi-X solution in its 16-byte form.

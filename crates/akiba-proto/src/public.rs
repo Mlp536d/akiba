@@ -9,9 +9,10 @@
 //! a signed proof from each (see `akiba_core::public_link`). After that, one
 //! [`PublicBody`] per frame, never larger than [`MAX_PUBLIC_FRAME_BYTES`].
 //!
-//! Decoding is strict and bounded. Listings, beacons, public messages and
-//! operations, attendances and requests are bounded bytes here, typed and
-//! checked by their readers (tasks 10 to 15).
+//! Decoding is strict and bounded. Listings and beacons are typed (see
+//! [`crate::listing`]); public messages and operations, attendances and
+//! requests are bounded bytes here, typed and checked by their readers (tasks
+//! 12 to 15).
 
 use std::fmt;
 
@@ -21,7 +22,7 @@ use serde::ser::SerializeTuple;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::identity::PublicIdentity;
-use crate::listing::{Beacon, Listing, ListingId};
+use crate::listing::{ListingId, SignedBeacon, SignedListing};
 use crate::message::MessageKey;
 use crate::presence::SignedPresence;
 use crate::room_link::{Bucket, KeyEntry, MAX_BATCH, MAX_BUCKETS, MAX_KEYS, RoomDigest};
@@ -203,8 +204,8 @@ pub struct PublicHello {
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PublicBody {
-    Listings(Vec<Listing>),
-    Beacons(Vec<Beacon>),
+    Listings(Vec<SignedListing>),
+    Beacons(Vec<SignedBeacon>),
     PeersWanted,
     Peers(Vec<OnionKey>),
     /// A message of a public room, and its key: a participant that has it
@@ -262,8 +263,8 @@ impl PublicBody {
     fn is_bounded(&self) -> bool {
         let batch = |n: usize| n <= MAX_PUBLIC_BATCH;
         match self {
-            PublicBody::Listings(l) => batch(l.len()) && l.iter().all(Listing::is_bounded),
-            PublicBody::Beacons(b) => batch(b.len()) && b.iter().all(Beacon::is_bounded),
+            PublicBody::Listings(l) => batch(l.len()) && l.iter().all(SignedListing::is_bounded),
+            PublicBody::Beacons(b) => batch(b.len()) && b.iter().all(SignedBeacon::is_bounded),
             PublicBody::Peers(p) => p.len() <= MAX_PEERS,
             PublicBody::Live { msg, .. } => msg.is_bounded(),
             PublicBody::Attendance(a) => a.is_bounded(),
@@ -350,8 +351,11 @@ mod tests {
 
     use super::*;
     use crate::identity::Identity;
-    use crate::listing::{MAX_BEACON_BYTES, MAX_LISTING_BYTES};
+    use crate::identity::Nick;
+    use crate::listing::{Beacon, Listing, ListingKind};
     use crate::message::{MessageId, RoomId, Timestamp};
+    use crate::pow::Work;
+    use crate::room::{RoomName, Topic};
     use crate::room_link::{BucketSum, Held};
 
     fn identity(n: u8) -> Identity {
@@ -370,11 +374,44 @@ mod tests {
         OnionKey::from_bytes(&identity(n).public().to_bytes()).unwrap()
     }
 
+    /// Signed, its work not solved: decoding does not check it.
+    fn listing(n: u8) -> SignedListing {
+        let owner = identity(n);
+        SignedListing::sign(
+            &owner,
+            Listing {
+                id: ListingId([n; 32]),
+                kind: ListingKind::Listed,
+                name: RoomName::parse("tea").unwrap(),
+                topic: Topic::default(),
+                owner: owner.public(),
+                owner_nick: Nick::parse("kenji").unwrap(),
+                moderators: vec![identity(n + 1).public()],
+                signed_at: Timestamp(9),
+                work: Work::from_bytes(&[n; 24]),
+            },
+        )
+    }
+
+    fn beacon(n: u8) -> SignedBeacon {
+        SignedBeacon::sign(
+            &identity(n),
+            Beacon {
+                id: ListingId([n; 32]),
+                by: identity(n).public(),
+                at: Timestamp(10),
+                address: onion(n),
+                contact_key: XWingPublic([n; XWING_PUBLIC_LEN]),
+                present: Some(2),
+            },
+        )
+    }
+
     fn every_body() -> Vec<PublicBody> {
         let presence = SignedPresence::sign(&identity(1), RoomId([4; 32]), Timestamp(9));
         vec![
-            PublicBody::Listings(vec![Listing(vec![1; 300]), Listing(vec![2; 40])]),
-            PublicBody::Beacons(vec![Beacon(vec![3; MAX_BEACON_BYTES])]),
+            PublicBody::Listings(vec![listing(1), listing(2)]),
+            PublicBody::Beacons(vec![beacon(3)]),
             PublicBody::PeersWanted,
             PublicBody::Peers((1..=MAX_PEERS as u8).map(onion).collect()),
             PublicBody::Live {
@@ -444,8 +481,8 @@ mod tests {
                 key: key(1),
                 msg: PublicMessage(vec![0; MAX_PUBLIC_MESSAGE_BYTES + 1]),
             },
-            PublicBody::Listings(vec![Listing(vec![0; MAX_LISTING_BYTES + 1])]),
-            PublicBody::Beacons(vec![Beacon(Vec::new()); MAX_PUBLIC_BATCH + 1]),
+            // Beacons are bounded by the frame first: 12 at most fit in one.
+            PublicBody::Listings(vec![listing(1); MAX_PUBLIC_BATCH + 1]),
             PublicBody::Ops(vec![SignedPublicOp(vec![0; MAX_PUBLIC_OP_BYTES + 1])]),
             PublicBody::Attendance(SignedAttendance(vec![0; MAX_ATTENDANCE_BYTES + 1])),
             PublicBody::ItemsWanted(vec![key(1); MAX_BATCH + 1]),

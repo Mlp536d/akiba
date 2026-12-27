@@ -86,3 +86,10 @@ path = "fuzz_targets/public_body.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "listing"
+path = "fuzz_targets/listing.rs"
+test = false
+doc = false
+bench = false
