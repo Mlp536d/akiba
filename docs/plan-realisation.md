@@ -121,6 +121,12 @@ Le reste est noté dans la [feuille de route](superpowers/plans/2026-12-18-akiba
 - [ ] Empreintes SHA-256 des binaires transmises à la main (plus d'annonce de version signée ni de clé du owner du lobby, ADR 0017)
 - [ ] Revue de sécurité externe avant toute ouverture à des inconnus
 
+## Phase 10 - Version en ligne de commande (ADR 0018)
+
+- [ ] Binaire `akiba-cli` au-dessus d'`akiba-core`, interface plein écran (TUI), commandes IRC de la conception (section 5.11)
+- [ ] Logo de lancement `assets/cli/banner.txt` (figlet « Rectangles ») dans l'ambre de l'application, sans couleur hors terminal ou avec `NO_COLOR`
+- [ ] Texte reçu nettoyé des caractères de contrôle et séquences d'échappement avant affichage, fuzzé ; phrase de passe saisie sans écho
+
 ## Méthode (relais superpowers)
 
 1. **superpowers:brainstorming** : fait.

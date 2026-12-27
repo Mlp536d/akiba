@@ -31,13 +31,26 @@ export component AboutWindow inherits AkibaWindow {
         VerticalLayout {
             padding: 16px;
             spacing: 10px;
-            Text {
-                text: "Akiba";
-                font-family: Theme.title-font;
-                font-size: 36px;
-                color: Theme.amber;
+            HorizontalLayout {
+                alignment: start;
+                spacing: 8px;
+                Image {
+                    source: Theme.logo;
+                    width: 36px;
+                    height: 36px;
+                    colorize: Theme.amber;
+                    image-rendering: pixelated;
+                    accessible-role: none;
+                }
+                Text {
+                    text: "Akiba";
+                    font-family: Theme.title-font;
+                    font-size: 36px;
+                    color: Theme.amber;
+                }
             }
             Credit { text: "Title font: BM Biscuit, by BitmapMania / cooz."; }
+            Credit { text: "Logo: the \"A\" of the Blocks font, by fly half boy (FontStruct), CC BY-SA 3.0 (creativecommons.org/licenses/by-sa/3.0)."; }
             Credit { text: "Text font: JetBrains Mono, copyright 2020 The JetBrains Mono Project Authors, SIL Open Font License 1.1 (openfontlicense.org)."; }
             Credit { text: "Contact phrases: EFF's Long Wordlist, by Joseph Bonneau, Electronic Frontier Foundation, CC BY 4.0 (creativecommons.org/licenses/by/4.0)."; }
             Rectangle {

@@ -18,6 +18,7 @@ La conception couvre plusieurs sous-systèmes indépendants (Tor, crypto de grou
 | 7 - Capacité | 7 | Mesure de la machine, estimation | 4 | À rédiger |
 | 8 - Interface | 8 | Finitions Slint : adaptatif, accessibilité, About | 0 (Slint), 2 à 7 | À rédiger |
 | 9 - Livraison | 9 | Binaires, notice, empreintes SHA-256 transmises à la main (plus d'annonce de version signée, ADR 0017) | 8 | À rédiger |
+| 10 - CLI | 10 | Binaire `akiba-cli` plein écran (TUI), logo de lancement ASCII dans l'ambre de l'app, nettoyage du texte reçu ([ADR 0018](../../decisions/0018-version-ligne-de-commande.md)) | 8 | À rédiger, à lancer à la fin du développement |
 
 ## Règles d'enchaînement
 
