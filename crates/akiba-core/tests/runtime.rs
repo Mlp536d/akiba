@@ -1409,6 +1409,12 @@ async fn a_contact_that_lost_the_session_can_open_another() {
     let mut again = call(&transport, &noor, &seen.contact).await;
     let answer = next_frame(&mut again).await.body;
     assert!(matches!(answer, SessionBody::Sync { .. }));
+    // kenji, without a neighbour in the directory, gave the addresses it
+    // knows as the session opened (plan 5, task 11).
+    assert!(matches!(
+        next_frame(&mut first).await.body,
+        SessionBody::Mls(_)
+    ));
     // Silent for 61 s, the first one was asked for a pong.
     assert_eq!(next_frame(&mut first).await.body, SessionBody::Ping);
     assert_eq!(next_frame(&mut first).await.body, SessionBody::Close);
@@ -1560,8 +1566,9 @@ async fn a_message_deleted_before_it_left_is_not_sent() {
         let body = decode_frame(&frame).unwrap().body;
         sealed += usize::from(matches!(body, SessionBody::Mls(_)));
     }
-    // The deletion alone.
-    assert_eq!(sealed, 1);
+    // The deletion alone, besides the addresses of the directory kenji gives
+    // as the session opens, without a neighbour there (plan 5, task 11).
+    assert_eq!(sealed, 2);
 }
 
 // Remarks of the security review.

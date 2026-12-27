@@ -1,6 +1,7 @@
 //! Calls to the contacts, their sessions, messages, contacts, erase and delete.
 
 use super::*;
+use crate::directory::peers::LobbyStep;
 
 impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
     // Calls to the contacts.
@@ -177,6 +178,8 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
                 }
                 self.carry_out(&contact, out);
                 self.resume_invites(contact);
+                // A node short of the directory asks its contacts into it.
+                self.offer_lobby_peers(contact, LobbyStep::Opened);
             }
             Err(e) => {
                 send_close(&link);
@@ -242,6 +245,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
                 }
                 SessionOut::GroupRecreated => info!("conversation keys recreated"),
                 SessionOut::Room(payload) => self.on_room_payload(*contact, payload),
+                SessionOut::LobbyPeers(peers) => self.on_lobby_peers(*contact, peers),
                 SessionOut::Close(reason) => {
                     info!(?reason, "session closed");
                     over = true;

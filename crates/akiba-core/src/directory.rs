@@ -21,6 +21,8 @@ use akiba_proto::message::Timestamp;
 use akiba_proto::presence::PRESENCE_TIMEOUT;
 use akiba_tor::OnionAddress;
 
+pub mod peers;
+
 /// A listing is kept this long after its owner signed it.
 pub const LISTING_TTL: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// Listings of one owner at most: the most recent ones.
@@ -397,6 +399,19 @@ impl Directory {
         (addresses.iter())
             .filter_map(|bytes| OnionAddress::from_bytes(bytes).ok())
             .collect()
+    }
+
+    /// The public addresses of the beacons held, each with the listing whose
+    /// beacon gave it.
+    pub fn peer_sources(&self) -> Vec<(OnionAddress, ListingId)> {
+        let held = self.entries.iter();
+        held.flat_map(|(id, held)| {
+            let addresses = held.announcers.values();
+            addresses
+                .filter_map(|b| OnionAddress::from_bytes(&b.beacon.address.to_bytes()).ok())
+                .map(|address| (address, *id))
+        })
+        .collect()
     }
 
     pub fn listing(&self, id: &ListingId) -> Option<&SignedListing> {

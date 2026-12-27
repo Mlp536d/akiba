@@ -5,13 +5,15 @@
 //! - This node calls [`DIRECTORY_NEIGHBOURS`](crate::mesh::DIRECTORY_NEIGHBOURS)
 //!   peers, in the order and with the rotation of the private rooms' mesh,
 //!   and takes as many links that come in: 12 at most in all. It learns
-//!   peers from the addresses of the beacons it holds.
+//!   peers from the addresses of the beacons it holds, from `Peers` answers,
+//!   from its contacts and from the person ([`peers`]).
 //! - A link that opens gets, from each side, its listings then its beacons.
 //!   Whatever is new afterwards goes to every other link. Each link sends at
 //!   most [`DIRECTORY_FRAMES`] frames per period, two thirds of what the other
 //!   side takes, so that a node never gets its own link cut.
-//! - The side that called sends [`PublicBody::PeersWanted`] when nothing left
-//!   for [`KEEP_ALIVE`]: the side called cuts a link silent for 3 min.
+//! - The side that called sends [`PublicBody::PeersWanted`] when the link
+//!   opens, then when nothing left for [`KEEP_ALIVE`]: the side called cuts a
+//!   link silent for 3 min, and answers with [`PublicBody::Peers`].
 //! - The owner of a listed room signs its listing at each session and each
 //!   change, its work solved beside the runtime; the owner and the moderators
 //!   send a beacon every minute while the public service is up.
@@ -30,6 +32,7 @@ use akiba_proto::public::{
 use akiba_proto::room::{RoomName, Topic};
 
 use super::*;
+use crate::directory::peers::{Candidates, Pooled, Source, choose};
 use crate::directory::{Directory, Offer};
 use crate::mesh::{LinkInfo, Neighbours, ROTATE_PERIOD, Rules};
 use crate::public_link::PUBLIC_FRAME_LIMIT;
@@ -64,6 +67,11 @@ const DIRECTORY_CALL: RetryPolicy = RetryPolicy {
 const RESIGN_AFTER: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// Between two works of one listing: 3 s of work each.
 const RESOLVE_PAUSE: Duration = Duration::from_secs(10 * 60);
+/// Calls failed in a row past which a candidate is forgotten: an address
+/// renewed with its session answers no more.
+const FORGET_AFTER: u32 = 3;
+
+mod peers;
 
 /// What this node does for a room of the directory.
 // Kept unboxed: one per room announced, a few at most.
@@ -119,6 +127,11 @@ struct DirectoryLink {
     listings: VecDeque<ListingId>,
     beacons: VecDeque<(ListingId, PublicIdentity)>,
     queued: HashSet<(ListingId, Option<PublicIdentity>)>,
+    /// This side sent `PeersWanted` and no `Peers` came since: only then is
+    /// an answer taken.
+    asked: bool,
+    /// The last `PeersWanted` of the other side taken: one per minute.
+    asked_at: Option<Duration>,
 }
 
 impl DirectoryLink {
@@ -131,6 +144,8 @@ impl DirectoryLink {
             listings: VecDeque::new(),
             beacons: VecDeque::new(),
             queued: HashSet::new(),
+            asked: false,
+            asked_at: None,
         }
     }
 
@@ -194,8 +209,10 @@ impl DirectoryLink {
 pub(super) struct DirectoryRun {
     book: Directory,
     announced: HashMap<ListingId, Announced>,
-    /// Peers given to call, besides those the beacons give.
-    given: HashSet<OnionAddress>,
+    /// Peers learnt, besides those the beacons give.
+    candidates: Candidates,
+    /// The address the person pasted last, until it answers or fails.
+    pasted: Option<OnionAddress>,
     calls: HashMap<OnionAddress, DirectoryCall>,
     /// By connection.
     links: HashMap<u64, DirectoryLink>,
@@ -211,7 +228,8 @@ impl DirectoryRun {
         DirectoryRun {
             book: Directory::new(),
             announced: HashMap::new(),
-            given: HashSet::new(),
+            candidates: Candidates::new(),
+            pasted: None,
             calls: HashMap::new(),
             links: HashMap::new(),
             mesh: Neighbours::new(*crate::random::<32>(), now),
@@ -222,6 +240,19 @@ impl DirectoryRun {
 
     fn incoming(&self) -> usize {
         self.links.values().filter(|l| l.peer.is_none()).count()
+    }
+
+    /// The addresses of the links this node called: its neighbours.
+    fn neighbours(&self) -> Vec<OnionAddress> {
+        self.links.values().filter_map(|l| l.peer).collect()
+    }
+
+    /// Linked or called now: never forgotten for another.
+    fn busy(&self) -> HashSet<OnionAddress> {
+        let mut busy: HashSet<OnionAddress> = self.neighbours().into_iter().collect();
+        let calls = self.calls.iter().filter(|(_, c)| c.running.is_some());
+        busy.extend(calls.map(|(peer, _)| *peer));
+        busy
     }
 }
 
@@ -507,6 +538,16 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
             called = peer.is_some(),
             "directory link up"
         );
+        if let Some(peer) = peer {
+            run.candidates.answered(peer);
+            if run.pasted == Some(peer) {
+                run.pasted = None;
+            }
+            // What the other side knows, at once: then at each keep-alive.
+            if !self.ask_peers(id) {
+                return self.cut_directory_link(id);
+            }
+        }
         self.flush_directory(id);
     }
 
@@ -628,8 +669,9 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
                     }
                 }
             }
-            // Answered with addresses from task 11; a link kept alive.
-            PublicBody::PeersWanted | PublicBody::Peers(_) => {}
+            // Also what keeps the link alive.
+            PublicBody::PeersWanted => return self.answer_peers(id),
+            PublicBody::Peers(peers) => return self.take_peers(id, peers),
             PublicBody::Busy => {
                 let now = self.now();
                 if let Some(peer) = self.directory.links.get(&id).and_then(|l| l.peer) {
@@ -659,15 +701,9 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         for id in ids {
             let alive = (self.directory.links.get(&id))
                 .is_some_and(|l| l.peer.is_none() || now < l.last_sent + KEEP_ALIVE);
-            if !alive {
-                if let Some(link) = self.directory.links.get_mut(&id) {
-                    link.sent.hit(now, usize::MAX);
-                    link.last_sent = now;
-                }
-                if !self.send_public(id, &PublicBody::PeersWanted) {
-                    self.cut_directory_link(id);
-                    continue;
-                }
+            if !alive && !self.ask_peers(id) {
+                self.cut_directory_link(id);
+                continue;
             }
             self.flush_directory(id);
         }
@@ -679,18 +715,29 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
     }
 
     /// Calls the peers the mesh wants, among those whose turn came; lets go
-    /// of the link it rotates out.
+    /// of the link it rotates out. Which peers the mesh may take is chosen
+    /// first ([`choose`]): those that answered before the others, and not
+    /// more than two from one listing or one answer alone.
     fn place_directory_calls(&mut self, now: Duration) {
         if !self.public.is_up() {
             return;
         }
         let me = self.public.address();
         let run = &mut self.directory;
-        let mut known: HashSet<OnionAddress> = run.book.peers().into_iter().collect();
-        known.extend(run.given.iter().copied());
-        known.remove(&me);
+        let mut pool: HashMap<OnionAddress, Pooled> = (run.candidates.iter())
+            .map(|p| (p.peer, p.clone()))
+            .collect();
+        for (peer, listing) in run.book.peer_sources() {
+            let pooled = pool.entry(peer).or_insert_with(|| Pooled::new(peer));
+            pooled.add(Source::Listing(listing));
+        }
+        // Linked or called, they count whatever the candidates keep.
+        for peer in run.busy() {
+            pool.entry(peer).or_insert_with(|| Pooled::new(peer));
+        }
+        pool.remove(&me);
         run.calls
-            .retain(|peer, call| call.running.is_some() || known.contains(peer));
+            .retain(|peer, call| call.running.is_some() || pool.contains_key(peer));
         let linked: Vec<LinkInfo> = (run.links.values())
             .filter_map(|l| {
                 l.peer.map(|peer| LinkInfo {
@@ -701,16 +748,16 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
             })
             .collect();
         let linked_peers: HashSet<[u8; 32]> = linked.iter().map(|l| l.peer).collect();
-        let (mut members, mut ringing, mut callable) = (Vec::new(), Vec::new(), HashMap::new());
-        for peer in &known {
-            let key = peer.to_bytes();
+        let (mut targeted, mut ringing, mut callable) = (Vec::new(), Vec::new(), Vec::new());
+        for pooled in pool.values() {
+            let key = pooled.peer.to_bytes();
             if linked_peers.contains(&key) {
-                members.push(key);
+                targeted.push(pooled);
                 continue;
             }
-            let call = run.calls.get(peer);
+            let call = run.calls.get(&pooled.peer);
             if call.is_some_and(|c| c.running.is_some()) {
-                members.push(key);
+                targeted.push(pooled);
                 ringing.push(key);
                 continue;
             }
@@ -718,10 +765,19 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
                 .and_then(DirectoryCall::turn)
                 .is_none_or(|turn| now >= turn)
             {
-                members.push(key);
-                callable.insert(key, *peer);
+                callable.push(pooled);
             }
         }
+        // Short of the aim, as many as it lacks; at it, one more for the
+        // rotation to take.
+        let want = (Rules::Directory.neighbours())
+            .saturating_sub(targeted.len())
+            .max(1);
+        let chosen = choose(&targeted, &callable, want, |key| run.mesh.rank(key));
+        let mut members: Vec<[u8; 32]> = targeted.iter().map(|p| p.peer.to_bytes()).collect();
+        members.extend(chosen.iter().map(OnionAddress::to_bytes));
+        let callable: HashMap<[u8; 32], OnionAddress> =
+            chosen.iter().map(|p| (p.to_bytes(), *p)).collect();
         let plan = (run.mesh).plan_with(Rules::Directory, &members, &linked, &ringing, now, || {
             *crate::random::<32>()
         });
@@ -780,7 +836,8 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
                 );
                 call.failures = call.failures.saturating_add(1);
                 call.ended = Some(now);
-                return;
+                let failures = call.failures;
+                return self.directory_call_failed(peer, failures);
             }
         };
         call.failures = 0;
@@ -807,10 +864,5 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
     ) {
         let salt = *crate::random::<32>();
         self.list_room(salt, kind, name, topic, moderators);
-    }
-
-    #[cfg(feature = "test-hooks")]
-    pub(super) fn call_directory_for_tests(&mut self, peer: OnionAddress) {
-        self.directory.given.insert(peer);
     }
 }

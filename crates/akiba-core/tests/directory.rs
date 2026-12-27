@@ -2,13 +2,21 @@
 //! over the in-memory network. Tokio's clock is paused.
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use akiba_core::directory::peers::{
+    Candidates, LobbyStep, MAX_CANDIDATES, MAX_PER_SOURCE, Pooled, Source, addresses, choose,
+    lobby_peers_due,
+};
 use akiba_core::directory::{
     BEACON_INTERVAL, Directory, Entry, LISTING_TTL, MAX_ANNOUNCERS, MAX_ENTRIES, MAX_PER_OWNER,
     Offer, Reason,
 };
-use akiba_core::events::{Command, Event};
+use akiba_core::events::{
+    Command, Event, ExchangeOutcome, NO_ONE_ANSWERED, PastedAddress, PhraseText, UserError,
+};
 use akiba_core::framing::read_frame;
 use akiba_core::runtime::{Runtime, RuntimeHandle};
 use akiba_messages::clock::Clock;
@@ -17,12 +25,15 @@ use akiba_proto::listing::{Beacon, Listing, ListingId, ListingKind, SignedBeacon
 use akiba_proto::message::Timestamp;
 use akiba_proto::pow::{Work, fast_request_work_for_tests};
 use akiba_proto::presence::PRESENCE_TIMEOUT;
-use akiba_proto::public::{OnionKey, PublicBody, Purpose, XWING_PUBLIC_LEN, XWingPublic};
+use akiba_proto::public::{
+    MAX_PEERS, OnionKey, PublicBody, Purpose, XWING_PUBLIC_LEN, XWingPublic,
+};
 use akiba_proto::room::{RoomName, Topic};
+use akiba_proto::session::MAX_LOBBY_PEERS;
 use akiba_store::kdf::KdfParams;
 use akiba_store::profile::Profile;
 use akiba_tor::mem::{MemNetwork, MemTransport};
-use akiba_tor::{IsolationToken, OnionAddress, Transport};
+use akiba_tor::{IsolationToken, OnionAddress, OnionIdentity, OnionService, Transport};
 use tempfile::TempDir;
 use tokio::time::{Instant, timeout};
 
@@ -666,6 +677,38 @@ impl Node {
         }
     }
 
+    /// Paused time goes on until `pick` takes an event, or `limit` has passed;
+    /// the directory told meanwhile is kept.
+    async fn wait_for<R>(
+        &mut self,
+        limit: Duration,
+        mut pick: impl FnMut(&Event) -> Option<R>,
+    ) -> Option<R> {
+        let end = Instant::now() + limit;
+        loop {
+            let left = end.saturating_duration_since(Instant::now());
+            let event = match timeout(left, self.handle.events.recv()).await {
+                Ok(Some(event)) => event,
+                _ => return None,
+            };
+            if let Event::Directory(entries) = &event {
+                self.directory = entries.clone();
+            }
+            if let Some(picked) = pick(&event) {
+                return Some(picked);
+            }
+        }
+    }
+
+    /// The next error told, within a few seconds.
+    async fn error(&mut self) -> Option<UserError> {
+        let pick = |e: &Event| match e {
+            Event::Error(error) => Some(error.clone()),
+            _ => None,
+        };
+        self.wait_for(s(5), pick).await
+    }
+
     fn sees_online(&self, name: &str) -> bool {
         (self.directory.iter()).any(|e| e.listing.name.as_str() == name && e.online)
     }
@@ -698,6 +741,10 @@ async fn wait_all(nodes: &mut [Node], limit: Duration, done: impl Fn(&Node) -> b
     false
 }
 
+fn paste(text: impl Into<String>) -> Command {
+    Command::PasteLobbyAddress(PastedAddress::from(text.into()))
+}
+
 fn tea_room() -> Command {
     Command::ListRoomForTests {
         kind: ListingKind::Public,
@@ -718,9 +765,7 @@ async fn a_listing_reaches_every_node_of_a_twelve_node_directory() {
     // A line: each knows only the one before it, kenji at its head.
     for i in 1..nodes.len() {
         let before = nodes[i - 1].public;
-        nodes[i]
-            .command(Command::CallDirectoryForTests(before))
-            .await;
+        nodes[i].command(paste(before.to_string())).await;
     }
     nodes[0].command(tea_room()).await;
     assert!(
@@ -1044,4 +1089,449 @@ async fn callers_that_keep_their_links_alive_do_not_hold_kenji_for_good() {
         assert!(!is_cut(stream).await);
     }
     kenji.quit().await;
+}
+
+// First access to the directory, and peers (task 11).
+
+/// `issuer` gives a phrase, `joiner` types it, both confirm: contacts.
+async fn befriend(issuer: &mut Node, joiner: &mut Node) {
+    issuer.command(Command::CreatePhrase { room: None }).await;
+    let phrase = issuer
+        .wait_for(s(60), |e| match e {
+            Event::PhraseCreated { phrase, .. } => {
+                Some(PhraseText::from(phrase.as_str().to_owned()))
+            }
+            _ => None,
+        })
+        .await
+        .expect("no phrase");
+    joiner.command(Command::JoinWithPhrase(phrase)).await;
+    let code = |e: &Event| match e {
+        Event::ExchangeCode { id, .. } => Some(*id),
+        _ => None,
+    };
+    let issuer_id = issuer.wait_for(s(60), code).await.expect("no code");
+    let joiner_id = joiner.wait_for(s(60), code).await.expect("no code");
+    issuer.command(Command::ConfirmCode(issuer_id)).await;
+    joiner.command(Command::ConfirmCode(joiner_id)).await;
+    let added = |e: &Event| {
+        matches!(
+            e,
+            Event::ExchangeEnded {
+                outcome: ExchangeOutcome::Added(_),
+                ..
+            }
+        )
+        .then_some(())
+    };
+    issuer.wait_for(s(60), added).await.expect("not added");
+    joiner.wait_for(s(60), added).await.expect("not added");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_newcomer_with_a_contact_gets_the_list() {
+    let net = MemNetwork::new();
+    let clock = TokioClock(Instant::now());
+    let kenji = Node::start(net.transport(), "kenji", clock.clone()).await;
+    let lina = Node::start(net.transport(), "lina", clock.clone()).await;
+    let yuki = Node::start(net.transport(), "yuki", clock).await;
+    kenji.command(tea_room()).await;
+    lina.command(paste(kenji.public.to_string())).await;
+    let mut nodes = [kenji, lina, yuki];
+    assert!(
+        wait_all(&mut nodes[..2], s(60), |n| n.sees_online("tea")).await,
+        "lina does not see the room"
+    );
+    let [kenji, mut lina, mut yuki] = nodes;
+    // yuki knows no address at all: only lina, a contact.
+    befriend(&mut lina, &mut yuki).await;
+    let mut nodes = [kenji, lina, yuki];
+    assert!(
+        wait_all(&mut nodes, s(120), |n| n.sees_online("tea")).await,
+        "yuki does not see the room"
+    );
+    let [kenji, lina, yuki] = nodes;
+    // kenji only takes links: lina's public address came to yuki from lina.
+    assert!(!net.attempts(&lina.public).is_empty());
+    for node in [kenji, lina, yuki] {
+        node.quit().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pasted_address_brings_the_list() {
+    let net = MemNetwork::new();
+    let clock = TokioClock(Instant::now());
+    let mut kenji = Node::start(net.transport(), "kenji", clock.clone()).await;
+    let mut yuki = Node::start(net.transport(), "yuki", clock).await;
+    kenji.command(tea_room()).await;
+    kenji.command(Command::CopyLobbyAddress).await;
+    let copied = kenji
+        .wait_for(s(5), |e| match e {
+            Event::LobbyAddress(address) => Some(*address),
+            _ => None,
+        })
+        .await
+        .expect("no address to copy");
+    assert_eq!(copied, kenji.public);
+    // What does not read as an address is said so, and nothing is called.
+    let own = yuki.public.to_string();
+    for (text, told) in [
+        (String::new(), UserError::InvalidLobbyAddress),
+        ("not an address".to_owned(), UserError::InvalidLobbyAddress),
+        (
+            copied.to_string().to_uppercase(),
+            UserError::InvalidLobbyAddress,
+        ),
+        (format!("{copied}x"), UserError::InvalidLobbyAddress),
+        (format!("http://{copied}"), UserError::InvalidLobbyAddress),
+        (own, UserError::OwnLobbyAddress),
+    ] {
+        yuki.command(paste(text)).await;
+        assert_eq!(yuki.error().await, Some(told));
+    }
+    assert!(net.attempts(&kenji.public).is_empty());
+    let shown = format!("{:?}", paste(copied.to_string()));
+    assert!(!shown.contains(&copied.to_string()[..20]), "{shown}");
+    // As pasted, with the end of its line.
+    yuki.command(paste(format!(" {copied}\n"))).await;
+    let mut nodes = [kenji, yuki];
+    assert!(wait_all(&mut nodes, s(30), |n| n.sees_online("tea")).await);
+    for node in nodes {
+        node.quit().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stale_pasted_address_says_so_and_does_not_block() {
+    assert_eq!(NO_ONE_ANSWERED, "No one answered at this address");
+    let net = MemNetwork::new();
+    let clock = TokioClock(Instant::now());
+    let kenji = Node::start(net.transport(), "kenji", clock.clone()).await;
+    let mut yuki = Node::start(net.transport(), "yuki", clock.clone()).await;
+    kenji.command(tea_room()).await;
+    // orin's session is over: its address answers no more.
+    let orin = Node::start(net.transport(), "orin", clock).await;
+    let stale = orin.public;
+    orin.quit().await;
+    yuki.command(paste(stale.to_string())).await;
+    let unreachable = |e: &Event| matches!(e, Event::LobbyAddressUnreachable).then_some(());
+    assert!(
+        yuki.wait_for(s(30), unreachable).await.is_some(),
+        "yuki is not told"
+    );
+    let tried = net.attempts(&stale).len();
+    assert!(tried >= 1);
+    // At once, another: one that hangs holds back neither the next one nor
+    // the person.
+    let hanging = OnionIdentity::generate().address();
+    net.set_hanging(&hanging, true);
+    yuki.command(paste(hanging.to_string())).await;
+    yuki.command(paste(kenji.public.to_string())).await;
+    let mut nodes = [kenji, yuki];
+    assert!(
+        wait_all(&mut nodes, s(10), |n| n.sees_online("tea")).await,
+        "a pasted address waits for the one before"
+    );
+    let [kenji, mut yuki] = nodes;
+    // The one given up for the next is not said unreachable, and neither is
+    // called again.
+    assert!(yuki.wait_for(s(5 * 60), unreachable).await.is_none());
+    assert_eq!(net.attempts(&stale).len(), tried);
+    assert_eq!(net.attempts(&hanging).len(), 1);
+    for node in [kenji, yuki] {
+        node.quit().await;
+    }
+}
+
+/// A peer of the directory played by the test: it takes directory links and
+/// answers each `PeersWanted` with what `answer` holds. `live`: its links
+/// open now.
+struct FakePeer {
+    address: OnionAddress,
+    answer: Arc<Mutex<Vec<OnionKey>>>,
+    live: Arc<AtomicUsize>,
+}
+
+fn fake_peer(net: &MemNetwork) -> FakePeer {
+    let transport = net.transport();
+    let mut service = transport.launch(&OnionIdentity::generate(), None).unwrap();
+    let address = service.address();
+    let answer = Arc::new(Mutex::new(Vec::new()));
+    let live = Arc::new(AtomicUsize::new(0));
+    let (given, open) = (answer.clone(), live.clone());
+    tokio::spawn(async move {
+        while let Some(mut stream) = service.accept().await {
+            let (given, open) = (given.clone(), open.clone());
+            tokio::spawn(async move {
+                let Ok(opening) = read_frame(&mut stream).await else {
+                    return;
+                };
+                assert!(akiba_proto::public::decode_opening(&opening).is_ok());
+                open.fetch_add(1, Ordering::SeqCst);
+                while let Ok(frame) = read_frame(&mut stream).await {
+                    if let Ok(PublicBody::Peers(_)) = akiba_proto::public::decode_body(&frame) {
+                        panic!("Peers sent without being asked");
+                    }
+                    if let Ok(PublicBody::PeersWanted) = akiba_proto::public::decode_body(&frame) {
+                        let peers = given.lock().unwrap().clone();
+                        let body = akiba_proto::public::encode_body(&PublicBody::Peers(peers));
+                        let _ = akiba_core::framing::write_frame(&mut stream, &body.unwrap()).await;
+                    }
+                }
+                open.fetch_sub(1, Ordering::SeqCst);
+            });
+        }
+    });
+    FakePeer {
+        address,
+        answer,
+        live,
+    }
+}
+
+fn key(address: &OnionAddress) -> OnionKey {
+    OnionKey::from_bytes(&address.to_bytes()).unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn peers_learnt_fill_six_directory_links() {
+    let net = MemNetwork::new();
+    let clock = TokioClock(Instant::now());
+    let yuki = Node::start(net.transport(), "yuki", clock).await;
+    // The address yuki pastes gives 12 others; each of those gives three of
+    // them: two of a single answer at most, so the others must come to fill
+    // six links.
+    let hub = fake_peer(&net);
+    let others: Vec<FakePeer> = (0..12).map(|_| fake_peer(&net)).collect();
+    *hub.answer.lock().unwrap() = others.iter().map(|p| key(&p.address)).collect();
+    for (i, peer) in others.iter().enumerate() {
+        let next = (1..=3).map(|d| key(&others[(i + d) % others.len()].address));
+        *peer.answer.lock().unwrap() = next.collect();
+    }
+    yuki.command(paste(hub.address.to_string())).await;
+    let live = || {
+        let all = std::iter::once(&hub).chain(&others);
+        all.map(|p| p.live.load(Ordering::SeqCst)).sum::<usize>()
+    };
+    let mut most = 0;
+    let end = Instant::now() + s(3 * 60);
+    while Instant::now() < end && live() < 6 {
+        tokio::time::sleep(s(1)).await;
+        most = most.max(live());
+    }
+    assert_eq!(live(), 6, "links called");
+    // They hold, and never go past six, rotation included.
+    for _ in 0..20 * 60 {
+        tokio::time::sleep(s(1)).await;
+        most = most.max(live());
+    }
+    assert_eq!(most, 6);
+    assert_eq!(live(), 6);
+    yuki.quit().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn peers_wanted_is_answered_once_a_minute() {
+    let net = MemNetwork::new();
+    let clock = TokioClock(Instant::now());
+    let kenji = Node::start(net.transport(), "kenji", clock.clone()).await;
+    let lina = Node::start(net.transport(), "lina", clock).await;
+    // lina is kenji's neighbour: kenji called her.
+    kenji.command(paste(lina.public.to_string())).await;
+    tokio::time::sleep(s(5)).await;
+    let mut stream = directory_link(&net, &kenji.public).await;
+    let answer = async |stream: &mut tokio::io::DuplexStream| {
+        let frame = timeout(s(5), read_frame(stream)).await.ok()?.ok()?;
+        match akiba_proto::public::decode_body(&frame).unwrap() {
+            PublicBody::Peers(peers) => Some(peers),
+            other => panic!("{other:?}"),
+        }
+    };
+    send(&mut stream, &PublicBody::PeersWanted).await;
+    let peers = answer(&mut stream).await.expect("no answer");
+    assert!(peers.len() <= MAX_PEERS);
+    assert!(peers.contains(&key(&lina.public)));
+    assert!(!peers.contains(&key(&kenji.public)));
+    // Again within the minute: no answer, and the link stays.
+    tokio::time::sleep(s(30)).await;
+    send(&mut stream, &PublicBody::PeersWanted).await;
+    assert!(answer(&mut stream).await.is_none());
+    tokio::time::sleep(s(30)).await;
+    send(&mut stream, &PublicBody::PeersWanted).await;
+    assert!(answer(&mut stream).await.is_some());
+    // Addresses nobody asked for are not taken: kenji never calls them.
+    let unasked = OnionIdentity::generate().address();
+    send(&mut stream, &PublicBody::Peers(vec![key(&unasked)])).await;
+    tokio::time::sleep(s(60)).await;
+    assert!(net.attempts(&unasked).is_empty());
+    assert!(!is_cut(&mut stream).await);
+    kenji.quit().await;
+    lina.quit().await;
+}
+
+#[test]
+fn lobby_peers_are_never_sent_to_a_non_contact() {
+    let neighbours = akiba_core::mesh::DIRECTORY_NEIGHBOURS;
+    for step in [LobbyStep::Opened, LobbyStep::Received] {
+        for count in 0..=neighbours + 1 {
+            for sent in [false, true] {
+                assert!(!lobby_peers_due(false, step, count, sent));
+                // Once per session, to a contact.
+                if sent {
+                    assert!(!lobby_peers_due(true, step, count, sent));
+                }
+            }
+        }
+    }
+    // At the opening only with fewer than six neighbours; always as an answer.
+    assert!(lobby_peers_due(
+        true,
+        LobbyStep::Opened,
+        neighbours - 1,
+        false
+    ));
+    assert!(!lobby_peers_due(true, LobbyStep::Opened, neighbours, false));
+    assert!(lobby_peers_due(
+        true,
+        LobbyStep::Received,
+        neighbours,
+        false
+    ));
+}
+
+fn onion(n: u16) -> OnionAddress {
+    let mut seed = [0u8; 32];
+    seed[..2].copy_from_slice(&n.to_le_bytes());
+    OnionIdentity::from_seed(&seed).address()
+}
+
+fn pooled(n: u16, sources: &[Source], answered: bool) -> Pooled {
+    let mut p = Pooled::new(onion(n));
+    for source in sources {
+        p.add(*source);
+    }
+    p.answered = answered;
+    p
+}
+
+fn same_rank(peer: &[u8; 32]) -> [u8; 32] {
+    *peer
+}
+
+#[test]
+fn one_listing_or_answer_gives_two_of_the_six_neighbours_at_most() {
+    assert_eq!(MAX_PER_SOURCE, 2);
+    let tea = ListingId::derive(&kenji().public(), &[1; 32]);
+    let mut pool = Vec::new();
+    // 10 from one answer, 10 from one listing, 1 from both, 1 pasted.
+    for n in 0..10 {
+        pool.push(pooled(n, &[Source::Answer(1)], false));
+        pool.push(pooled(100 + n, &[Source::Listing(tea)], false));
+    }
+    pool.push(pooled(
+        200,
+        &[Source::Answer(1), Source::Listing(tea)],
+        false,
+    ));
+    pool.push(pooled(300, &[Source::Pasted], false));
+    let callable: Vec<&Pooled> = pool.iter().collect();
+    let chosen = choose(&[], &callable, 6, same_rank);
+    let from = |n: std::ops::Range<u16>| {
+        let range: HashSet<OnionAddress> = n.map(onion).collect();
+        chosen.iter().filter(|c| range.contains(c)).count()
+    };
+    assert_eq!(chosen.len(), 6);
+    assert_eq!(from(0..10), 2);
+    assert_eq!(from(100..110), 2);
+    assert!(chosen.contains(&onion(200)) && chosen.contains(&onion(300)));
+    // Two of the answer linked already: none more from it.
+    let linked = [&pool[0], &pool[2]];
+    let rest: Vec<&Pooled> = pool[4..].iter().collect();
+    let chosen = choose(&linked, &rest, 4, same_rank);
+    let answer: HashSet<OnionAddress> = (0..10).map(onion).collect();
+    assert!(chosen.iter().all(|c| !answer.contains(c)));
+}
+
+#[test]
+fn peers_that_answered_are_called_first() {
+    let pool: Vec<Pooled> = (0..10)
+        .map(|n| pooled(n, &[Source::Contact], n >= 7))
+        .collect();
+    let callable: Vec<&Pooled> = pool.iter().collect();
+    let chosen = choose(&[], &callable, 3, same_rank);
+    let expected: HashSet<OnionAddress> = (7..10).map(onion).collect();
+    assert_eq!(chosen.into_iter().collect::<HashSet<_>>(), expected);
+    // Then the others, in the mesh's order.
+    let chosen = choose(&[], &callable, 4, same_rank);
+    let first = (0..7)
+        .map(onion)
+        .min_by_key(OnionAddress::to_bytes)
+        .unwrap();
+    assert!(chosen.contains(&first));
+}
+
+#[test]
+fn candidates_are_bounded() {
+    let mut candidates = Candidates::new();
+    let busy: HashSet<OnionAddress> = [onion(0), onion(1)].into();
+    candidates.learn(onion(0), Source::Answer(1), &busy);
+    candidates.learn(onion(1), Source::Answer(1), &busy);
+    candidates.learn(onion(2), Source::Contact, &busy);
+    candidates.answered(onion(2));
+    // A flood of answers.
+    for n in 3..2000 {
+        candidates.learn(onion(n), Source::Answer(u64::from(n)), &busy);
+        assert!(candidates.len() <= MAX_CANDIDATES);
+    }
+    assert_eq!(candidates.len(), MAX_CANDIDATES);
+    // Those linked or called stay, and those that answered.
+    for n in 0..3 {
+        assert!(candidates.get(&onion(n)).is_some(), "{n}");
+    }
+    // A second source is kept: the candidate is no longer one answer's alone.
+    candidates.learn(onion(1), Source::Answer(9), &busy);
+    assert_eq!(candidates.get(&onion(1)).unwrap().sole(), None);
+    assert_eq!(
+        candidates.get(&onion(0)).unwrap().sole(),
+        Some(Source::Answer(1))
+    );
+    candidates.forget(&onion(0));
+    assert!(candidates.get(&onion(0)).is_none());
+}
+
+#[test]
+fn addresses_given_are_bounded_and_without_the_asker() {
+    let neighbours: Vec<OnionKey> = (0..6).map(|n| key(&onion(n))).collect();
+    let beacons: Vec<OnionKey> = (3..40).map(|n| key(&onion(n))).collect();
+    let me = key(&onion(500));
+    let asker = key(&onion(4));
+    let given = addresses(
+        None,
+        &neighbours,
+        &beacons,
+        &[me, asker],
+        MAX_PEERS,
+        same_rank,
+    );
+    assert_eq!(given.len(), MAX_PEERS);
+    assert_eq!(given.iter().collect::<HashSet<_>>().len(), MAX_PEERS);
+    assert!(!given.contains(&me) && !given.contains(&asker));
+    // The neighbours, who answered, before the beacons.
+    for n in [0, 1, 2, 3, 5] {
+        assert!(given[..5].contains(&key(&onion(n))));
+    }
+    // For a contact: the own address first, 8 in all.
+    let given = addresses(
+        Some(me),
+        &neighbours,
+        &beacons,
+        &[],
+        MAX_LOBBY_PEERS,
+        same_rank,
+    );
+    assert_eq!(given.len(), MAX_LOBBY_PEERS);
+    assert_eq!(given[0], me);
+    let none = addresses(None, &[], &[], &[], MAX_LOBBY_PEERS, same_rank);
+    assert!(none.is_empty());
 }

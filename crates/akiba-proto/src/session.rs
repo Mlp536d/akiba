@@ -12,6 +12,7 @@ use crate::deletion::SignedDeletion;
 use crate::identity::PublicIdentity;
 use crate::message::{MessageKey, RoomId, SignedMessage, sig_bytes};
 use crate::phrase::MAX_KEY_PACKAGE_BYTES;
+use crate::public::OnionKey;
 use crate::room::{MAX_MEMBERS, RoomName};
 use crate::wire::{WireError, peek_version};
 use crate::{PROTOCOL_VERSION, SESSION_VERSIONS};
@@ -24,6 +25,9 @@ pub const MAX_SESSION_FRAME_BYTES: usize = 64 * 1024;
 pub const MAX_PAYLOAD_BYTES: usize = 48 * 1024;
 /// A room's join info goes to the newcomer in pieces of this size at most.
 pub const MAX_WELCOME_PIECE_BYTES: usize = 40 * 1024;
+/// Public addresses of the directory given to a contact at once (plan 5,
+/// task 11).
+pub const MAX_LOBBY_PEERS: usize = 8;
 /// Pieces of one join info: as many as the largest one needs.
 pub const MAX_WELCOME_PIECES: u16 = MAX_JOIN_INFO_BYTES.div_ceil(MAX_WELCOME_PIECE_BYTES) as u16;
 
@@ -189,6 +193,10 @@ pub enum DmPayload {
     RoomInviteOver {
         id: RoomInviteId,
     },
+    /// Public addresses of the directory, [`MAX_LOBBY_PEERS`] at most: once
+    /// per session and side, the sender's own first if its public service is
+    /// up. A first way into the directory for a contact who knows none.
+    LobbyPeers(Vec<OnionKey>),
 }
 
 impl DmPayload {
@@ -221,12 +229,13 @@ impl DmPayload {
                     && index < total
                     && (1..=MAX_WELCOME_PIECE_BYTES).contains(&bytes.len())
             }
+            DmPayload::LobbyPeers(peers) => peers.len() <= MAX_LOBBY_PEERS,
             _ => true,
         }
     }
 }
 
-/// Neither the text of a message nor the name of a room.
+/// Neither the text of a message, the name of a room nor an address.
 impl fmt::Debug for DmPayload {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -245,6 +254,7 @@ impl fmt::Debug for DmPayload {
             } => write!(f, "RoomWelcome({id:?}, {index}/{total})"),
             DmPayload::RoomEntered { id } => write!(f, "RoomEntered({id:?})"),
             DmPayload::RoomInviteOver { id } => write!(f, "RoomInviteOver({id:?})"),
+            DmPayload::LobbyPeers(peers) => write!(f, "LobbyPeers({})", peers.len()),
         }
     }
 }

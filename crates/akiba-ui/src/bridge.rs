@@ -100,7 +100,9 @@ fn apply(event: &Event, ui: &AppWindow) {
         | Event::RoomNotice { .. }
         | Event::RoomInvited { .. }
         | Event::RoomInviteOver(_)
-        | Event::Directory(_) => {}
+        | Event::Directory(_)
+        | Event::LobbyAddress(_)
+        | Event::LobbyAddressUnreachable => {}
     }
 }
 

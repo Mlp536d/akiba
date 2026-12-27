@@ -167,7 +167,8 @@ impl Neighbours {
         }
     }
 
-    fn rank(&self, who: &[u8; 32]) -> [u8; 32] {
+    /// The place of `who` in the order of the calls, until the next rotation.
+    pub(crate) fn rank(&self, who: &[u8; 32]) -> [u8; 32] {
         let mut hash = Sha256::new();
         hash.update(self.seed);
         hash.update(who);

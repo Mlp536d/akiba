@@ -20,7 +20,10 @@ use akiba_mls::epoch::{EpochAction, EpochCoordinator, SyncState, renewal_due};
 use akiba_proto::deletion::SignedDeletion;
 use akiba_proto::identity::{Identity, PublicIdentity};
 use akiba_proto::message::{MessageKey, MessageMode, RoomId, SignedMessage, Timestamp};
-use akiba_proto::session::{DmPayload, SessionBody, SessionFrame, decode_payload, encode_payload};
+use akiba_proto::public::OnionKey;
+use akiba_proto::session::{
+    DmPayload, MAX_LOBBY_PEERS, SessionBody, SessionFrame, decode_payload, encode_payload,
+};
 use akiba_store::store::{EncryptedStore, StoreError};
 use akiba_tor::{ClientAuthPublic, OnionAddress};
 
@@ -341,6 +344,9 @@ pub enum SessionOut {
     GroupRecreated,
     /// A payload of a room invitation, for [`crate::invites::Invites`].
     Room(DmPayload),
+    /// Public addresses of the directory the contact gave: the first ones of
+    /// this session only.
+    LobbyPeers(Vec<OnionKey>),
     /// The last output: send what precedes, then close the connection.
     Close(CloseReason),
 }
@@ -458,10 +464,15 @@ pub struct DmSession {
     sending: Rate,
     messages: Rate,
     frames: Rate,
-    /// Own payloads of room invitations not sent yet, oldest first.
+    /// Own payloads of room invitations not sent yet, oldest first, and the
+    /// own addresses of the directory.
     room_queue: VecDeque<DmPayload>,
     room_sending: Rate,
     room_payloads: Rate,
+    /// Addresses of the directory sent, and received, in this session: once
+    /// each way at most.
+    lobby_sent: bool,
+    lobby_received: bool,
 }
 
 impl fmt::Debug for DmSession {
@@ -518,6 +529,8 @@ impl DmSession {
             room_queue: VecDeque::new(),
             room_sending: Rate::default(),
             room_payloads: Rate::default(),
+            lobby_sent: false,
+            lobby_received: false,
         };
         let sync = SessionBody::Sync {
             group: mine.group,
@@ -581,6 +594,29 @@ impl DmSession {
         }
         self.room_queue.push_back(payload);
         self.call(env, DmSession::send_waiting)
+    }
+
+    /// Sends public addresses of the directory, once per session: later calls
+    /// send nothing. Kept in memory only, as the payloads of rooms.
+    pub fn send_lobby_peers<C: Clock + Clone>(
+        &mut self,
+        env: &mut Env<'_, C>,
+        mut peers: Vec<OnionKey>,
+    ) -> Result<Vec<SessionOut>, SessionError> {
+        if std::mem::replace(&mut self.lobby_sent, true) {
+            return Ok(Vec::new());
+        }
+        peers.truncate(MAX_LOBBY_PEERS);
+        if self.room_queue.len() >= MAX_ROOM_QUEUE {
+            self.room_queue.pop_front();
+        }
+        self.room_queue.push_back(DmPayload::LobbyPeers(peers));
+        self.call(env, DmSession::send_waiting)
+    }
+
+    /// Whether addresses of the directory were sent in this session.
+    pub fn lobby_peers_sent(&self) -> bool {
+        self.lobby_sent
     }
 
     /// Runs `f`, then saves the group before its outputs are returned. After an
@@ -932,6 +968,16 @@ impl DmSession {
                             return Err(Stop::Close(CloseReason::RateLimited));
                         }
                         out.push(SessionOut::Room(payload));
+                        Ok(())
+                    }
+                    // Once per session: an honest contact sends no more.
+                    DmPayload::LobbyPeers(peers) => {
+                        if !self.room_payloads.hit(now, ROOM_PAYLOAD_LIMIT) {
+                            return Err(Stop::Close(CloseReason::RateLimited));
+                        }
+                        if !std::mem::replace(&mut self.lobby_received, true) {
+                            out.push(SessionOut::LobbyPeers(peers));
+                        }
                         Ok(())
                     }
                 }

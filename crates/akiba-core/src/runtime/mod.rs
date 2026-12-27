@@ -832,6 +832,8 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
                 self.out
                     .push_back(Event::Bridges(bridges.map(BridgeConfig::kind)));
             }
+            Command::CopyLobbyAddress => self.copy_lobby_address(),
+            Command::PasteLobbyAddress(text) => self.paste_lobby_address(&text)?,
             #[cfg(feature = "test-hooks")]
             Command::ListRoomForTests {
                 kind,
@@ -839,8 +841,6 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
                 topic,
                 moderators,
             } => self.list_room_for_tests(kind, name, topic, moderators),
-            #[cfg(feature = "test-hooks")]
-            Command::CallDirectoryForTests(peer) => self.call_directory_for_tests(peer),
             // Handled by `run`.
             Command::Quit => {}
         }

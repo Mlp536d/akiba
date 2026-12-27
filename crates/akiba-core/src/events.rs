@@ -55,6 +55,35 @@ impl fmt::Debug for PhraseText {
     }
 }
 
+/// A text pasted as a public address, as it came. Hidden in `Debug`: an
+/// address says where someone is.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PastedAddress(String);
+
+impl PastedAddress {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<String> for PastedAddress {
+    fn from(text: String) -> PastedAddress {
+        PastedAddress(text)
+    }
+}
+
+impl From<&str> for PastedAddress {
+    fn from(text: &str) -> PastedAddress {
+        PastedAddress(text.to_owned())
+    }
+}
+
+impl fmt::Debug for PastedAddress {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PastedAddress(..)")
+    }
+}
+
 /// One phrase exchange, on either side, for the life of the runtime.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ExchangeId(pub u64);
@@ -157,10 +186,15 @@ pub enum Command {
         topic: Topic,
         moderators: Vec<PublicIdentity>,
     },
-    /// For tests: a peer of the directory to call, as a contact or a pasted
-    /// address will give (task 11). Never in a build of the app.
-    #[cfg(feature = "test-hooks")]
-    CallDirectoryForTests(OnionAddress),
+    /// Answered by [`Event::LobbyAddress`]: the address of this session's
+    /// public service, to give to someone who knows none ("Copy lobby
+    /// address").
+    CopyLobbyAddress,
+    /// An address given by someone, to reach the directory through it ("Paste
+    /// address"). One that does not read is told [`UserError::InvalidLobbyAddress`];
+    /// one that does not answer, [`Event::LobbyAddressUnreachable`]. Another
+    /// one pasted meanwhile replaces it: nothing waits for it.
+    PasteLobbyAddress(PastedAddress),
     /// The event channel closes once the profile is closed.
     Quit,
 }
@@ -388,8 +422,18 @@ pub enum Event {
     /// The directory of listed rooms, at most once a second, whenever what it
     /// shows changed: rooms, whether they are open, who announces them.
     Directory(Vec<Entry>),
+    /// The answer to [`Command::CopyLobbyAddress`]: this session's public
+    /// address, to put in the clipboard. Displayed in full, it is the text
+    /// [`Command::PasteLobbyAddress`] takes.
+    LobbyAddress(OnionAddress),
+    /// Nobody answered at the address pasted last: say [`NO_ONE_ANSWERED`],
+    /// and let the person paste another.
+    LobbyAddressUnreachable,
     Error(UserError),
 }
+
+/// What to show on [`Event::LobbyAddressUnreachable`].
+pub const NO_ONE_ANSWERED: &str = "No one answered at this address";
 
 /// One case per message shown to the person. Details stay out: they could name
 /// an address or a contact.
@@ -489,6 +533,11 @@ pub enum UserError {
     /// a mute is never shortened.
     #[error("Already muted for longer")]
     AlreadyMuted,
+    /// A pasted text that is not a public address of Akiba.
+    #[error("This is not a lobby address")]
+    InvalidLobbyAddress,
+    #[error("This is your own lobby address")]
+    OwnLobbyAddress,
 }
 
 impl From<StoreError> for UserError {

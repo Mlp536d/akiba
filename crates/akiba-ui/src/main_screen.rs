@@ -149,7 +149,10 @@ impl MainScreen {
             // Of the Tor screen: see `bridge`.
             Event::TorProgress(_) | Event::Bridges(_) => {}
             // For the lobby, still to come (task 16).
-            Event::PublicAddress(_) | Event::Directory(_) => {}
+            Event::PublicAddress(_)
+            | Event::Directory(_)
+            | Event::LobbyAddress(_)
+            | Event::LobbyAddressUnreachable => {}
             Event::Rooms(rooms) => self.talk.set_rooms(rooms),
             Event::RoomsUnreadable(rooms) => self.talk.set_unreadable(rooms),
             Event::RoomNotice { room, at, notice } => self.talk.add_notice(room, at, notice),
