@@ -401,15 +401,15 @@ impl Directory {
             .collect()
     }
 
-    /// The public addresses of the beacons held, each with the listing whose
-    /// beacon gave it.
-    pub fn peer_sources(&self) -> Vec<(OnionAddress, ListingId)> {
-        let held = self.entries.iter();
-        held.flat_map(|(id, held)| {
+    /// The public addresses of the beacons held, each with the owner of the
+    /// listing whose beacon gave it.
+    pub fn peer_sources(&self) -> Vec<(OnionAddress, PublicIdentity)> {
+        let held = self.entries.values();
+        held.flat_map(|held| {
             let addresses = held.announcers.values();
             addresses
                 .filter_map(|b| OnionAddress::from_bytes(&b.beacon.address.to_bytes()).ok())
-                .map(|address| (address, *id))
+                .map(|address| (address, held.listing.listing.owner))
         })
         .collect()
     }

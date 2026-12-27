@@ -426,14 +426,20 @@ pub enum Event {
     /// address, to put in the clipboard. Displayed in full, it is the text
     /// [`Command::PasteLobbyAddress`] takes.
     LobbyAddress(OnionAddress),
-    /// Nobody answered at the address pasted last: say [`NO_ONE_ANSWERED`],
-    /// and let the person paste another.
+    /// Nobody answered at the address pasted last, or not as a session of
+    /// Akiba: say [`NO_ONE_ANSWERED`], and let the person paste another.
     LobbyAddressUnreachable,
+    /// The session at the address pasted last has all the links it takes:
+    /// say [`ADDRESS_BUSY`], and let the person paste another.
+    LobbyAddressBusy,
     Error(UserError),
 }
 
 /// What to show on [`Event::LobbyAddressUnreachable`].
 pub const NO_ONE_ANSWERED: &str = "No one answered at this address";
+/// What to show on [`Event::LobbyAddressBusy`].
+pub const ADDRESS_BUSY: &str =
+    "This address is busy: paste another one, or try again in a few minutes";
 
 /// One case per message shown to the person. Details stay out: they could name
 /// an address or a contact.

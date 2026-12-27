@@ -205,6 +205,14 @@ impl DirectoryLink {
     }
 }
 
+/// The address the person pasted last, and its link once open: it counts as
+/// answered only once a body of the directory comes on it.
+struct Pasted {
+    address: OnionAddress,
+    link: Option<u64>,
+    since: Duration,
+}
+
 /// The directory and its links, for the session.
 pub(super) struct DirectoryRun {
     book: Directory,
@@ -212,7 +220,7 @@ pub(super) struct DirectoryRun {
     /// Peers learnt, besides those the beacons give.
     candidates: Candidates,
     /// The address the person pasted last, until it answers or fails.
-    pasted: Option<OnionAddress>,
+    pasted: Option<Pasted>,
     calls: HashMap<OnionAddress, DirectoryCall>,
     /// By connection.
     links: HashMap<u64, DirectoryLink>,
@@ -540,8 +548,9 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         );
         if let Some(peer) = peer {
             run.candidates.answered(peer);
-            if run.pasted == Some(peer) {
-                run.pasted = None;
+            if let Some(pasted) = run.pasted.as_mut().filter(|p| p.address == peer) {
+                pasted.link = Some(id);
+                pasted.since = now;
             }
             // What the other side knows, at once: then at each keep-alive.
             if !self.ask_peers(id) {
@@ -563,6 +572,10 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         let Some(link) = self.directory.links.remove(&id) else {
             return;
         };
+        // Closed before it said anything of the directory.
+        if self.pasted_link(id) {
+            self.pasted_unreachable();
+        }
         if let Some(peer) = link.peer {
             let call = self.directory.calls.entry(peer).or_default();
             call.ended = Some(now);
@@ -645,6 +658,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
     /// A body of the directory link `id`. Only what is new goes on; a link
     /// that passes on forged listings or beacons is cut.
     pub(super) fn on_directory_body(&mut self, id: u64, body: PublicBody) {
+        self.pasted_answered(id, &body);
         let wall = self.local.clock.wall();
         let book = &mut self.directory.book;
         let (mut listings, mut beacons, mut forged) = (Vec::new(), Vec::new(), false);
@@ -707,6 +721,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
             }
             self.flush_directory(id);
         }
+        self.pasted_silent(now);
         self.place_directory_calls(now);
         if self.directory.book.take_changed() {
             let entries = self.directory.book.entries(wall);
@@ -717,7 +732,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
     /// Calls the peers the mesh wants, among those whose turn came; lets go
     /// of the link it rotates out. Which peers the mesh may take is chosen
     /// first ([`choose`]): those that answered before the others, and not
-    /// more than two from one listing or one answer alone.
+    /// more than two from one owner of listings or one answering peer alone.
     fn place_directory_calls(&mut self, now: Duration) {
         if !self.public.is_up() {
             return;
@@ -727,9 +742,9 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         let mut pool: HashMap<OnionAddress, Pooled> = (run.candidates.iter())
             .map(|p| (p.peer, p.clone()))
             .collect();
-        for (peer, listing) in run.book.peer_sources() {
+        for (peer, owner) in run.book.peer_sources() {
             let pooled = pool.entry(peer).or_insert_with(|| Pooled::new(peer));
-            pooled.add(Source::Listing(listing));
+            pooled.add(Source::Listing(owner));
         }
         // Linked or called, they count whatever the candidates keep.
         for peer in run.busy() {
@@ -846,7 +861,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         };
         let (id, link) = self.connect_within(stream, None, MAX_PUBLIC_FRAME_BYTES);
         if !link.send(opening) {
-            return;
+            return self.directory_call_failed(peer, 1);
         }
         self.keep(id, link, None, Stage::PublicLinked(Box::new(public_link)));
         self.directory_opened(id, Some(peer));

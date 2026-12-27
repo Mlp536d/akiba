@@ -15,7 +15,8 @@ use akiba_core::directory::{
     Offer, Reason,
 };
 use akiba_core::events::{
-    Command, Event, ExchangeOutcome, NO_ONE_ANSWERED, PastedAddress, PhraseText, UserError,
+    ADDRESS_BUSY, Command, Event, ExchangeOutcome, NO_ONE_ANSWERED, PastedAddress, PhraseText,
+    UserError,
 };
 use akiba_core::framing::read_frame;
 use akiba_core::runtime::{Runtime, RuntimeHandle};
@@ -1332,6 +1333,104 @@ async fn peers_learnt_fill_six_directory_links() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn one_answering_neighbour_takes_two_of_the_six_places_at_most() {
+    let net = MemNetwork::new();
+    let clock = TokioClock(Instant::now());
+    let yuki = Node::start(net.transport(), "yuki", clock).await;
+    // mika's node, pasted, answers every minute with its own 16 sybils, the
+    // same ones, then 16 others: they take links, and give nothing.
+    let mika = fake_peer(&net);
+    let sybils: Vec<FakePeer> = (0..32).map(|_| fake_peer(&net)).collect();
+    let first: Vec<OnionKey> = sybils[..16].iter().map(|p| key(&p.address)).collect();
+    let second: Vec<OnionKey> = sybils[16..].iter().map(|p| key(&p.address)).collect();
+    *mika.answer.lock().unwrap() = first;
+    yuki.command(paste(mika.address.to_string())).await;
+    let live = || {
+        let all = std::iter::once(&mika).chain(&sybils);
+        all.map(|p| p.live.load(Ordering::SeqCst)).sum::<usize>()
+    };
+    let mut most = 0;
+    for tick in 0..20 * 60 {
+        if tick == 5 * 60 {
+            *mika.answer.lock().unwrap() = second.clone();
+        }
+        tokio::time::sleep(s(1)).await;
+        most = most.max(live());
+    }
+    // mika, and two of what mika alone gave.
+    assert_eq!(most, 1 + MAX_PER_SOURCE);
+    assert_eq!(live(), 1 + MAX_PER_SOURCE);
+    yuki.quit().await;
+}
+
+/// A service that is no Akiba session: it takes links, then says nothing
+/// (`close`: closes each at once). `live`: its links open now.
+fn mute_service(net: &MemNetwork, close: bool) -> (OnionAddress, Arc<AtomicUsize>) {
+    let transport = net.transport();
+    let mut service = transport.launch(&OnionIdentity::generate(), None).unwrap();
+    let address = service.address();
+    let live = Arc::new(AtomicUsize::new(0));
+    let open = live.clone();
+    tokio::spawn(async move {
+        while let Some(mut stream) = service.accept().await {
+            if close {
+                continue;
+            }
+            let open = open.clone();
+            tokio::spawn(async move {
+                open.fetch_add(1, Ordering::SeqCst);
+                while read_frame(&mut stream).await.is_ok() {}
+                open.fetch_sub(1, Ordering::SeqCst);
+            });
+        }
+    });
+    (address, live)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pasted_address_that_is_busy_or_no_session_says_so() {
+    assert_eq!(
+        ADDRESS_BUSY,
+        "This address is busy: paste another one, or try again in a few minutes"
+    );
+    let net = MemNetwork::new();
+    let clock = TokioClock(Instant::now());
+    let kenji = Node::start(net.transport(), "kenji", clock.clone()).await;
+    let mut yuki = Node::start(net.transport(), "yuki", clock).await;
+    let unreachable = |e: &Event| matches!(e, Event::LobbyAddressUnreachable).then_some(());
+    // A service that closes every link at once.
+    let (closing, _) = mute_service(&net, true);
+    yuki.command(paste(closing.to_string())).await;
+    assert!(yuki.wait_for(s(10), unreachable).await.is_some());
+    // One that takes the link and never answers: told after 30 s, and the
+    // link let go.
+    let (mute, live) = mute_service(&net, false);
+    yuki.command(paste(mute.to_string())).await;
+    tokio::time::sleep(s(2)).await;
+    assert_eq!(live.load(Ordering::SeqCst), 1);
+    assert!(yuki.wait_for(s(35), unreachable).await.is_some());
+    tokio::time::sleep(s(1)).await;
+    assert_eq!(live.load(Ordering::SeqCst), 0);
+    // kenji's places for links that come in are all taken: busy.
+    let mut held = Vec::new();
+    for _ in 0..akiba_core::mesh::Rules::Directory.max_incoming() {
+        held.push(directory_link(&net, &kenji.public).await);
+    }
+    yuki.command(paste(kenji.public.to_string())).await;
+    let busy = |e: &Event| match e {
+        Event::LobbyAddressBusy => Some(true),
+        Event::LobbyAddressUnreachable => Some(false),
+        _ => None,
+    };
+    assert_eq!(yuki.wait_for(s(10), busy).await, Some(true));
+    // Neither is told again.
+    assert!(yuki.wait_for(s(60), busy).await.is_none());
+    drop(held);
+    kenji.quit().await;
+    yuki.quit().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn peers_wanted_is_answered_once_a_minute() {
     let net = MemNetwork::new();
     let clock = TokioClock(Instant::now());
@@ -1422,18 +1521,18 @@ fn same_rank(peer: &[u8; 32]) -> [u8; 32] {
 #[test]
 fn one_listing_or_answer_gives_two_of_the_six_neighbours_at_most() {
     assert_eq!(MAX_PER_SOURCE, 2);
-    let tea = ListingId::derive(&kenji().public(), &[1; 32]);
+    let (mika, tao) = (
+        Source::Answer(onion(900)),
+        Source::Listing(kenji().public()),
+    );
     let mut pool = Vec::new();
-    // 10 from one answer, 10 from one listing, 1 from both, 1 pasted.
+    // 10 from one peer's answers, 10 from one owner's listings, 1 from
+    // both, 1 pasted.
     for n in 0..10 {
-        pool.push(pooled(n, &[Source::Answer(1)], false));
-        pool.push(pooled(100 + n, &[Source::Listing(tea)], false));
+        pool.push(pooled(n, &[mika], false));
+        pool.push(pooled(100 + n, &[tao], false));
     }
-    pool.push(pooled(
-        200,
-        &[Source::Answer(1), Source::Listing(tea)],
-        false,
-    ));
+    pool.push(pooled(200, &[mika, tao], false));
     pool.push(pooled(300, &[Source::Pasted], false));
     let callable: Vec<&Pooled> = pool.iter().collect();
     let chosen = choose(&[], &callable, 6, same_rank);
@@ -1475,13 +1574,14 @@ fn peers_that_answered_are_called_first() {
 fn candidates_are_bounded() {
     let mut candidates = Candidates::new();
     let busy: HashSet<OnionAddress> = [onion(0), onion(1)].into();
-    candidates.learn(onion(0), Source::Answer(1), &busy);
-    candidates.learn(onion(1), Source::Answer(1), &busy);
-    candidates.learn(onion(2), Source::Contact, &busy);
+    let mika = Source::Answer(onion(60_000));
+    candidates.learn(onion(0), mika, &busy);
+    candidates.learn(onion(1), mika, &busy);
+    candidates.learn(onion(2), mika, &busy);
     candidates.answered(onion(2));
-    // A flood of answers.
+    // A flood of answers, from many peers.
     for n in 3..2000 {
-        candidates.learn(onion(n), Source::Answer(u64::from(n)), &busy);
+        candidates.learn(onion(n), Source::Answer(onion(50_000 + n)), &busy);
         assert!(candidates.len() <= MAX_CANDIDATES);
     }
     assert_eq!(candidates.len(), MAX_CANDIDATES);
@@ -1489,15 +1589,60 @@ fn candidates_are_bounded() {
     for n in 0..3 {
         assert!(candidates.get(&onion(n)).is_some(), "{n}");
     }
-    // A second source is kept: the candidate is no longer one answer's alone.
-    candidates.learn(onion(1), Source::Answer(9), &busy);
+    // A second peer giving it: no longer one peer's alone.
+    candidates.learn(onion(1), Source::Answer(onion(60_001)), &busy);
     assert_eq!(candidates.get(&onion(1)).unwrap().sole(), None);
-    assert_eq!(
-        candidates.get(&onion(0)).unwrap().sole(),
-        Some(Source::Answer(1))
-    );
+    assert_eq!(candidates.get(&onion(0)).unwrap().sole(), Some(mika));
     candidates.forget(&onion(0));
     assert!(candidates.get(&onion(0)).is_none());
+}
+
+#[test]
+fn the_same_peer_or_owner_saying_it_again_is_still_one_source() {
+    let mika = Source::Answer(onion(900));
+    let owner = Source::Listing(kenji().public());
+    let mut candidates = Candidates::new();
+    let busy = HashSet::new();
+    // mika answers every minute with the same addresses.
+    for _ in 0..5 {
+        for n in 0..16 {
+            candidates.learn(onion(n), mika, &busy);
+        }
+    }
+    let pool: Vec<Pooled> = (0..16)
+        .map(|n| candidates.get(&onion(n)).unwrap().clone())
+        .collect();
+    assert!(pool.iter().all(|p| p.sole() == Some(mika)));
+    let callable: Vec<&Pooled> = pool.iter().collect();
+    assert_eq!(choose(&[], &callable, 6, same_rank).len(), MAX_PER_SOURCE);
+    // An owner's address in the beacons of two of its listings.
+    let mut twice = Pooled::new(onion(100));
+    twice.add(owner);
+    twice.add(owner);
+    assert_eq!(twice.sole(), Some(owner));
+}
+
+#[test]
+fn a_strangers_answers_never_push_out_what_a_contact_gave() {
+    let mut candidates = Candidates::new();
+    let busy = HashSet::new();
+    candidates.learn(onion(0), Source::Contact, &busy);
+    candidates.learn(onion(1), Source::Pasted, &busy);
+    // One answering stranger floods addresses that all answer.
+    let mika = Source::Answer(onion(60_000));
+    for n in 2..2000 {
+        candidates.learn(onion(n), mika, &busy);
+        candidates.answered(onion(n));
+        assert!(candidates.len() <= MAX_CANDIDATES);
+    }
+    assert!(candidates.get(&onion(0)).is_some());
+    assert!(candidates.get(&onion(1)).is_some());
+    // Given by a contact as well, a stranger's address is kept too.
+    candidates.learn(onion(1999), Source::Contact, &busy);
+    for n in 2000..3000 {
+        candidates.learn(onion(n), mika, &busy);
+    }
+    assert!(candidates.get(&onion(1999)).is_some());
 }
 
 #[test]

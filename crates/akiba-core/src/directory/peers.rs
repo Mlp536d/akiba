@@ -5,15 +5,18 @@
 //! An address learnt is only a candidate: nothing proves that a session is
 //! behind it before a link opens. A beacon is signed by its author, but the
 //! address in it is whatever the author put; a `Peers` answer is whatever the
-//! other side of an anonymous link said. So no listing and no answer alone
-//! may fill the links of a node: [`choose`] takes [`MAX_PER_SOURCE`] at most
-//! of those whose only source it is, and those that answered before others.
+//! other side of an anonymous link said. So no owner of listings and no
+//! answering peer alone may fill the links of a node: [`choose`] takes
+//! [`MAX_PER_SOURCE`] at most of those whose only source it is, and those
+//! that answered before others. A source is who vouches for the address (the
+//! owner, the peer that answered), not one listing or one answer: the same
+//! one saying it again, in another listing or another minute, is still one.
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::fmt;
 
-use akiba_proto::listing::ListingId;
+use akiba_proto::identity::PublicIdentity;
 use akiba_proto::public::OnionKey;
 use akiba_tor::OnionAddress;
 
@@ -23,20 +26,20 @@ use crate::mesh::DIRECTORY_NEIGHBOURS;
 /// takes 12 links; one `Peers` answer gives 16 addresses and a contact 8. 256
 /// holds the answers of every link a node has, many times over, so that the
 /// rotation always finds new peers, while a flood of answers costs at most
-/// 256 small entries (a few dozen KB); past it, those that never answered
-/// leave first, the oldest first.
+/// 256 small entries (a few dozen KB); past it, those no contact nor the
+/// person gave leave first, those that never answered first among them.
 pub const MAX_CANDIDATES: usize = 256;
-/// Neighbours targeted at most whose only source is the same listing or the
-/// same `Peers` answer.
+/// Neighbours targeted at most whose only source is the same owner of
+/// listings or the same peer answering `Peers`.
 pub const MAX_PER_SOURCE: usize = 2;
 
 /// Where an address of the directory came from.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Source {
-    /// The beacons of this listing.
-    Listing(ListingId),
-    /// One `Peers` answer, numbered here.
-    Answer(u64),
+    /// The beacons of the listings of this owner.
+    Listing(PublicIdentity),
+    /// The `Peers` answers of the peer at this address.
+    Answer(OnionAddress),
     /// A contact, in the conversation with it.
     Contact,
     /// The person pasted it.
@@ -49,14 +52,19 @@ impl Source {
     fn is_capped(self) -> bool {
         matches!(self, Source::Listing(_) | Source::Answer(_))
     }
+
+    /// A contact, or the person.
+    fn is_vouched(self) -> bool {
+        !self.is_capped()
+    }
 }
 
-/// Which source, never the room.
+/// Which kind of source, never who.
 impl fmt::Debug for Source {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Source::Listing(_) => f.write_str("Listing(..)"),
-            Source::Answer(n) => write!(f, "Answer({n})"),
+            Source::Answer(_) => f.write_str("Answer(..)"),
             Source::Contact => f.write_str("Contact"),
             Source::Pasted => f.write_str("Pasted"),
         }
@@ -70,6 +78,8 @@ pub struct Pooled {
     /// The first source; `several`: another one gave it too.
     first: Option<Source>,
     several: bool,
+    /// A contact or the person gave it.
+    vouched: bool,
     /// A link to it opened, and no call failed since.
     pub answered: bool,
 }
@@ -90,12 +100,14 @@ impl Pooled {
             peer,
             first: None,
             several: false,
+            vouched: false,
             answered: false,
         }
     }
 
     /// One more source of this address.
     pub fn add(&mut self, source: Source) {
+        self.vouched |= source.is_vouched();
         match self.first {
             None => self.first = Some(source),
             Some(first) if first != source => self.several = true,
@@ -115,7 +127,7 @@ impl Pooled {
 
 /// Which of `callable` to call, `want` at most: those that answered first,
 /// then in the order of `rank` (the mesh's, which rotates), never more than
-/// [`MAX_PER_SOURCE`] of the neighbours from one listing or one answer alone,
+/// [`MAX_PER_SOURCE`] of the neighbours from one owner or one peer alone,
 /// `targeted` (linked or called now) included.
 pub fn choose(
     targeted: &[&Pooled],
@@ -155,7 +167,6 @@ pub struct Candidates {
     held: HashMap<OnionAddress, (Pooled, u64)>,
     /// Order of learning.
     next: u64,
-    next_answer: u64,
 }
 
 /// How many only.
@@ -180,15 +191,11 @@ impl Candidates {
         self.held.is_empty()
     }
 
-    /// A new source for the next `Peers` answer.
-    pub fn next_answer(&mut self) -> Source {
-        self.next_answer += 1;
-        Source::Answer(self.next_answer)
-    }
-
     /// Learns `peer` from `source`. Full, one leaves for it: never one in
-    /// `busy` (linked or called now); those that never answered first, the
-    /// oldest first. `false` if none could leave.
+    /// `busy` (linked or called now); those no contact nor the person gave
+    /// first, then those that never answered, the oldest first: a stranger's
+    /// answers cannot push out what a contact gave. `false` if none could
+    /// leave.
     pub fn learn(
         &mut self,
         peer: OnionAddress,
@@ -202,7 +209,7 @@ impl Candidates {
         if self.held.len() >= MAX_CANDIDATES {
             let leaves = (self.held.iter())
                 .filter(|(peer, _)| !busy.contains(*peer))
-                .min_by_key(|(_, (pooled, order))| (pooled.answered, *order))
+                .min_by_key(|(_, (pooled, order))| (pooled.vouched, pooled.answered, *order))
                 .map(|(peer, _)| *peer);
             let Some(leaves) = leaves else {
                 return false;
@@ -228,12 +235,12 @@ impl Candidates {
                 free.insert((pooled, order));
             }
         }
-        // One beyond the bound at most, for a link that opened: the oldest
-        // that never answered leaves for it, else the oldest.
+        // One beyond the bound at most, for a link that opened: one leaves
+        // for it, in the same order as for `learn`.
         if self.held.len() > MAX_CANDIDATES {
             let leaves = (self.held.iter())
                 .filter(|(other, _)| **other != peer)
-                .min_by_key(|(_, (pooled, order))| (pooled.answered, *order))
+                .min_by_key(|(_, (pooled, order))| (pooled.vouched, pooled.answered, *order))
                 .map(|(peer, _)| *peer);
             if let Some(leaves) = leaves {
                 self.held.remove(&leaves);

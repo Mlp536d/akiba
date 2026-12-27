@@ -102,7 +102,8 @@ fn apply(event: &Event, ui: &AppWindow) {
         | Event::RoomInviteOver(_)
         | Event::Directory(_)
         | Event::LobbyAddress(_)
-        | Event::LobbyAddressUnreachable => {}
+        | Event::LobbyAddressUnreachable
+        | Event::LobbyAddressBusy => {}
     }
 }
 

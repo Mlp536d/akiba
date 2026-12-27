@@ -16,7 +16,8 @@ use akiba_proto::identity::{Identity, Nick, PublicIdentity};
 use akiba_proto::listing::ListingId;
 use akiba_proto::message::{MessageId, MessageKey, Timestamp};
 use akiba_proto::public::{
-    MAX_PUBLIC_FRAME_BYTES, PublicBody, PublicMessage, Purpose, encode_body, encode_opening,
+    MAX_PUBLIC_FRAME_BYTES, PublicBody, PublicMessage, Purpose, decode_body, encode_body,
+    encode_opening,
 };
 use akiba_store::kdf::KdfParams;
 use akiba_store::profile::Profile;
@@ -417,9 +418,19 @@ async fn open(net: &MemNetwork, address: &OnionAddress, purpose: Purpose) -> Dup
     stream
 }
 
-/// Nothing comes back and the connection stays open for `time`.
+/// Nothing comes back but answers to `PeersWanted` (an empty `Peers`, a
+/// directory link's answer once a minute since task 11), and the connection
+/// stays open for `time`.
 async fn stays_open(stream: &mut DuplexStream, time: Duration) -> bool {
-    timeout(time, read_frame(stream)).await.is_err()
+    let end = Instant::now() + time;
+    loop {
+        let left = end.saturating_duration_since(Instant::now());
+        match timeout(left, read_frame(stream)).await {
+            Err(_) => return true,
+            Ok(Ok(frame)) if matches!(decode_body(&frame), Ok(PublicBody::Peers(_))) => {}
+            Ok(_) => return false,
+        }
+    }
 }
 
 /// The connection is closed within a second.

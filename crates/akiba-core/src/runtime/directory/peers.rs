@@ -16,6 +16,10 @@ use crate::events::PastedAddress;
 
 /// One `PeersWanted` of a link answered per period at most.
 const PEERS_PERIOD: Duration = Duration::from_secs(60);
+/// A pasted address whose link says nothing of the directory for this long
+/// is no Akiba session: the person is told. An Akiba session answers the
+/// `PeersWanted` sent as the link opens within a few seconds over Tor.
+const PASTED_ANSWER: Duration = Duration::from_secs(30);
 
 fn key(address: &OnionAddress) -> Option<OnionKey> {
     OnionKey::from_bytes(&address.to_bytes())
@@ -49,7 +53,9 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
 
     /// The addresses of the neighbours and of the beacons held, but this
     /// node's and the asker's: once per [`PEERS_PERIOD`] and link, within its
-    /// share of frames. Asked sooner, it answers nothing, and the link stays.
+    /// share of frames, even when there are none, so that a node that pasted
+    /// this address learns it reached a session. Asked sooner, it answers
+    /// nothing, and the link stays.
     pub(super) fn answer_peers(&mut self, id: u64) {
         let now = self.now();
         let run = &mut self.directory;
@@ -66,9 +72,6 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         let neighbours: Vec<OnionKey> = run.neighbours().iter().filter_map(key).collect();
         let beacons: Vec<OnionKey> = run.book.peers().iter().filter_map(key).collect();
         let peers = addresses(None, &neighbours, &beacons, &except, MAX_PEERS, shuffled());
-        if peers.is_empty() {
-            return;
-        }
         let Some(link) = run.links.get_mut(&id) else {
             return;
         };
@@ -83,17 +86,20 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         }
     }
 
-    /// A `Peers` answer on `id`: candidates, all of one source, if this side
-    /// asked; dropped otherwise.
+    /// A `Peers` answer on `id`: candidates, all of one source, the peer
+    /// that answered, if this side asked; dropped otherwise.
     pub(super) fn take_peers(&mut self, id: u64, peers: Vec<OnionKey>) {
         let me = self.public.address();
         let run = &mut self.directory;
-        let asked = run.links.get_mut(&id).map(|l| std::mem::take(&mut l.asked));
-        if asked != Some(true) {
+        let Some(link) = run.links.get_mut(&id) else {
+            return;
+        };
+        // Only links this side called ask: theirs has an address.
+        let (true, Some(by)) = (std::mem::take(&mut link.asked), link.peer) else {
             debug!("peers nobody asked for: dropped");
             return;
-        }
-        let source = run.candidates.next_answer();
+        };
+        let source = Source::Answer(by);
         let busy = run.busy();
         for peer in peers {
             match OnionAddress::from_bytes(&peer.to_bytes()) {
@@ -117,10 +123,54 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         if pasted_only || failures >= FORGET_AFTER {
             run.candidates.forget(&peer);
         }
-        if run.pasted == Some(peer) {
-            run.pasted = None;
+        if run.pasted.as_ref().is_some_and(|p| p.address == peer) {
+            self.pasted_unreachable();
+        }
+    }
+
+    /// Whether `id` is the link to the address pasted last.
+    pub(super) fn pasted_link(&self, id: u64) -> bool {
+        (self.directory.pasted.as_ref()).is_some_and(|p| p.link == Some(id))
+    }
+
+    /// The address pasted last answered nothing of use: the person is told,
+    /// and may paste another.
+    pub(super) fn pasted_unreachable(&mut self) {
+        if self.directory.pasted.take().is_some() {
             debug!("pasted address not reached");
             self.out.push_back(Event::LobbyAddressUnreachable);
+        }
+    }
+
+    /// A body on the link `id`: if it is the pasted address's, it answered as
+    /// a session of the directory, or said it is busy.
+    pub(super) fn pasted_answered(&mut self, id: u64, body: &PublicBody) {
+        if !self.pasted_link(id) {
+            return;
+        }
+        match body {
+            PublicBody::Listings(_)
+            | PublicBody::Beacons(_)
+            | PublicBody::Peers(_)
+            | PublicBody::PeersWanted => self.directory.pasted = None,
+            PublicBody::Busy => {
+                self.directory.pasted = None;
+                debug!("pasted address busy");
+                self.out.push_back(Event::LobbyAddressBusy);
+            }
+            // Cut as a forgery: told when the link is over.
+            _ => {}
+        }
+    }
+
+    /// The link to the address pasted last said nothing of the directory
+    /// within [`PASTED_ANSWER`]: no Akiba session is behind it.
+    pub(super) fn pasted_silent(&mut self, now: Duration) {
+        let silent = (self.directory.pasted.as_ref())
+            .and_then(|p| p.link.filter(|_| now >= p.since + PASTED_ANSWER));
+        if let Some(id) = silent {
+            self.pasted_unreachable();
+            self.cut_directory_link(id);
         }
     }
 
@@ -150,7 +200,11 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
             run.pasted = None;
             return Ok(());
         }
-        run.pasted = Some(address);
+        run.pasted = Some(Pasted {
+            address,
+            link: None,
+            since: self.local.clock.mono(),
+        });
         let running = (run.calls.get(&address)).is_some_and(|c| c.running.is_some());
         if !running {
             debug!("pasted address called");
