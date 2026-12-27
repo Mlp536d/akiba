@@ -706,7 +706,10 @@ impl RoomState {
     /// is added and nobody leaves (`Add` and `Leave` are refused). `Op`, `Ban`
     /// and `Mute` may name anyone; a banned moderator loses the role, and
     /// nobody banned is appointed or muted. `Kick` only records that `who` is
-    /// put out of the session. The owner is never kicked, banned nor muted.
+    /// put out of the session. The owner is never kicked, banned nor muted,
+    /// and only the owner kicks, bans, mutes or deops a moderator: every loss
+    /// of a role is signed by the owner, whose operation then makes its
+    /// branch win (ADR 0014, point 7).
     pub fn apply_public(
         &self,
         author: PublicIdentity,
@@ -736,6 +739,12 @@ impl RoomState {
         }
         let protected = |who: &PublicIdentity| self.owner.as_ref() == Some(who);
         let banned = |who: &PublicIdentity| self.ban_index(who).is_ok();
+        if let RoomOp::Kick(who) | RoomOp::Ban { who, .. } | RoomOp::Mute { who, .. } = op
+            && !owner
+            && self.moderators.contains(who)
+        {
+            return Err(OpRefusal::NotAllowed);
+        }
 
         let mut next = self.clone();
         match op {

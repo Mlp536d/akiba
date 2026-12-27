@@ -226,7 +226,7 @@ fn two_ops_at_the_same_seq_keep_the_owner_one_everywhere() {
     assert_eq!(
         first[0][2],
         Applied::Conflict {
-            kept: Box::new(by_kenji.clone()),
+            kept: vec![by_kenji.clone()],
             dropped: vec![by_lina.clone(), after_lina.clone()],
         }
     );
@@ -234,7 +234,7 @@ fn two_ops_at_the_same_seq_keep_the_owner_one_everywhere() {
     assert_eq!(
         first[1][1],
         Applied::Conflict {
-            kept: Box::new(by_kenji.clone()),
+            kept: vec![by_kenji.clone()],
             dropped: vec![by_noor.clone()],
         }
     );
@@ -244,7 +244,7 @@ fn two_ops_at_the_same_seq_keep_the_owner_one_everywhere() {
     assert_eq!(
         first[2][2],
         Applied::Conflict {
-            kept: Box::new(by_lina.clone()),
+            kept: vec![by_lina.clone()],
             dropped: vec![by_noor.clone()],
         }
     );
@@ -272,7 +272,7 @@ fn the_dropped_op_is_proposed_again_if_still_valid() {
     let Applied::Conflict { kept, dropped } = offer(&mut at_lina, &his) else {
         panic!("kenji's op is kept");
     };
-    assert_eq!(*kept, his);
+    assert_eq!(kept, vec![his.clone()]);
     assert_eq!(dropped, vec![hers.clone(), after.clone()]);
     assert!(at_lina.state().bans.is_empty());
 
@@ -414,7 +414,7 @@ fn a_banned_moderator_loses_the_role() {
     let mut chain = staffed_chain();
     push(
         &mut chain,
-        &noor(),
+        &kenji(),
         RoomOp::Mute {
             who: lina().public(),
             until: mute_until(T),
@@ -450,6 +450,215 @@ fn a_banned_moderator_loses_the_role() {
         chain.state().moderators,
         vec![noor().public(), lina().public()]
     );
+}
+
+/// Variants of `op` by `by` after `after`, dated a little earlier each time,
+/// until `count` of them hash smaller than `than`.
+fn ground(
+    by: &Identity,
+    after: (u64, [u8; 32]),
+    text: &str,
+    than: [u8; 32],
+    count: usize,
+) -> Vec<SignedPublicOp> {
+    let mut found = Vec::new();
+    for k in 1.. {
+        let mut op = signed_after(by, after, topic(&format!("{text} {k}"))).op;
+        op.at = Timestamp(T.0 - k);
+        let signed = SignedPublicOp::sign(by, op);
+        if signed.hash() < than {
+            found.push(signed);
+            if found.len() == count {
+                return found;
+            }
+        }
+    }
+    unreachable!()
+}
+
+/// `node` offered each of `branches`, in order, again until nothing moves.
+fn deliver_branches(node: &mut PublicChain, branches: &[Vec<SignedPublicOp>]) {
+    loop {
+        let head = node.head();
+        for branch in branches {
+            node.offer_branch(branch.clone(), T);
+        }
+        if node.head() == head {
+            return;
+        }
+    }
+}
+
+/// kenji appoints lina, lina sets the topic, then kenji takes her role
+/// with `removal`. lina then grinds variants of her topic, alone and as
+/// branches: no node gives her the role back.
+fn a_removed_moderator_never_takes_the_role_back(removal: RoomOp) {
+    let mut chain = chain();
+    let appoint = push(&mut chain, &kenji(), RoomOp::Op(lina().public()));
+    let hers = push(&mut chain, &lina(), topic("oolong"));
+    let removed = push(&mut chain, &kenji(), removal);
+    assert!(!chain.state().moderators.contains(&lina().public()));
+    let head = chain.head();
+
+    let variants = ground(&lina(), (1, appoint.hash()), "oolong", hers.hash(), 4);
+    let mut branches: Vec<Vec<SignedPublicOp>> = variants.iter().map(|v| vec![v.clone()]).collect();
+    // A longer branch of hers, on her smallest variant.
+    let base = &variants[0];
+    let more = signed_after(&lina(), (2, base.hash()), ban(&noor(), "noor"));
+    let still = signed_after(&lina(), (3, more.hash()), ban(&tao(), "tao"));
+    branches.push(vec![base.clone(), more.clone()]);
+    branches.push(vec![base.clone(), more, still]);
+    let mut nodes = vec![chain.clone(), chain.clone(), chain.clone()];
+    for (i, node) in nodes.iter_mut().enumerate() {
+        let mut order = branches.clone();
+        order.rotate_left(i);
+        if i == 2 {
+            order.reverse();
+        }
+        for branch in &order {
+            let result = node.offer_branch(branch.clone(), T);
+            assert!(
+                matches!(result, Applied::Conflict { ref kept, .. } if kept.contains(&removed)),
+                "{result:?}"
+            );
+        }
+        deliver_branches(node, &order);
+        assert_eq!(node.head(), head);
+        assert!(!node.state().moderators.contains(&lina().public()));
+    }
+    agree(&nodes);
+}
+
+#[test]
+fn a_banned_moderator_who_grinds_her_old_op_stays_banned() {
+    a_removed_moderator_never_takes_the_role_back(ban(&lina(), "lina"));
+}
+
+#[test]
+fn a_deopped_moderator_who_grinds_her_old_op_stays_deopped() {
+    a_removed_moderator_never_takes_the_role_back(RoomOp::Deop(lina().public()));
+}
+
+#[test]
+fn a_moderator_cannot_remove_another_moderator() {
+    let mut chain = staffed_chain();
+    for op in [
+        RoomOp::Kick(lina().public()),
+        ban(&lina(), "lina"),
+        RoomOp::Mute {
+            who: lina().public(),
+            until: mute_until(T),
+        },
+        RoomOp::Deop(lina().public()),
+    ] {
+        let signed = next(&chain, &noor(), op.clone());
+        assert_eq!(
+            offer(&mut chain, &signed),
+            Applied::Refused(OpRefusal::NotAllowed),
+            "{op:?}"
+        );
+    }
+    assert_eq!(
+        chain.state().moderators,
+        vec![lina().public(), noor().public()]
+    );
+    // On a participant, a moderator still may; on a moderator, the owner.
+    push(&mut chain, &noor(), RoomOp::Kick(sam().public()));
+    push(&mut chain, &noor(), ban(&sam(), "sam"));
+    push(&mut chain, &kenji(), RoomOp::Kick(lina().public()));
+    push(&mut chain, &kenji(), ban(&lina(), "lina"));
+    assert_eq!(chain.state().moderators, vec![noor().public()]);
+}
+
+#[test]
+fn a_branch_with_an_owner_op_beats_a_moderator_op_in_every_order() {
+    let (base, _) = staffed();
+    let head = base.head();
+    // noor (appointed second), then kenji on hers; lina (appointed first)
+    // alone at the same seq. Op by op, lina's beats noor's; as branches,
+    // kenji's makes noor's branch win.
+    let by_noor = signed_after(&noor(), head, ban(&mika(), "mika"));
+    let by_kenji = signed_after(&kenji(), (3, by_noor.hash()), topic("black tea"));
+    let by_lina = signed_after(&lina(), head, topic("oolong only"));
+    let theirs = vec![by_noor.clone(), by_kenji.clone()];
+    let alone = vec![by_lina.clone()];
+
+    let mut lone = base.clone();
+    assert_eq!(lone.offer_branch(alone.clone(), T), Applied::New);
+    assert_eq!(
+        offer(&mut lone, &by_noor),
+        Applied::Conflict {
+            kept: alone.clone(),
+            dropped: vec![by_noor.clone()],
+        }
+    );
+    assert_eq!(
+        lone.offer_branch(theirs.clone(), T),
+        Applied::Conflict {
+            kept: theirs.clone(),
+            dropped: alone.clone(),
+        }
+    );
+    let mut both = base.clone();
+    assert_eq!(both.offer_branch(theirs.clone(), T), Applied::New);
+    assert_eq!(
+        both.offer_branch(alone.clone(), T),
+        Applied::Conflict {
+            kept: theirs.clone(),
+            dropped: alone.clone(),
+        }
+    );
+
+    // Three nodes, every order, single ops and branches mixed.
+    let pieces = [
+        alone.clone(),
+        vec![by_noor.clone()],
+        vec![by_kenji.clone()],
+        theirs.clone(),
+    ];
+    let orders: [[usize; 4]; 6] = [
+        [0, 1, 2, 3],
+        [3, 2, 1, 0],
+        [1, 0, 3, 2],
+        [2, 3, 0, 1],
+        [0, 3, 1, 2],
+        [1, 2, 0, 3],
+    ];
+    let mut nodes = Vec::new();
+    for order in orders {
+        let mut node = base.clone();
+        let order: Vec<_> = order.iter().map(|&i| pieces[i].clone()).collect();
+        deliver_branches(&mut node, &order);
+        nodes.push(node);
+    }
+    agree(&nodes);
+    assert_eq!(nodes[0].head(), (4, by_kenji.hash()));
+    // The two sides, swapping their branches from the fork, end alike.
+    let (mut one, mut two) = (base.clone(), base.clone());
+    one.offer_branch(alone.clone(), T);
+    two.offer_branch(theirs.clone(), T);
+    let (sent_one, sent_two) = (one.since(2), two.since(2));
+    one.offer_branch(sent_two, T);
+    two.offer_branch(sent_one, T);
+    agree(&[one, two]);
+}
+
+#[test]
+fn known_limit_a_former_owner_can_undo_his_own_transfer() {
+    // kenji hands the room to lina; then signs, in place of his transfer,
+    // another op of his with a smaller hash. Both rank as the owner at the
+    // fork, and lina's ops after it no higher than a moderator: kenji's
+    // branch wins by its hash, and he is the owner again. The same residual
+    // as in private rooms (ADR 0014): an author moves only what they did.
+    let (mut chain, _) = staffed();
+    let fork = chain.head();
+    let transfer = push(&mut chain, &kenji(), RoomOp::Transfer(lina().public()));
+    push(&mut chain, &lina(), topic("lina's now"));
+    assert_eq!(chain.state().owner, Some(lina().public()));
+    let mine = ground(&kenji(), fork, "still mine", transfer.hash(), 1).remove(0);
+    assert!(matches!(offer(&mut chain, &mine), Applied::Conflict { .. }));
+    assert_eq!(chain.state().owner, Some(kenji().public()));
+    assert_eq!(chain.head(), (3, mine.hash()));
 }
 
 fn fast_store(dir: &Path) -> EncryptedStore {
@@ -512,7 +721,7 @@ fn followed_public_rooms_are_sealed_on_disk() {
     assert_eq!(
         followed.chain.offer(his.clone(), T),
         Applied::Conflict {
-            kept: Box::new(his.clone()),
+            kept: vec![his.clone()],
             dropped: vec![hers],
         }
     );

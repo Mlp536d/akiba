@@ -1,12 +1,13 @@
 //! Operations of a public room: any input either decodes or is refused, never
 //! panics, and what decodes encodes back to the same value within its bound.
-//! A decoded operation is offered to a chain as it is, then signed again by its
-//! owner at its head. The input is also read three bytes at a time as changes
-//! made by the owner, two moderators or a participant, at any place of the
-//! chain: offering them never panics, what is proposed again after a conflict
-//! is taken, the state stays a public one, the chain reads back from its
-//! genesis, and another node given every operation in the reverse order ends
-//! with the same chain.
+//! A decoded operation is offered to a chain as it is and as a branch, then
+//! signed again by its owner at its head. The input is also read three bytes
+//! at a time as changes made by the owner, two moderators or a participant, on
+//! one of three nodes, at any place of its chain, and now and then a node
+//! takes another's chain as a branch: offering never panics, what is proposed
+//! again after a conflict is taken, the state stays a public one, each chain
+//! reads back from its genesis, and the nodes swapping their chains end alike,
+//! as does a fourth given them in the reverse order.
 #![no_main]
 
 use std::sync::OnceLock;
@@ -86,9 +87,27 @@ fn check(chain: &PublicChain) {
     assert!(restored.state() == chain.state());
 }
 
+/// Each node offered the chain of each other, until nothing moves: true if
+/// they all end alike within `rounds`.
+fn sync(nodes: &mut [PublicChain], rounds: usize) -> bool {
+    for _ in 0..rounds {
+        let heads: Vec<_> = nodes.iter().map(PublicChain::head).collect();
+        for from in 0..nodes.len() {
+            let branch = nodes[from].since(0);
+            for to in (0..nodes.len()).filter(|&to| to != from) {
+                let _ = nodes[to].offer_branch(branch.clone(), NOW);
+            }
+        }
+        let now: Vec<_> = nodes.iter().map(PublicChain::head).collect();
+        if now == heads && now.iter().all(|h| *h == now[0]) {
+            return true;
+        }
+    }
+    false
+}
+
 fuzz_target!(|data: &[u8]| {
-    let mut chain = fresh();
-    let mut offered: Vec<SignedPublicOp> = Vec::new();
+    let mut nodes = vec![fresh(), fresh(), fresh()];
 
     if let Ok(op) = SignedPublicOp::decode(data) {
         let bytes = op.encode();
@@ -97,20 +116,24 @@ fuzz_target!(|data: &[u8]| {
         assert!(op.op.seq >= 1);
         let _ = op.verify();
         let _ = op.hash();
-        let _ = chain.offer(op.clone(), NOW);
+        let _ = nodes[0].offer(op.clone(), NOW);
+        let _ = nodes[0].offer_branch(vec![op.clone(), op.clone()], NOW);
         let mut inner = op.op;
         inner.room = ROOM;
         inner.seq = 1;
         inner.prev = genesis_hash(&ROOM, &genesis());
         inner.author = people()[0].public();
         let signed = SignedPublicOp::sign(&people()[0], inner);
-        let _ = chain.offer(signed.clone(), NOW);
-        offered.push(signed);
+        let _ = nodes[0].offer(signed, NOW);
     }
 
+    // Each change made on one of three nodes, at any place of its chain;
+    // now and then a node takes the chain of the next one, as a branch.
     for chunk in data.chunks_exact(3).take(MAX_CHANGES) {
         let [kind, who, place] = [chunk[0], chunk[1], chunk[2]];
         let author = &people()[usize::from(who & 0x03)];
+        let at_node = usize::from((who >> 2) & 0x03) % nodes.len();
+        let chain = &nodes[at_node];
         let ops = chain.since(0);
         let k = usize::from(place) % (ops.len() + 1);
         let prev = match k.checked_sub(1) {
@@ -133,31 +156,36 @@ fuzz_target!(|data: &[u8]| {
                 at,
             },
         );
-        offered.push(signed.clone());
+        let chain = &mut nodes[at_node];
         if let Applied::Conflict { dropped, .. } = chain.offer(signed, NOW) {
             for me in people() {
                 for again in chain.propose_again(me, &dropped) {
-                    offered.push(again.clone());
                     assert!(chain.offer(again, NOW) == Applied::New);
                 }
             }
         }
         assert!(chain.state().is_valid_public());
+        if kind & 0x40 != 0 {
+            let from = (at_node + 1) % nodes.len();
+            let branch = nodes[from].since(0);
+            let _ = nodes[at_node].offer_branch(branch, NOW);
+            assert!(nodes[at_node].state().is_valid_public());
+        }
     }
-    check(&chain);
+    for node in &nodes {
+        check(node);
+    }
 
-    // Another node, given everything in the reverse order, again and again
-    // as a catch-up would, until nothing moves.
+    // Swapping their chains, the three end alike; so does a fourth given
+    // their chains of before, in the reverse order.
+    let before: Vec<_> = nodes.iter().map(|node| node.since(0)).collect();
+    assert!(sync(&mut nodes, 8), "the nodes do not agree");
     let mut other = fresh();
-    loop {
-        let head = other.head();
-        for op in offered.iter().rev() {
-            let _ = other.offer(op.clone(), NOW);
-        }
-        if other.head() == head {
-            break;
+    for _ in 0..8 {
+        for branch in before.iter().rev() {
+            let _ = other.offer_branch(branch.clone(), NOW);
         }
     }
-    assert!(other.head() == chain.head());
-    assert!(other.state() == chain.state());
+    assert!(other.head() == nodes[0].head());
+    assert!(other.state() == nodes[0].state());
 });

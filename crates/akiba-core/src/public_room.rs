@@ -3,13 +3,21 @@
 //! [`RoomState::apply_public`] on the state it follows.
 //!
 //! Every node keeps the same chain whatever the order the operations arrive
-//! in. Two operations at the same `seq`, after the same one: the one kept is
-//! the one whose author ranks first in the state they both follow (the owner,
-//! then the moderator appointed first), then the one of the smaller hash, as
-//! ADR 0014 chooses between two commits. The other goes, and everything built
-//! on it; its author makes it again if it still holds
+//! in. Two branches from the same operation: the one kept is chosen as ADR
+//! 0014 (point 7) chooses between two branches of commits. The key of a
+//! branch is the best rank among its operations, then the hash of its first
+//! one; the smaller key wins. The rank of an operation is the worse of two:
+//! its author's rank in the state at the fork, which both sides know (nobody
+//! counts higher than then), and its author's rank in the state it follows on
+//! its own branch (a role lost since no longer counts). The losing branch
+//! goes; its authors make their operations again if they still hold
 //! ([`PublicChain::propose_again`]). An operation whose `prev` this node does
-//! not have is refused: the catch-up brings it back in order.
+//! not have is refused: the catch-up brings it back, as a branch.
+//!
+//! A moderator never takes the role of another (only the owner kicks, bans,
+//! mutes or deops a moderator), so every loss of a role is signed by the
+//! owner, and the branch holding it wins over any branch of the one who lost
+//! it.
 
 use std::fmt;
 
@@ -18,27 +26,28 @@ use akiba_proto::identity::Identity;
 use akiba_proto::listing::ListingId;
 use akiba_proto::message::Timestamp;
 use akiba_proto::public::{PublicOp, PublicOpError, SignedPublicOp, genesis_hash};
-use akiba_proto::room::{OpRefusal, RoomState};
+use akiba_proto::room::{Authority, OpRefusal, Rank, RoomState};
 
 /// Operations of one public room at most: past it, none is taken. A room
-/// changes its state seldom; a snapshot would let it go on (not yet).
+/// changes its state seldom; a snapshot would let it go on (not yet). It is
+/// also the longest branch taken at once.
 pub const MAX_PUBLIC_OPS: usize = 4096;
 /// A state is kept every this many operations: an operation offered deep in
 /// the chain is checked from the one before it, never from the genesis.
 const CHECKPOINT: usize = 64;
 
-/// What became of an operation offered.
+/// What became of a branch offered.
 #[derive(Clone, PartialEq, Eq)]
 pub enum Applied {
     /// Taken, on the head: to pass on.
     New,
     /// Already held.
     Old,
-    /// Another at its `seq`, after the same one: `kept` is the one the chain
-    /// holds now. `dropped`, in order: the one offered if it lost; otherwise
-    /// the one it replaced and every one after it.
+    /// Another branch from the same operation. `kept`: the branch the chain
+    /// holds from the fork now; `dropped`: the other, in order (the one
+    /// offered if it lost).
     Conflict {
-        kept: Box<SignedPublicOp>,
+        kept: Vec<SignedPublicOp>,
         dropped: Vec<SignedPublicOp>,
     },
     /// Its author may not make it on the state it follows.
@@ -53,7 +62,14 @@ impl fmt::Debug for Applied {
         match self {
             Applied::New => f.write_str("New"),
             Applied::Old => f.write_str("Old"),
-            Applied::Conflict { dropped, .. } => write!(f, "Conflict({} dropped)", dropped.len()),
+            Applied::Conflict { kept, dropped } => {
+                write!(
+                    f,
+                    "Conflict({} kept, {} dropped)",
+                    kept.len(),
+                    dropped.len()
+                )
+            }
             Applied::Refused(r) => write!(f, "Refused({r:?})"),
             Applied::Invalid(i) => write!(f, "Invalid({i:?})"),
         }
@@ -71,11 +87,12 @@ pub enum Invalid {
     /// Dated past this clock by more than [`MAX_FUTURE_SKEW`].
     #[error("dated ahead of this clock")]
     Ahead,
-    /// Its `prev` is not the operation this chain holds before its `seq`, or
-    /// it comes after one this chain lacks.
+    /// Its `prev` is not the operation this chain holds before its `seq`, it
+    /// comes after one this chain lacks, or a branch that does not follow
+    /// itself.
     #[error("not after an operation of this chain")]
     BrokenPrev,
-    /// The chain holds [`MAX_PUBLIC_OPS`].
+    /// The chain would hold more than [`MAX_PUBLIC_OPS`].
     #[error("too many operations in this room")]
     Full,
     /// A chain read back that does not follow from its genesis.
@@ -96,7 +113,34 @@ fn millis(d: std::time::Duration) -> u64 {
     u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
 }
 
+/// The rank of an operation at a fork: the worse of its author's rank by the
+/// authority of the fork and of `own`, its rank in the state it follows.
+fn rank_at(fork: &Authority, op: &SignedPublicOp, own: Rank) -> Rank {
+    fork.rank(&op.op.author).max(own)
+}
+
+/// A branch checked on the state of its fork, ready to be taken.
+struct Replayed {
+    /// Who was in charge at the fork.
+    fork: Authority,
+    /// Each operation's rank in the state it follows.
+    own: Vec<Rank>,
+    hashes: Vec<[u8; 32]>,
+    /// The states after the operations that end a checkpoint, in order.
+    checkpoints: Vec<RoomState>,
+    last: RoomState,
+}
+
 /// The operations of a public room since its genesis, and the state they make.
+///
+/// Known limit, as in private rooms (ADR 0014): ranks tie between two
+/// branches of the same author, and the smaller hash wins. An author can sign
+/// another operation in place of one of their own and grind its hash: it only
+/// moves what they did themselves, as long as nothing better ranked follows
+/// on the branch held. Notably, a former owner can undo their own `Transfer`
+/// or `Abandon` this way, the operations of the new owner ranking no higher
+/// than what that owner was at the fork (see the test
+/// `known_limit_a_former_owner_can_undo_his_own_transfer`).
 #[derive(Clone)]
 pub struct PublicChain {
     room: ListingId,
@@ -105,6 +149,8 @@ pub struct PublicChain {
     ops: Vec<SignedPublicOp>,
     /// `hashes[i]` is the hash of `ops[i]`.
     hashes: Vec<[u8; 32]>,
+    /// `own[i]`: the rank of the author of `ops[i]` in the state it follows.
+    own: Vec<Rank>,
     /// `checkpoints[k]`: the state after the first `k * CHECKPOINT` ops.
     checkpoints: Vec<RoomState>,
     state: RoomState,
@@ -133,6 +179,7 @@ impl PublicChain {
             genesis,
             ops: Vec::new(),
             hashes: Vec::new(),
+            own: Vec::new(),
         })
     }
 
@@ -144,16 +191,11 @@ impl PublicChain {
         ops: Vec<SignedPublicOp>,
     ) -> Result<PublicChain, Invalid> {
         let mut chain = PublicChain::new(room, genesis)?;
-        for op in ops {
-            if op.op.seq != chain.len() + 1 || chain.check(&op).is_err() {
-                return Err(Invalid::Damaged);
-            }
-            let next = chain.state.apply_public(op.op.author, &op.op.op);
-            let next = next.map_err(|_| Invalid::Damaged)?;
-            let hash = op.hash();
-            chain.push(op, hash, next);
+        // No clock: dated as they were taken.
+        match chain.offer_branch(ops, Timestamp(u64::MAX)) {
+            Applied::New | Applied::Old => Ok(chain),
+            _ => Err(Invalid::Damaged),
         }
-        Ok(chain)
     }
 
     pub fn room(&self) -> ListingId {
@@ -219,81 +261,158 @@ impl PublicChain {
         Ok(state)
     }
 
-    /// What every operation must be, before the rules: of this room, after
-    /// an operation of this chain, in its form and signed by its author.
-    fn check(&self, signed: &SignedPublicOp) -> Result<(), Invalid> {
-        let op = &signed.op;
-        if op.room != self.room {
+    /// Of this room, each after the one before it.
+    fn check_branch(&self, branch: &[SignedPublicOp]) -> Result<(), Invalid> {
+        if branch.iter().any(|op| op.op.room != self.room) {
             return Err(Invalid::WrongRoom);
         }
-        let follows = op
-            .seq
-            .checked_sub(1)
-            .and_then(|before| self.hash_at(before));
-        if follows != Some(op.prev) {
+        let linked = branch.windows(2).all(|w| {
+            w[0].op.seq.checked_add(1) == Some(w[1].op.seq) && w[1].op.prev == w[0].hash()
+        });
+        if !linked {
             return Err(Invalid::BrokenPrev);
         }
-        if op.seq > self.len() && self.ops.len() >= MAX_PUBLIC_OPS {
-            return Err(Invalid::Full);
-        }
-        signed.verify().map_err(Invalid::from)
+        Ok(())
     }
 
-    fn push(&mut self, signed: SignedPublicOp, hash: [u8; 32], next: RoomState) {
-        self.hashes.push(hash);
-        self.ops.push(signed);
-        if self.ops.len().is_multiple_of(CHECKPOINT) {
-            self.checkpoints.push(next.clone());
+    /// `branch` applied on the state after the first `fork` operations, each
+    /// by its author on the state it follows.
+    fn replay(
+        &self,
+        fork: usize,
+        branch: &[SignedPublicOp],
+        hashes: Vec<[u8; 32]>,
+    ) -> Result<Replayed, Applied> {
+        let mut state = self.state_after(fork).map_err(Applied::Invalid)?;
+        let authority = state.authority();
+        let mut own = Vec::with_capacity(branch.len());
+        let mut checkpoints = Vec::new();
+        for (i, op) in branch.iter().enumerate() {
+            own.push(state.authority().rank(&op.op.author));
+            state = (state.apply_public(op.op.author, &op.op.op)).map_err(Applied::Refused)?;
+            if (fork + i + 1).is_multiple_of(CHECKPOINT) {
+                checkpoints.push(state.clone());
+            }
         }
-        self.state = next;
+        Ok(Replayed {
+            fork: authority,
+            own,
+            hashes,
+            checkpoints,
+            last: state,
+        })
     }
 
-    /// Takes `signed` if it is of this chain, its date no further ahead of
-    /// `now` than the clocks may differ, and its author may make it on the
-    /// state it follows; see the module for two at the same `seq`.
+    /// Replaces the operations after the first `fork` with `branch`.
+    fn take(&mut self, fork: usize, branch: Vec<SignedPublicOp>, replayed: Replayed) {
+        self.ops.truncate(fork);
+        self.hashes.truncate(fork);
+        self.own.truncate(fork);
+        self.checkpoints.truncate(fork / CHECKPOINT + 1);
+        self.ops.extend(branch);
+        self.hashes.extend(replayed.hashes);
+        self.own.extend(replayed.own);
+        self.checkpoints.extend(replayed.checkpoints);
+        self.state = replayed.last;
+    }
+
+    /// The key of a branch from the fork after `fork` operations: its best
+    /// rank, then the hash of its first operation. The smaller key wins.
+    fn key<'a>(
+        authority: &Authority,
+        branch: impl Iterator<Item = (&'a SignedPublicOp, &'a Rank)>,
+        first: [u8; 32],
+    ) -> (Rank, [u8; 32]) {
+        let best = branch.map(|(op, own)| rank_at(authority, op, *own)).min();
+        (best.unwrap_or(Rank::Member), first)
+    }
+
+    /// Offers one operation: a branch of one.
     pub fn offer(&mut self, signed: SignedPublicOp, now: Timestamp) -> Applied {
-        let seq = signed.op.seq;
-        let hash = signed.hash();
-        if let Some(i) = seq.checked_sub(1).and_then(|i| usize::try_from(i).ok())
-            && self.hashes.get(i) == Some(&hash)
-        {
-            return Applied::Old;
+        self.offer_branch(vec![signed], now)
+    }
+
+    /// Offers `branch`, operations that follow each other, the first after
+    /// an operation of this chain (or the genesis). Those this chain holds
+    /// already are skipped; the others must all be of this room, dated no
+    /// further ahead of `now` than the clocks may differ, signed by their
+    /// authors, and each allowed on the state it follows: one that is not
+    /// refuses the whole branch. Then the branch is taken if it continues the
+    /// head, or if it wins over the one held from the same fork (see the
+    /// module).
+    ///
+    /// At most it costs, for [`MAX_PUBLIC_OPS`] operations offered: hashing
+    /// each twice, checking each signature, the rules once per operation
+    /// plus 63 from a checkpoint, a state kept every 64, and the ranks of the
+    /// branch held, already known.
+    pub fn offer_branch(&mut self, branch: Vec<SignedPublicOp>, now: Timestamp) -> Applied {
+        if branch.len() > MAX_PUBLIC_OPS {
+            return Applied::Invalid(Invalid::Full);
         }
-        if signed.op.at.0 > now.0.saturating_add(millis(MAX_FUTURE_SKEW)) {
-            return Applied::Invalid(Invalid::Ahead);
-        }
-        if let Err(e) = self.check(&signed) {
+        if let Err(e) = self.check_branch(&branch) {
             return Applied::Invalid(e);
         }
-        // `check` keeps `seq` within 1 ..= len + 1.
-        let before = usize::try_from(seq - 1).unwrap_or(usize::MAX);
-        let base = match self.state_after(before) {
-            Ok(state) => state,
-            Err(e) => return Applied::Invalid(e),
+        let hashes: Vec<[u8; 32]> = branch.iter().map(SignedPublicOp::hash).collect();
+        let held = branch
+            .iter()
+            .zip(&hashes)
+            .take_while(|(op, hash)| op.op.seq >= 1 && self.hash_at(op.op.seq) == Some(**hash))
+            .count();
+        let mut branch = branch;
+        let theirs = branch.split_off(held);
+        let hashes = hashes[held..].to_vec();
+        let Some(first) = theirs.first() else {
+            return Applied::Old;
         };
-        let next = match base.apply_public(signed.op.author, &signed.op.op) {
-            Ok(next) => next,
-            Err(refusal) => return Applied::Refused(refusal),
+        let follows = (first.op.seq.checked_sub(1)).and_then(|before| self.hash_at(before));
+        if follows != Some(first.op.prev) {
+            return Applied::Invalid(Invalid::BrokenPrev);
+        }
+        // The fork: the operations both sides hold, at most the head.
+        let fork = usize::try_from(first.op.seq - 1).unwrap_or(usize::MAX);
+        if fork.saturating_add(theirs.len()) > MAX_PUBLIC_OPS {
+            return Applied::Invalid(Invalid::Full);
+        }
+        let ahead = now.0.saturating_add(millis(MAX_FUTURE_SKEW));
+        if theirs.iter().any(|op| op.op.at.0 > ahead) {
+            return Applied::Invalid(Invalid::Ahead);
+        }
+        if let Some(Err(e)) = theirs
+            .iter()
+            .map(SignedPublicOp::verify)
+            .find(Result::is_err)
+        {
+            return Applied::Invalid(Invalid::from(e));
+        }
+        let replayed = match self.replay(fork, &theirs, hashes) {
+            Ok(replayed) => replayed,
+            Err(applied) => return applied,
         };
-        let Some(held) = self.ops.get(before) else {
-            self.push(signed, hash, next);
+        if fork == self.ops.len() {
+            self.take(fork, theirs, replayed);
             return Applied::New;
+        }
+        let (Some(ours), Some(own), Some(&first_held)) = (
+            self.ops.get(fork..),
+            self.own.get(fork..),
+            self.hashes.get(fork),
+        ) else {
+            return Applied::Invalid(Invalid::Damaged);
         };
-        let authority = base.authority();
-        let rank = |op: &SignedPublicOp, hash: [u8; 32]| (authority.rank(&op.op.author), hash);
-        let held_hash = self.hashes.get(before).copied().unwrap_or_default();
-        if rank(&signed, hash) > rank(held, held_hash) {
+        let authority = &replayed.fork;
+        let first_theirs = replayed.hashes.first().copied().unwrap_or([0xFF; 32]);
+        let their_key = PublicChain::key(authority, theirs.iter().zip(&replayed.own), first_theirs);
+        let our_key = PublicChain::key(authority, ours.iter().zip(own), first_held);
+        if our_key < their_key {
             return Applied::Conflict {
-                kept: Box::new(held.clone()),
-                dropped: vec![signed],
+                kept: ours.to_vec(),
+                dropped: theirs,
             };
         }
-        let dropped = self.ops.split_off(before);
-        self.hashes.truncate(before);
-        self.checkpoints.truncate(before / CHECKPOINT + 1);
-        self.push(signed.clone(), hash, next);
+        let dropped = ours.to_vec();
+        self.take(fork, theirs.clone(), replayed);
         Applied::Conflict {
-            kept: Box::new(signed),
+            kept: theirs,
             dropped,
         }
     }
