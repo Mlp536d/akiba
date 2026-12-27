@@ -22,11 +22,15 @@ export global Theme {
     out property <string> mono: "JetBrains Mono";
     // Only sharp when its size is a multiple of 9 physical pixels (see AppWindow).
     out property <string> title-font: "BM biscuit";
+    // The "A" of the Blocks font on its 9 by 9 grid, in one colour: tint it with `colorize`
+    // and draw it at a multiple of 9 physical pixels to keep it sharp (assets/logo).
+    out property <image> logo: @image-url("../../../assets/logo/logo.svg");
 }
 
 // Base of every window: no text falls back to a system font by mistake. Characters missing
 // from the embedded fonts (Japanese, emoji) still come from the system.
 export component AkibaWindow inherits Window {
+    icon: @image-url("../../../assets/logo/icon.svg");
     background: Theme.bg;
     default-font-family: Theme.mono;
     default-font-size: 13px;

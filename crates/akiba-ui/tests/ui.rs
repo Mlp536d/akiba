@@ -404,6 +404,9 @@ fn about_credits_the_fonts_and_the_wordlist() {
     for credit in [
         "BM Biscuit",
         "BitmapMania / cooz",
+        "Blocks font",
+        "fly half boy",
+        "CC BY-SA 3.0",
         "JetBrains Mono",
         "SIL Open Font License",
         "Electronic Frontier Foundation",
