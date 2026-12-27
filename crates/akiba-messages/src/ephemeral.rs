@@ -10,7 +10,7 @@ use akiba_proto::identity::PublicIdentity;
 use akiba_proto::message::{
     Lifetime, MessageError, MessageKey, RoomId, SignedMessage, Timestamp, clamp,
 };
-use akiba_proto::pow::Work;
+use akiba_proto::pow::Proofs;
 use akiba_proto::room_link::{Bucket, BucketSum, Held, KeyEntry};
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
@@ -73,7 +73,7 @@ struct Entry {
     expiry_wall: u64,
     /// The proof of work of a message of a public room: served with it, and
     /// gone with it.
-    work: Option<Work>,
+    proofs: Option<Proofs>,
 }
 
 /// In-memory store of ephemeral messages.
@@ -151,23 +151,23 @@ impl<C: Clock + Clone> EphemeralStore<C> {
         self.insert_entry(msg, max, None)
     }
 
-    /// [`EphemeralStore::insert_within`], with the proof of work of a message
-    /// of a public room, held as long as the message is. The work is the
-    /// caller's to check.
+    /// [`EphemeralStore::insert_within`], with the [`Proofs`] of a message of
+    /// a public room, held as long as the message is. They are the caller's to
+    /// check.
     pub fn insert_worked(
         &mut self,
         msg: SignedMessage,
         max: Lifetime,
-        work: Work,
+        proofs: Proofs,
     ) -> Result<InsertOutcome, EphemeralError> {
-        self.insert_entry(msg, max, Some(work))
+        self.insert_entry(msg, max, Some(proofs))
     }
 
     fn insert_entry(
         &mut self,
         msg: SignedMessage,
         max: Lifetime,
-        work: Option<Work>,
+        proofs: Option<Proofs>,
     ) -> Result<InsertOutcome, EphemeralError> {
         msg.verify().map_err(EphemeralError::Invalid)?;
         let Some(lifetime) = clamp(msg.message.mode, max).lifetime() else {
@@ -208,7 +208,7 @@ impl<C: Clock + Clone> EphemeralStore<C> {
                 msg,
                 deadline,
                 expiry_wall: expiry,
-                work,
+                proofs,
             },
         );
         *self.per_room.entry(room).or_insert(0) += 1;
@@ -242,11 +242,11 @@ impl<C: Clock + Clone> EphemeralStore<C> {
         live.then_some(&e.msg)
     }
 
-    /// The proof of work held with a live message, if it came with one.
-    pub fn work(&self, key: &MessageKey) -> Option<Work> {
+    /// The [`Proofs`] held with a live message, if it came with them.
+    pub fn proofs(&self, key: &MessageKey) -> Option<Proofs> {
         let e = self.entries.get(key)?;
         let live = self.clock.mono() < e.deadline && self.clock.wall().0 < e.expiry_wall;
-        live.then_some(e.work).flatten()
+        live.then_some(e.proofs).flatten()
     }
 
     /// Whether the message is stored, or was and is still remembered: it is not

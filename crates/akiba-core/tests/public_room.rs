@@ -777,6 +777,41 @@ fn followed_public_rooms_are_sealed_on_disk() {
 }
 
 #[test]
+fn a_followed_room_keeps_only_a_newer_listing_of_its_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = fast_store(dir.path());
+    let mut book = PublicRoomBook::load(&store).unwrap();
+    book.follow(&store, listing(), chain()).unwrap();
+    let signed = |change: &dyn Fn(&mut Listing)| {
+        let mut l = listing().listing;
+        change(&mut l);
+        SignedListing::sign(&kenji(), l)
+    };
+    let newer = signed(&|l| {
+        l.moderators = vec![noor().public()];
+        l.signed_at = Timestamp(T.0 + 1);
+    });
+    assert!(book.renew_listing(&store, &newer).unwrap());
+    // Not older, nor the same, nor of another name, nor of another room.
+    assert!(!book.renew_listing(&store, &listing()).unwrap());
+    assert!(!book.renew_listing(&store, &newer).unwrap());
+    let renamed = signed(&|l| {
+        l.name = RoomName::parse("coffee").unwrap();
+        l.signed_at = Timestamp(T.0 + 2);
+    });
+    assert!(!book.renew_listing(&store, &renamed).unwrap());
+    let elsewhere = signed(&|l| {
+        l.salt = [9; 32];
+        l.id = ListingId::derive(&kenji().public(), &l.salt);
+        l.signed_at = Timestamp(T.0 + 2);
+    });
+    assert!(!book.renew_listing(&store, &elsewhere).unwrap());
+    // Kept, sealed, read back.
+    let book = PublicRoomBook::load(&store).unwrap();
+    assert_eq!(book.get(&room()).unwrap().listing, newer);
+}
+
+#[test]
 fn public_room_types_never_show_content() {
     let (chain, ops) = staffed();
     let shown = [
@@ -1366,14 +1401,17 @@ fn many_new_profiles_push_out_only_the_least_recently_seen() {
         secret[31] = 1;
         Identity::from_secret_bytes(&secret).public()
     };
+    let work = |n: usize| ProfileWork::from_bytes(&[u8::try_from(n % 251).unwrap(); 24]);
     let mut profiles = ProfileWorks::new();
     for n in 0..MAX_PROFILES {
-        profiles.trust(&who(n));
+        profiles.trust(&who(n), &work(n));
     }
     // The first comes back: seen again, its work not checked twice.
-    assert!(profiles.check(&who(0), &ProfileWork::from_bytes(&[0; 24])));
+    assert!(profiles.check(&who(0), &ProfileWork::from_bytes(&[7; 24])));
+    // The work first checked is the one kept.
+    assert_eq!(profiles.work(&who(0)), Some(work(0)));
     // One more: only the least recently seen goes, not all.
-    profiles.trust(&who(MAX_PROFILES));
+    profiles.trust(&who(MAX_PROFILES), &work(MAX_PROFILES));
     assert!(profiles.knows(&who(0)));
     assert!(!profiles.knows(&who(1)));
     assert!(profiles.knows(&who(2)));
@@ -1381,7 +1419,7 @@ fn many_new_profiles_push_out_only_the_least_recently_seen() {
     assert!(profiles.knows(&who(MAX_PROFILES - 1)));
     // An attacker with many more solved profiles still leaves the recent ones.
     for n in MAX_PROFILES + 1..MAX_PROFILES + 100 {
-        profiles.trust(&who(n));
+        profiles.trust(&who(n), &work(n));
     }
     assert!(profiles.knows(&who(MAX_PROFILES + 50)));
     assert!(!profiles.knows(&who(50)));
@@ -1555,4 +1593,135 @@ async fn permanent_messages_are_served_after_a_restart_as_history_says() {
     for node in nodes {
         node.quit().await;
     }
+}
+
+/// kenji makes #tea, lina enters it: the two of them, and the room.
+async fn kenji_and_lina_in_tea(net: &MemNetwork, clock: &TokioClock) -> (Vec<Node>, RoomId) {
+    let kenji = Node::start(net.transport(), "kenji", clock.clone()).await;
+    let lina = Node::start(net.transport(), "lina", clock.clone()).await;
+    lina.command(paste(kenji.public)).await;
+    kenji.command(create_tea()).await;
+    let mut nodes = vec![kenji, lina];
+    assert!(wait_all(&mut nodes, s(120), |n| n.sees_online("tea")).await);
+    nodes[1].join("#tea").await;
+    assert!(wait_all(&mut nodes, s(120), |n| n.room("tea").is_some()).await);
+    let tea = nodes[0].room("tea").unwrap().room;
+    (nodes, tea)
+}
+
+/// Until the listing of #tea names `who` among those who keep it open.
+async fn wait_named(nodes: &mut [Node], who: PublicIdentity) -> bool {
+    wait_all(nodes, s(300), |n| {
+        (n.directory.iter())
+            .any(|e| e.listing.name.as_str() == "tea" && e.listing.moderators.contains(&who))
+    })
+    .await
+}
+
+/// sam comes through `host` alone, enters #tea and writes: `host` gets it.
+async fn sam_enters_through(net: &MemNetwork, clock: TokioClock, host: Node, tea: RoomId) {
+    let sam = Node::start(net.transport(), "sam", clock).await;
+    sam.command(paste(host.public)).await;
+    let mut nodes = vec![host, sam];
+    assert!(
+        wait_all(&mut nodes[1..], s(180), |n| n.sees_online("tea")).await,
+        "sam does not see the room open"
+    );
+    nodes[1].join("#tea").await;
+    assert!(
+        wait_all(&mut nodes[1..], s(180), |n| n
+            .room("tea")
+            .is_some_and(|r| r.open))
+        .await,
+        "sam is not in an open room: {:?}",
+        nodes[1].errors
+    );
+    nodes[1].say(tea, "hello there").await;
+    assert!(
+        wait_all(&mut nodes[..1], s(120), |n| n.heard("hello there")).await,
+        "the host did not get it: {:?}",
+        nodes[1].errors
+    );
+    for node in nodes {
+        node.quit().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_moderator_restarted_alone_keeps_a_public_room_open() {
+    let net = MemNetwork::new();
+    let clock = TokioClock(Instant::now());
+    let (mut nodes, tea) = kenji_and_lina_in_tea(&net, &clock).await;
+    let op = RoomOp::Op(nodes[1].me);
+    nodes[0]
+        .command(Command::ChangeRoom { room: tea, op })
+        .await;
+    let lina_id = nodes[1].me;
+    assert!(
+        wait_named(&mut nodes, lina_id).await,
+        "the listing does not name lina"
+    );
+    // kenji goes, then lina starts again: her own record keeps the listing.
+    nodes.remove(0).quit().await;
+    let (dir, me) = nodes.remove(0).stop().await;
+    let lina = Node::open(net.transport(), dir, me, clock.clone(), true).await;
+    let mut nodes = vec![lina];
+    wait_all(&mut nodes, s(5 * 60), |_| false).await;
+    assert!(
+        nodes[0].room("tea").is_some_and(|r| r.open),
+        "the room is closed after lina's restart"
+    );
+    sam_enters_through(&net, clock, nodes.remove(0), tea).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_permanent_message_reaches_a_newcomer_once_its_author_is_gone() {
+    let net = MemNetwork::new();
+    let clock = TokioClock(Instant::now());
+    let (mut nodes, tea) = kenji_and_lina_in_tea(&net, &clock).await;
+    nodes[1]
+        .say_as(tea, MessageMode::Permanent, "lina's recipe")
+        .await;
+    assert!(wait_all(&mut nodes, s(60), |n| n.heard("lina's recipe")).await);
+    // lina goes: only kenji is left to serve her message, and her work. Her
+    // attendance times out first: it cannot give her work to yuki.
+    nodes.remove(1).quit().await;
+    wait_all(&mut nodes, s(13 * 60), |_| false).await;
+    let yuki = Node::start(net.transport(), "yuki", clock).await;
+    yuki.command(paste(nodes[0].public)).await;
+    nodes.push(yuki);
+    assert!(wait_all(&mut nodes[1..], s(180), |n| n.sees_online("tea")).await);
+    nodes[1].join("#tea").await;
+    assert!(
+        wait_all(&mut nodes[1..], s(180), |n| n.heard("lina's recipe")).await,
+        "yuki missed lina's message: {:?}",
+        nodes[1].heard
+    );
+    for node in nodes {
+        node.quit().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_new_owner_keeps_a_public_room_open() {
+    let net = MemNetwork::new();
+    let clock = TokioClock(Instant::now());
+    let (mut nodes, tea) = kenji_and_lina_in_tea(&net, &clock).await;
+    let op = RoomOp::Transfer(nodes[1].me);
+    nodes[0]
+        .command(Command::ChangeRoom { room: tea, op })
+        .await;
+    let lina_id = nodes[1].me;
+    assert!(
+        wait_named(&mut nodes, lina_id).await,
+        "the listing does not name the new owner"
+    );
+    // kenji goes: lina, the owner now, keeps the room open.
+    nodes.remove(0).quit().await;
+    wait_all(&mut nodes, s(5 * 60), |_| false).await;
+    assert!(
+        nodes[0].room("tea").is_some_and(|r| r.open),
+        "the room is closed with its new owner online"
+    );
+    sam_enters_through(&net, clock, nodes.remove(0), tea).await;
 }

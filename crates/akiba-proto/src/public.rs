@@ -26,7 +26,7 @@ use sha2::{Digest, Sha256};
 use crate::identity::{Identity, PublicIdentity};
 use crate::listing::{ListingId, SignedBeacon, SignedListing};
 use crate::message::{MAX_TEXT_BYTES, MessageKey, RoomId, SignedMessage, Timestamp, sig_bytes};
-use crate::pow::{self, Effort, Work};
+use crate::pow::{self, Effort, ProfileWork, Work};
 use crate::presence::{SignedAttendance, SignedPresence};
 use crate::room::{RoomOp, RoomState, mute_until};
 use crate::room_link::{Bucket, KeyEntry, MAX_BATCH, MAX_BUCKETS, MAX_KEYS, RoomDigest};
@@ -228,6 +228,30 @@ impl PublicMessage {
     /// checked by [`PublicMessage::verify`].
     pub fn is_bounded(&self) -> bool {
         self.msg.message.body.text_bytes() <= MAX_TEXT_BYTES
+    }
+}
+
+/// A message of a public room as a catch-up serves it: with the profile work
+/// of its author, as the server checked it when the message came. The author
+/// may be gone by now: the reader checks that work against the author before
+/// it takes the message (plan 5, decision 13).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicItem {
+    pub message: PublicMessage,
+    pub profile_work: ProfileWork,
+}
+
+/// Neither the text nor who.
+impl fmt::Debug for PublicItem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "PublicItem({:?})", self.message)
+    }
+}
+
+impl PublicItem {
+    /// The work has a fixed size: the bounds are the message's.
+    pub fn is_bounded(&self) -> bool {
+        self.message.is_bounded()
     }
 }
 
@@ -485,7 +509,7 @@ pub enum PublicBody {
     KeysWanted(Vec<Bucket>),
     Keys(Vec<KeyEntry>),
     ItemsWanted(Vec<MessageKey>),
-    Items(Vec<PublicMessage>),
+    Items(Vec<PublicItem>),
     Request(SealedRequest),
     /// The service called has all the links it takes: call another.
     Busy,
@@ -531,7 +555,7 @@ impl PublicBody {
             PublicBody::KeysWanted(b) => b.len() <= MAX_BUCKETS,
             PublicBody::Keys(k) => k.len() <= MAX_KEYS,
             PublicBody::ItemsWanted(k) => k.len() <= MAX_BATCH,
-            PublicBody::Items(i) => i.len() <= MAX_BATCH && i.iter().all(PublicMessage::is_bounded),
+            PublicBody::Items(i) => i.len() <= MAX_BATCH && i.iter().all(PublicItem::is_bounded),
             PublicBody::Request(r) => r.is_bounded(),
             PublicBody::PeersWanted
             | PublicBody::Presence(_)
@@ -700,6 +724,13 @@ mod tests {
         }
     }
 
+    fn public_item(n: u8, text: &str) -> PublicItem {
+        PublicItem {
+            message: public_message(n, text),
+            profile_work: ProfileWork::from_bytes(&[n.wrapping_add(1); 24]),
+        }
+    }
+
     fn attendance(n: u8) -> SignedAttendance {
         SignedAttendance::sign(
             &identity(n),
@@ -745,7 +776,7 @@ mod tests {
                 held: Held::Ephemeral,
             }]),
             PublicBody::ItemsWanted(vec![key(12), key(13)]),
-            PublicBody::Items(vec![public_message(14, "hello")]),
+            PublicBody::Items(vec![public_item(14, "hello")]),
             PublicBody::Request(SealedRequest(vec![15; MAX_SEALED_REQUEST_BYTES])),
             PublicBody::Busy,
         ]
@@ -772,13 +803,31 @@ mod tests {
     }
 
     #[test]
+    fn a_catch_up_item_carries_the_profile_work_of_its_author() {
+        let body = PublicBody::Items(vec![public_item(3, "hello")]);
+        let frame = encode_body(&body).unwrap();
+        let Ok(PublicBody::Items(items)) = decode_body(&frame) else {
+            panic!("items not read back");
+        };
+        assert_eq!(items[0].profile_work, ProfileWork::from_bytes(&[4; 24]));
+        // Without its whole work, or with a byte more, an item is not read.
+        assert_eq!(
+            decode_body(&frame[..frame.len() - 1]),
+            Err(WireError::Malformed)
+        );
+        let mut longer = frame.clone();
+        longer.push(0);
+        assert_eq!(decode_body(&longer), Err(WireError::TrailingBytes));
+    }
+
+    #[test]
     fn an_oversized_public_frame_is_refused() {
         // A frame over the bound is refused before it is parsed.
         let mut frame = encode_body(&PublicBody::PeersWanted).unwrap();
         frame.resize(MAX_PUBLIC_FRAME_BYTES + 1, 0);
         assert_eq!(decode_body(&frame), Err(WireError::TooLarge));
         // A body that would encode larger is never written.
-        let big = PublicBody::Items(vec![public_message(1, &"a".repeat(MAX_TEXT_BYTES)); 4]);
+        let big = PublicBody::Items(vec![public_item(1, &"a".repeat(MAX_TEXT_BYTES)); 4]);
         assert_eq!(encode_body(&big), Err(WireError::TooLarge));
 
         // Each part has its bound, written or read.

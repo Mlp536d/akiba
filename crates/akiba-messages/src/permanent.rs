@@ -10,7 +10,7 @@
 //!   value = one tag byte then: 0, the wire bytes of the message; 1 (plan 2 tombstone),
 //!   the author (32 bytes) and id (16 bytes) of the deleted message; 2, the encoded
 //!   [`SignedDeletion`]; 3, the proof of work of a message of a public room (24 bytes)
-//!   then its wire bytes, as 0.
+//!   and its author's profile work (24 bytes), then its wire bytes, as 0.
 //! - `MessageIndex`: key = room id (32), author (32), message id (16); value = postcard
 //!   `(u64 sequence, [u8; 32] content hash)`. The index is never keyed on envelope bytes.
 //!   A deletion kept before its message has an all-zero hash.
@@ -30,7 +30,7 @@ use akiba_proto::identity::PublicIdentity;
 use akiba_proto::message::{
     MessageError, MessageId, MessageKey, MessageMode, RoomId, SignedMessage, Timestamp,
 };
-use akiba_proto::pow::{WORK_BYTES, Work};
+use akiba_proto::pow::{PROOFS_BYTES, Proofs};
 use akiba_proto::room_link::{Bucket, BucketSum, KeyEntry};
 use akiba_proto::wire;
 use akiba_store::record::{self, RecordError, Table};
@@ -41,7 +41,8 @@ const TAG_MESSAGE: u8 = 0;
 /// Plan 2 tombstone: still read, never written.
 const TAG_DELETED: u8 = 1;
 const TAG_DELETION: u8 = 2;
-/// A message of a public room, with its proof of work: the work goes with it.
+/// A message of a public room, with its [`Proofs`]: its work and its author's
+/// profile work go with it.
 const TAG_WORKED: u8 = 3;
 /// Index hash of a deletion kept before its message.
 const NO_HASH: [u8; 32] = [0u8; 32];
@@ -317,7 +318,7 @@ fn index_lookup(
 fn decode_entry(room: &RoomId, seq: u64, value: &[u8]) -> Result<StoredEntry, PermanentError> {
     let (tag, rest) = value.split_first().ok_or(PermanentError::Damaged)?;
     let rest = match *tag {
-        TAG_WORKED => rest.get(WORK_BYTES..).ok_or(PermanentError::Damaged)?,
+        TAG_WORKED => rest.get(PROOFS_BYTES..).ok_or(PermanentError::Damaged)?,
         _ => rest,
     };
     match *tag {
@@ -433,7 +434,7 @@ pub fn append_in(
 fn append_entry_in(
     txn: &mut StoreTxn<'_>,
     msg: &SignedMessage,
-    work: Option<&Work>,
+    proofs: Option<&Proofs>,
     quota: &Quota,
 ) -> Result<AppendOutcome, PermanentError> {
     msg.verify().map_err(PermanentError::Invalid)?;
@@ -457,12 +458,12 @@ fn append_entry_in(
 
     // The wire bytes hold the message text in clear: keep them zeroizing.
     let wire_bytes = Zeroizing::new(wire::encode(msg));
-    let mut value = Zeroizing::new(Vec::with_capacity(1 + WORK_BYTES + wire_bytes.len()));
-    match work {
+    let mut value = Zeroizing::new(Vec::with_capacity(1 + PROOFS_BYTES + wire_bytes.len()));
+    match proofs {
         None => value.push(TAG_MESSAGE),
-        Some(work) => {
+        Some(proofs) => {
             value.push(TAG_WORKED);
-            value.extend_from_slice(&work.to_bytes());
+            value.extend_from_slice(&proofs.to_bytes());
         }
     }
     value.extend_from_slice(&wire_bytes);
@@ -538,32 +539,36 @@ impl<'a> PermanentLog<'a> {
         self.store.update(|txn| append_in(txn, msg, quota))
     }
 
-    /// [`PermanentLog::append_with`] a message of a public room and its proof of
-    /// work, sealed in the same record: served again with it, gone with it. The
-    /// work is the caller's to check. A duplicate keeps the work first logged.
+    /// [`PermanentLog::append_with`] a message of a public room and its
+    /// [`Proofs`], sealed in the same record: served again with it, gone with
+    /// it. They are the caller's to check. A duplicate keeps those first logged.
     pub fn append_worked_with(
         &self,
         msg: &SignedMessage,
-        work: &Work,
+        proofs: &Proofs,
         quota: &Quota,
     ) -> Result<AppendOutcome, PermanentError> {
         self.store
-            .update(|txn| append_entry_in(txn, msg, Some(work), quota))
+            .update(|txn| append_entry_in(txn, msg, Some(proofs), quota))
     }
 
-    /// The proof of work logged with the message of this key in `room`, if it
-    /// came with one and is not deleted.
-    pub fn work(&self, room: &RoomId, key: &MessageKey) -> Result<Option<Work>, PermanentError> {
+    /// The [`Proofs`] logged with the message of this key in `room`, if it
+    /// came with them and is not deleted.
+    pub fn proofs(
+        &self,
+        room: &RoomId,
+        key: &MessageKey,
+    ) -> Result<Option<Proofs>, PermanentError> {
         let found = indexed_entry(&|t, k| self.store.get(t, k), room, key)?;
         let Some((StoredEntry::Message { .. }, value)) = found else {
             return Ok(None);
         };
         match value.split_first() {
             Some((&TAG_WORKED, rest)) => {
-                let bytes = rest.get(..WORK_BYTES).ok_or(PermanentError::Damaged)?;
-                let bytes: &[u8; WORK_BYTES] =
+                let bytes = rest.get(..PROOFS_BYTES).ok_or(PermanentError::Damaged)?;
+                let bytes: &[u8; PROOFS_BYTES] =
                     bytes.try_into().map_err(|_| PermanentError::Damaged)?;
-                Ok(Some(Work::from_bytes(bytes)))
+                Ok(Some(Proofs::from_bytes(bytes)))
             }
             _ => Ok(None),
         }

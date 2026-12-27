@@ -1851,6 +1851,32 @@ impl PublicRoomBook {
         Ok(())
     }
 
+    /// Keeps `listing` for its room if it is newer than the one held and of
+    /// the same room: its identifier, its owner and its name, as the genesis
+    /// says. Whoever passes it checked its signature and its work. Written at
+    /// once: a node that restarts while the owner is away offers it again to
+    /// its directory. Returns whether it was kept.
+    pub fn renew_listing(
+        &mut self,
+        store: &EncryptedStore,
+        listing: &SignedListing,
+    ) -> Result<bool, RoomError> {
+        let id = listing.listing.id;
+        let Some(room) = self.get_mut(&id) else {
+            return Ok(false);
+        };
+        let newer = listing.listing.signed_at > room.listing.listing.signed_at;
+        if !newer || !genesis_of(listing, room.chain.genesis()) {
+            return Ok(false);
+        }
+        let held = std::mem::replace(&mut room.listing, listing.clone());
+        if let Err(e) = PublicRoomBook::save(store, room) {
+            room.listing = held;
+            return Err(e);
+        }
+        Ok(true)
+    }
+
     /// Stops following a room: its record and its operations go. Returns
     /// whether it was followed; one set aside stays as it is.
     pub fn unfollow(&mut self, store: &EncryptedStore, id: &ListingId) -> Result<bool, RoomError> {

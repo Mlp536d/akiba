@@ -266,6 +266,39 @@ impl ProfileWork {
     }
 }
 
+/// Bytes of [`Proofs`]: the work of a message, then its author's profile work.
+pub const PROOFS_BYTES: usize = 2 * WORK_BYTES;
+
+/// What a message of a public room is kept with, to be served again: its own
+/// work, and its author's profile work as checked when it came (plan 5,
+/// decision 13). Whether they prove anything is for their readers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Proofs {
+    pub message: Work,
+    pub profile: ProfileWork,
+}
+
+impl Proofs {
+    pub fn to_bytes(&self) -> [u8; PROOFS_BYTES] {
+        let mut out = [0u8; PROOFS_BYTES];
+        out[..WORK_BYTES].copy_from_slice(&self.message.to_bytes());
+        out[WORK_BYTES..].copy_from_slice(&self.profile.to_bytes());
+        out
+    }
+
+    pub fn from_bytes(bytes: &[u8; PROOFS_BYTES]) -> Proofs {
+        let (message, profile) = bytes.split_at(WORK_BYTES);
+        let mut work = [0u8; WORK_BYTES];
+        work.copy_from_slice(message);
+        let mut profile_work = [0u8; WORK_BYTES];
+        profile_work.copy_from_slice(profile);
+        Proofs {
+            message: Work::from_bytes(&work),
+            profile: ProfileWork::from_bytes(&profile_work),
+        }
+    }
+}
+
 fn profile_challenge(identity: &PublicIdentity) -> [u8; 32] {
     challenge(PROFILE_DOMAIN, &identity.to_bytes())
 }

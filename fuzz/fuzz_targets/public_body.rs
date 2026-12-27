@@ -1,10 +1,11 @@
 //! Public link frames: any input either decodes or is refused, never panics,
 //! and what decodes encodes back to the same value, within the bound of a
 //! frame. So do openings and the hellos of room links. A peer address decoded
-//! is a point of the curve; a presence, a listing, a beacon, a message or an
-//! attendance never panics when checked. A body of listings is tried as it is, then with their
-//! identifiers made from their owners and salts, and any input as the one
-//! listing of a body, its identifier made likewise, so that listings decode.
+//! is a point of the curve; a presence, a listing, a beacon, a message, the
+//! profile work of a catch-up item or an attendance never panics when
+//! checked. A body of listings is tried as it is, then with their identifiers
+//! made from their owners and salts, and any input as the one listing of a
+//! body, its identifier made likewise, so that listings decode.
 #![no_main]
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -99,9 +100,11 @@ fn check(data: &[u8]) {
                 let _ = msg.verify(&msg.msg.message.room);
             }
             PublicBody::Items(items) => {
-                for msg in items {
-                    assert!(msg.is_bounded());
+                for item in items {
+                    assert!(item.is_bounded());
+                    let msg = &item.message;
                     let _ = msg.verify(&msg.msg.message.room);
+                    let _ = item.profile_work.verify(&msg.msg.message.author);
                 }
             }
             PublicBody::Attendance(attendance) => {

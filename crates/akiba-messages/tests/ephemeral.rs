@@ -463,7 +463,7 @@ fn a_lowered_room_limit_ends_held_messages_sooner_and_a_raised_one_never_later()
 #[test]
 fn the_work_of_an_ephemeral_message_lives_as_long_as_it() {
     let (clock, mut s) = setup();
-    let work = akiba_proto::pow::Work::from_bytes(&[5; akiba_proto::pow::WORK_BYTES]);
+    let work = akiba_proto::pow::Proofs::from_bytes(&[5; akiba_proto::pow::PROOFS_BYTES]);
     let worked = msg(MessageMode::Ephemeral(Lifetime::H1), T);
     let plain = SignedMessage::sign(
         &Identity::from_secret_bytes(&[2u8; 32]),
@@ -478,12 +478,12 @@ fn the_work_of_an_ephemeral_message_lives_as_long_as_it() {
         Ok(InsertOutcome::Inserted)
     );
     s.insert(plain.clone()).unwrap();
-    assert_eq!(s.work(&worked.key()), Some(work));
-    assert_eq!(s.work(&plain.key()), None);
+    assert_eq!(s.proofs(&worked.key()), Some(work));
+    assert_eq!(s.proofs(&plain.key()), None);
     clock.advance(59 * MIN);
-    assert_eq!(s.work(&worked.key()), Some(work));
+    assert_eq!(s.proofs(&worked.key()), Some(work));
     clock.advance(MIN);
-    assert_eq!(s.work(&worked.key()), None);
+    assert_eq!(s.proofs(&worked.key()), None);
     s.purge_expired();
-    assert_eq!(s.work(&worked.key()), None);
+    assert_eq!(s.proofs(&worked.key()), None);
 }

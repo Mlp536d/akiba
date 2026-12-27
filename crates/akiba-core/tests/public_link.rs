@@ -17,10 +17,10 @@ use akiba_proto::listing::ListingId;
 use akiba_proto::message::{
     Body, MessageId, MessageKey, MessageMode, RoomId, SignedMessage, Timestamp,
 };
-use akiba_proto::pow::{WORK_BYTES, Work};
+use akiba_proto::pow::{ProfileWork, WORK_BYTES, Work};
 use akiba_proto::public::{
-    MAX_PUBLIC_FRAME_BYTES, PublicBody, PublicMessage, Purpose, decode_body, encode_body,
-    encode_opening,
+    MAX_PUBLIC_FRAME_BYTES, PublicBody, PublicItem, PublicMessage, Purpose, decode_body,
+    encode_body, encode_opening,
 };
 use akiba_store::kdf::KdfParams;
 use akiba_store::profile::Profile;
@@ -284,7 +284,7 @@ fn a_public_link_counts_frames_and_messages() {
         (caller, step.unwrap().link.unwrap())
     };
     // A hundred public messages do not fit in one frame: halves.
-    let items = |n: usize| PublicBody::Items(vec![unworked(1); n]);
+    let items = |n: usize| PublicBody::Items(vec![unworked_item(1); n]);
     let half = PUBLIC_MESSAGE_LIMIT / 2;
     let (caller, mut link) = open();
     let full = caller.seal(&items(half)).unwrap();
@@ -311,6 +311,13 @@ fn unworked(n: u8) -> PublicMessage {
     PublicMessage {
         msg: msg.unwrap(),
         work: Work::from_bytes(&[n; WORK_BYTES]),
+    }
+}
+
+fn unworked_item(n: u8) -> PublicItem {
+    PublicItem {
+        message: unworked(n),
+        profile_work: ProfileWork::from_bytes(&[n; WORK_BYTES]),
     }
 }
 
@@ -519,7 +526,7 @@ async fn a_flooding_public_link_is_cut() {
 
     // The catch-up has the same limit.
     let mut stream = open(&net, &address, Purpose::Request).await;
-    let items = PublicBody::Items(vec![unworked(1); PUBLIC_MESSAGE_LIMIT / 2]);
+    let items = PublicBody::Items(vec![unworked_item(1); PUBLIC_MESSAGE_LIMIT / 2]);
     for _ in 0..2 {
         write_frame(&mut stream, &encode_body(&items).unwrap())
             .await

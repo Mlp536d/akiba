@@ -26,9 +26,10 @@ use akiba_messages::permanent::AppendOutcome;
 use akiba_proto::identity::Fingerprint;
 use akiba_proto::listing::{Listing, ListingId, ListingKind, SignedListing};
 use akiba_proto::message::clamp;
+use akiba_proto::pow::Proofs;
 use akiba_proto::presence::{ATTENDANCE_PERIOD, Attendance, SignedAttendance};
 use akiba_proto::public::{
-    MAX_PUBLIC_BATCH, MAX_PUBLIC_CHARS, MAX_PUBLIC_FRAME_BYTES, OnionKey, PublicBody,
+    MAX_PUBLIC_BATCH, MAX_PUBLIC_CHARS, MAX_PUBLIC_FRAME_BYTES, OnionKey, PublicBody, PublicItem,
     PublicMessage, PublicOp, SignedPublicOp,
 };
 use akiba_proto::room::{OpRefusal, RoomName, RoomOp, RoomState, Topic, mute_until};
@@ -219,6 +220,21 @@ impl RoomLink {
 
 /// The items of the bodies of a catch-up answer, the empty one that ends it
 /// included.
+/// Who the listing of a room names besides its lister, `me`, to keep it open:
+/// the owner of its chain, once the room was handed over, then its moderators,
+/// as `list_room` keeps them. The identifier of a listing is made from
+/// its lister's key (decision 16): the room keeps it, and its lister signs it.
+fn listed_staff(state: &RoomState, me: &PublicIdentity) -> Vec<PublicIdentity> {
+    let mut staff: Vec<PublicIdentity> = Vec::new();
+    for who in state.owner.iter().chain(&state.moderators) {
+        if who != me && !staff.contains(who) {
+            staff.push(*who);
+        }
+    }
+    staff.truncate(akiba_proto::listing::MAX_MODERATORS);
+    staff
+}
+
 fn bodies_of_items(bodies: Vec<RoomBody>) -> impl Iterator<Item = Vec<RoomItem>> {
     bodies.into_iter().filter_map(|body| match body {
         RoomBody::Items(items) => Some(items),
@@ -473,18 +489,36 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         }
     }
 
-    /// At start: the rooms this node owns are listed again, and every room
+    /// Listings newly taken by the directory: those of rooms followed are
+    /// kept with them, so that they outlive a restart.
+    pub(super) fn public_listings_heard(&mut self, ids: &[ListingId]) {
+        for id in ids {
+            let Some(listing) = self.directory.book().listing(id).cloned() else {
+                continue;
+            };
+            if let Err(e) = (self.public_rooms.book).renew_listing(&self.local.store, &listing) {
+                warn!(error = ?e, "public room listing not saved");
+            }
+        }
+    }
+
+    /// At start: the rooms this node lists are listed again; the listings
+    /// kept with the others are offered to the directory; every room is
     /// shown.
     pub(super) fn open_public_rooms(&mut self) {
         let me = self.local.me();
-        let owned: Vec<(Listing, RoomState)> = (self.public_rooms.book.iter())
-            .filter(|room| room.listing.listing.owner == me)
-            .map(|room| (room.listing.listing.clone(), room.chain.state().clone()))
+        let rooms: Vec<(SignedListing, RoomState)> = (self.public_rooms.book.iter())
+            .map(|room| (room.listing.clone(), room.chain.state().clone()))
             .collect();
-        for (listing, state) in owned {
+        for (signed, state) in rooms {
+            if signed.listing.owner != me {
+                self.offer_kept_listing(signed);
+                continue;
+            }
+            let listing = signed.listing;
             let (salt, name) = (listing.salt, listing.name);
-            let kind = ListingKind::Public;
-            self.list_room(salt, kind, name, state.topic, state.moderators);
+            let (kind, staff) = (ListingKind::Public, listed_staff(&state, &me));
+            self.list_room(salt, kind, name, state.topic, staff);
         }
         self.show_public_rooms();
     }
@@ -582,7 +616,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         let (Some(room), Some(run)) = (rooms.book.get(&id), rooms.runs.get_mut(&id)) else {
             return;
         };
-        rooms.profiles.trust(&me);
+        rooms.profiles.trust(&me, &signed.attendance.profile_work);
         run.attended = Some(now);
         let state = room.chain.state();
         if let Err(refusal) = (run.live).offer_attendance(&signed, state, &mut rooms.profiles, wall)
@@ -1059,11 +1093,23 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
     }
 
     /// Ephemeral in memory, within the limits of a public room; permanent in
-    /// the log, within its quota. Its work, checked, is kept with it, to serve
-    /// it again. Whether it was new.
+    /// the log, within its quota. Its work and its author's profile work,
+    /// checked, are kept with it, to serve it again once its author is gone.
+    /// Whether it was new: never without its author's profile work.
     fn keep_public(&mut self, worked: &PublicMessage, state: &RoomState) -> bool {
-        let (m, work) = (&worked.msg, worked.work);
+        let m = &worked.msg;
         let (room, author) = (m.message.room, m.message.author);
+        let profile = match author == self.local.me() {
+            true => self.work.get(),
+            false => self.public_rooms.profiles.work(&author),
+        };
+        let Some(profile) = profile else {
+            return false;
+        };
+        let work = Proofs {
+            message: worked.work,
+            profile,
+        };
         if m.message.mode.is_ephemeral() {
             let ephemeral = &mut self.local.ephemeral;
             if ephemeral.author_count(&room, &author) >= MAX_AUTHOR_EPHEMERALS
@@ -1201,10 +1247,12 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         self.show_public_rooms();
     }
 
-    /// The beacons follow the chain: a moderator of a room announces it as long
-    /// as the chain names it (and it is not put out), so the room stays open
-    /// without its owner; the owner lists the room again when its moderators
-    /// or topic change, so that the beacons of the new ones are taken.
+    /// The beacons follow the chain: its owner and its moderators announce the
+    /// room as long as the chain names them (and they are not put out), so the
+    /// room stays open without its lister; the lister lists the room again
+    /// when they or its topic change, so that the beacons of the new ones are
+    /// taken. A room handed over keeps its listing: its new owner is named in
+    /// it as those who keep it open are.
     fn sync_public_staff(&mut self) {
         let me = self.local.me();
         let rooms: Vec<(Listing, RoomState, bool)> = (self.public_rooms.book.iter())
@@ -1220,12 +1268,13 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
             .collect();
         for (listing, state, out) in rooms {
             if listing.owner == me {
-                if listing.moderators != state.moderators || listing.topic != state.topic {
+                let staff = listed_staff(&state, &me);
+                if listing.moderators != staff || listing.topic != state.topic {
                     let kind = ListingKind::Public;
                     let (salt, name) = (listing.salt, listing.name);
-                    self.list_room(salt, kind, name, state.topic, state.moderators);
+                    self.list_room(salt, kind, name, state.topic, staff);
                 }
-            } else if !out && state.moderators.contains(&me) {
+            } else if !out && (state.owner == Some(me) || state.moderators.contains(&me)) {
                 self.announce_room(listing.id);
             } else {
                 self.unlist_room(&listing.id);
@@ -1424,19 +1473,29 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         let Ok(bodies) = catch_up::items_within(&mut env, &id, since, keys, ITEMS_BYTES) else {
             return true;
         };
-        // Only the messages kept with their work, checked again: no deletion.
+        // Only the messages kept with their works, checked again: no deletion.
         let (ephemeral, log) = (&self.local.ephemeral, PermanentLog::new(&self.local.store));
-        let worked = |items: Vec<RoomItem>| -> Vec<PublicMessage> {
+        let worked = |items: Vec<RoomItem>| -> Vec<PublicItem> {
             (items.into_iter())
                 .filter_map(|item| match item {
                     RoomItem::Message(msg) => {
                         let key = msg.key();
-                        let work = match msg.message.mode.is_ephemeral() {
-                            true => ephemeral.work(&key),
-                            false => log.work(&id, &key).ok().flatten(),
+                        let proofs = match msg.message.mode.is_ephemeral() {
+                            true => ephemeral.proofs(&key),
+                            false => log.proofs(&id, &key).ok().flatten(),
                         }?;
-                        let m = PublicMessage { msg, work };
-                        m.verify(&id).is_ok().then_some(m)
+                        let profile_work = proofs.profile;
+                        let message = PublicMessage {
+                            msg,
+                            work: proofs.message,
+                        };
+                        let author = message.msg.message.author;
+                        (message.verify(&id).is_ok() && profile_work.verify(&author)).then_some(
+                            PublicItem {
+                                message,
+                                profile_work,
+                            },
+                        )
                     }
                     RoomItem::Deletion(_) => None,
                 })
@@ -1463,11 +1522,12 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         true
     }
 
-    fn on_items(&mut self, link_id: u64, room: ListingId, items: Vec<PublicMessage>) -> bool {
-        let mut works: HashMap<MessageKey, PublicMessage> =
-            (items.iter()).map(|m| (m.msg.key(), m.clone())).collect();
+    fn on_items(&mut self, link_id: u64, room: ListingId, items: Vec<PublicItem>) -> bool {
+        let mut works: HashMap<MessageKey, PublicItem> = (items.iter())
+            .map(|i| (i.message.msg.key(), i.clone()))
+            .collect();
         let items: Vec<RoomItem> = (items.into_iter())
-            .map(|m| RoomItem::Message(m.msg))
+            .map(|i| RoomItem::Message(i.message.msg))
             .collect();
         let Some(link) = self.public_rooms.links.get_mut(&link_id) else {
             return true;
@@ -1478,9 +1538,21 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         };
         let mut again = Vec::new();
         for (item, entry) in taken {
-            let Some(m) = works.remove(&catch_up::item_key(&item)) else {
+            let Some(PublicItem {
+                message: m,
+                profile_work,
+            }) = works.remove(&catch_up::item_key(&item))
+            else {
                 continue;
             };
+            // Its author may be gone: the profile work served with it stands for
+            // their attendance, checked first. A server checked it when the
+            // message came: one that serves a forged work is cut.
+            let author = m.msg.message.author;
+            if !self.public_rooms.profiles.check(&author, &profile_work) {
+                debug!("public profile work forged: link cut");
+                return false;
+            }
             match self.take_public(room, &m) {
                 Some(Taken::Drop(Dropped::Invalid(_) | Dropped::Unbounded)) => {
                     debug!("public message forged: link cut");
@@ -1503,9 +1575,11 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
 #[cfg(test)]
 mod tests {
     use akiba_proto::identity::Identity;
-    use akiba_proto::message::MessageId;
+    use akiba_proto::message::{Body, MAX_TEXT_BYTES, MessageId, MessageMode, SignedMessage};
+    use akiba_proto::pow::{self, ProfileWork, Work};
     use akiba_proto::public::encode_body;
     use akiba_proto::room_link::BucketSum;
+    use akiba_proto::room_link::MAX_BATCH;
 
     use super::*;
 
@@ -1546,5 +1620,40 @@ mod tests {
             id: MessageId([1; 16]),
         };
         assert!(fits(&PublicBody::ItemsWanted(vec![key; ASK_ITEMS])));
+    }
+
+    /// The bodies of items that `serve_items` sends: those of at most
+    /// [`ITEMS_BYTES`] as a private room counts them, or a single one, each
+    /// item with its two works.
+    #[test]
+    fn the_items_of_a_catch_up_fit_in_a_public_frame_with_their_works() {
+        let author = Identity::from_secret_bytes(&[3; 32]);
+        let room = RoomId::public(&ListingId([4; 32]));
+        let item = |text: String| {
+            let mode = MessageMode::Permanent;
+            let msg =
+                SignedMessage::sign(&author, room, Timestamp(u64::MAX), mode, Body::Text(text));
+            let Ok(msg) = msg else {
+                panic!("message not signed");
+            };
+            let size = akiba_proto::wire::encode(&msg).len();
+            let item = PublicItem {
+                message: PublicMessage {
+                    msg,
+                    work: Work::from_bytes(&[0xFF; pow::WORK_BYTES]),
+                },
+                profile_work: ProfileWork::from_bytes(&[0xFF; pow::WORK_BYTES]),
+            };
+            (item, size)
+        };
+        // As many of the smallest as the bound lets in, and one more.
+        let (small, size) = item("a".to_owned());
+        let count = (ITEMS_BYTES / size + 1).min(MAX_BATCH);
+        assert!(fits(&PublicBody::Items(vec![small; count])));
+        // The largest, alone, then two of them: under the bound together.
+        let (large, _) = item("a".repeat(MAX_TEXT_BYTES));
+        assert!(fits(&PublicBody::Items(vec![large.clone()])));
+        let (half, _) = item("a".repeat(ITEMS_BYTES / 2));
+        assert!(fits(&PublicBody::Items(vec![half; 2])));
     }
 }

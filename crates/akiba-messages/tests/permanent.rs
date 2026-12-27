@@ -843,8 +843,12 @@ fn a_v3_permanent_message_still_loads() {
     }
 }
 
-fn a_work(byte: u8) -> akiba_proto::pow::Work {
-    akiba_proto::pow::Work::from_bytes(&[byte; akiba_proto::pow::WORK_BYTES])
+fn a_work(byte: u8) -> akiba_proto::pow::Proofs {
+    use akiba_proto::pow::{PROOFS_BYTES, Proofs};
+    let mut bytes = [byte; PROOFS_BYTES];
+    // The profile work differs from the message's.
+    bytes[PROOFS_BYTES - 1] = byte.wrapping_add(1);
+    Proofs::from_bytes(&bytes)
 }
 
 #[test]
@@ -868,24 +872,25 @@ fn the_work_of_a_permanent_message_is_kept_with_it_and_sealed() {
     ));
     assert_eq!(log.read(&ROOM, 0, 10).unwrap().len(), 2);
     drop(store);
-    // After a restart: the work is there, and only with its message.
+    // After a restart: both works are there, and only with their message.
     let store = EncryptedStore::open(dir.path(), b"correct horse").unwrap();
     let log = PermanentLog::new(&store);
-    assert_eq!(log.work(&ROOM, &worked.key()).unwrap(), Some(work));
-    assert_eq!(log.work(&ROOM, &plain.key()).unwrap(), None);
-    assert_eq!(log.work(&OTHER, &worked.key()).unwrap(), None);
+    assert_eq!(log.proofs(&ROOM, &worked.key()).unwrap(), Some(work));
+    assert_eq!(log.proofs(&ROOM, &plain.key()).unwrap(), None);
+    assert_eq!(log.proofs(&OTHER, &worked.key()).unwrap(), None);
     // A duplicate keeps the first work.
     assert_eq!(
         log.append_worked_with(&worked, &a_work(1), &Quota::ROOM)
             .unwrap(),
         AppendOutcome::Duplicate(0)
     );
-    assert_eq!(log.work(&ROOM, &worked.key()).unwrap(), Some(work));
+    assert_eq!(log.proofs(&ROOM, &worked.key()).unwrap(), Some(work));
     drop(store);
     // Nothing of it in clear on disk.
     for entry in std::fs::read_dir(dir.path()).unwrap() {
         let bytes = std::fs::read(entry.unwrap().path()).unwrap();
-        assert!(!contains(&bytes, &work.to_bytes()));
+        assert!(!contains(&bytes, &work.message.to_bytes()));
+        assert!(!contains(&bytes, &work.profile.to_bytes()));
         assert!(!contains(&bytes, b"worked one"));
     }
 }
@@ -900,5 +905,5 @@ fn the_work_goes_with_its_message() {
         .unwrap();
     let deletion = SignedDeletion::sign(&Identity::from_secret_bytes(&[1; 32]), ROOM, m.key(), T);
     assert!(log.delete_for_everyone(&deletion).unwrap());
-    assert_eq!(log.work(&ROOM, &m.key()).unwrap(), None);
+    assert_eq!(log.proofs(&ROOM, &m.key()).unwrap(), None);
 }

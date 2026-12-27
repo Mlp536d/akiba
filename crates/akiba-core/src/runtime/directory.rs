@@ -420,6 +420,18 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         self.send_beacons();
     }
 
+    /// A listing kept with a room followed, offered to this node's own
+    /// directory at start, as one received: checked again, dropped past its
+    /// 30 days. So a moderator that restarts while the owner is away still
+    /// announces the room.
+    pub(super) fn offer_kept_listing(&mut self, listing: SignedListing) {
+        let wall = self.local.clock.wall();
+        let offer = self.directory.book.offer_listing(listing, wall);
+        if offer != Offer::New {
+            debug!(?offer, "kept listing not taken");
+        }
+    }
+
     /// The beacons due, of every room announced here, while the public
     /// service is up.
     fn send_beacons(&mut self) {
@@ -697,6 +709,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
             _ => forged = true,
         }
         self.relay(Some(id), &listings, &beacons);
+        self.public_listings_heard(&listings);
         if forged {
             debug!("directory link cut: it passes on what does not hold");
             self.cut_directory_link(id);

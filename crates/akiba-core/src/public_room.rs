@@ -487,8 +487,10 @@ pub fn public_staff(listing: &Listing, state: Option<&RoomState>) -> Vec<PublicI
 /// its next attendance.
 #[derive(Default)]
 pub struct ProfileWorks {
-    /// The last time each was seen, as a count of sightings.
-    known: HashMap<PublicIdentity, u64>,
+    /// The work of each, as checked, and the last time it was seen, as a
+    /// count of sightings: the work goes with the messages kept, to be served
+    /// again once its author is gone.
+    known: HashMap<PublicIdentity, (u64, ProfileWork)>,
     /// Sightings, oldest first; one is stale once its identity was seen again.
     order: VecDeque<(PublicIdentity, u64)>,
     seen: u64,
@@ -511,41 +513,48 @@ impl ProfileWorks {
     }
 
     /// Whether `work` is the work of the profile of `who`: checked unless it
-    /// was already.
+    /// was already. The work first checked is the one kept.
     pub fn check(&mut self, who: &PublicIdentity, work: &ProfileWork) -> bool {
-        if !self.known.contains_key(who) && !work.verify(who) {
-            return false;
-        }
-        self.see(who);
+        let work = match self.known.get(who) {
+            Some((_, known)) => *known,
+            None if work.verify(who) => *work,
+            None => return false,
+        };
+        self.see(who, work);
         true
     }
 
     /// Ours, without the work checked: our own was when it was made.
-    pub fn trust(&mut self, who: &PublicIdentity) {
-        self.see(who);
+    pub fn trust(&mut self, who: &PublicIdentity, work: &ProfileWork) {
+        self.see(who, *work);
     }
 
     pub fn knows(&self, who: &PublicIdentity) -> bool {
         self.known.contains_key(who)
     }
 
+    /// The work of `who`, as checked, if known.
+    pub fn work(&self, who: &PublicIdentity) -> Option<ProfileWork> {
+        self.known.get(who).map(|(_, work)| *work)
+    }
+
     /// Known, and seen now: the least recently seen goes past [`MAX_PROFILES`].
-    fn see(&mut self, who: &PublicIdentity) {
+    fn see(&mut self, who: &PublicIdentity, work: ProfileWork) {
         self.seen += 1;
-        self.known.insert(*who, self.seen);
+        self.known.insert(*who, (self.seen, work));
         self.order.push_back((*who, self.seen));
         while self.known.len() > MAX_PROFILES {
             let Some((old, at)) = self.order.pop_front() else {
                 break;
             };
-            if self.known.get(&old) == Some(&at) {
+            if self.known.get(&old).is_some_and(|(seen, _)| *seen == at) {
                 self.known.remove(&old);
             }
         }
         // Stale sightings are dropped once they outnumber the known.
         if self.order.len() > 2 * MAX_PROFILES {
             let known = &self.known;
-            self.order.retain(|(who, at)| known.get(who) == Some(at));
+            (self.order).retain(|(who, at)| known.get(who).is_some_and(|(seen, _)| seen == at));
         }
     }
 }
