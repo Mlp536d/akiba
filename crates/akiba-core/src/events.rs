@@ -681,9 +681,11 @@ impl From<RoomError> for UserError {
             RoomError::Store(e) => e.into(),
             RoomError::RoomClosed => UserError::RoomClosed,
             RoomError::Muted { until } => UserError::Muted { until },
-            RoomError::Unstaged | RoomError::TooFast | RoomError::Broken | RoomError::Chain(_) => {
-                UserError::Internal
-            }
+            RoomError::Unstaged
+            | RoomError::TooFast
+            | RoomError::Broken
+            | RoomError::Chain(_)
+            | RoomError::NotTheListing => UserError::Internal,
         }
     }
 }

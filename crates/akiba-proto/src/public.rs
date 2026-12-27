@@ -10,9 +10,9 @@
 //! [`PublicBody`] per frame, never larger than [`MAX_PUBLIC_FRAME_BYTES`].
 //!
 //! Decoding is strict and bounded. Listings and beacons are typed (see
-//! [`crate::listing`]); public messages and operations, attendances and
-//! requests are bounded bytes here, typed and checked by their readers (tasks
-//! 12 to 15).
+//! [`crate::listing`]), and so are the operations of a public room's state
+//! ([`SignedPublicOp`]); public messages, attendances and requests are bounded
+//! bytes here, typed and checked by their readers (tasks 13 to 15).
 
 use std::fmt;
 
@@ -21,10 +21,13 @@ use serde::de::{self, DeserializeOwned, SeqAccess, Visitor};
 use serde::ser::SerializeTuple;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::identity::PublicIdentity;
+use sha2::{Digest, Sha256};
+
+use crate::identity::{Identity, PublicIdentity};
 use crate::listing::{ListingId, SignedBeacon, SignedListing};
-use crate::message::MessageKey;
+use crate::message::{MessageKey, Timestamp, sig_bytes};
 use crate::presence::SignedPresence;
+use crate::room::{RoomOp, RoomState, mute_until};
 use crate::room_link::{Bucket, KeyEntry, MAX_BATCH, MAX_BUCKETS, MAX_KEYS, RoomDigest};
 use crate::wire::{MAX_ENVELOPE_BYTES, WireError, peek_version};
 use crate::{PROTOCOL_VERSION, SESSION_VERSIONS};
@@ -160,11 +163,6 @@ opaque!(
     MAX_PUBLIC_MESSAGE_BYTES
 );
 opaque!(
-    /// A signed operation of a public room's state (task 12).
-    SignedPublicOp,
-    MAX_PUBLIC_OP_BYTES
-);
-opaque!(
     /// A participant of a public room, present (task 13).
     SignedAttendance,
     MAX_ATTENDANCE_BYTES
@@ -175,6 +173,196 @@ opaque!(
     SealedRequest,
     MAX_SEALED_REQUEST_BYTES
 );
+
+/// Domain of the signature of an operation of a public room.
+pub const PUBLIC_OP_DOMAIN: &[u8] = b"akiba/public/op/v1";
+/// Domain of the hash of an operation: what the next one names as `prev`.
+const PUBLIC_OP_HASH_DOMAIN: &[u8] = b"akiba/public/op-hash/v1";
+/// Domain of the hash that the first operation of a room names as `prev`.
+const PUBLIC_GENESIS_DOMAIN: &[u8] = b"akiba/public/genesis/v1";
+/// Versions of public operations this build reads: they appeared with
+/// version 4.
+const PUBLIC_OP_VERSIONS: std::ops::RangeInclusive<u16> = 4..=PROTOCOL_VERSION;
+
+/// The largest operation there can be, as postcard writes it: version (3),
+/// room (32), seq (10), prev (32), the change (a topic: 1 + 2 + 200 characters
+/// of 4 bytes; a ban: 1 + 32 + 1 + 24 of 4), author (32), date (10), signature
+/// (64).
+const LARGEST_PUBLIC_OP: usize = 3 + 32 + 10 + 32 + (1 + 2 + 4 * 200) + 32 + 10 + 64;
+const _: () = assert!(LARGEST_PUBLIC_OP <= MAX_PUBLIC_OP_BYTES);
+
+/// SHA-256 of `domain`, prefixed with its length (u64 LE), then of `bytes`.
+fn hash_in(domain: &[u8], parts: &[&[u8]]) -> [u8; 32] {
+    let length = u64::try_from(domain.len()).unwrap_or(u64::MAX);
+    let mut hasher = Sha256::new()
+        .chain_update(length.to_le_bytes())
+        .chain_update(domain);
+    for part in parts {
+        hasher.update(part);
+    }
+    hasher.finalize().into()
+}
+
+/// What the first operation of the room `room` names as `prev`: its
+/// genesis state, as every node builds it.
+pub fn genesis_hash(room: &ListingId, genesis: &RoomState) -> [u8; 32] {
+    hash_in(PUBLIC_GENESIS_DOMAIN, &[&room.0, &genesis.encode()])
+}
+
+/// A change of a public room's state (plan 5, decision 17): the `seq`-th of
+/// the room, after the one whose hash is `prev`, by its owner or one of its
+/// moderators. No proof of work: nobody else's is taken.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicOp {
+    pub room: ListingId,
+    /// From 1; 0 is the genesis.
+    pub seq: u64,
+    pub prev: [u8; 32],
+    pub op: RoomOp,
+    pub author: PublicIdentity,
+    pub at: Timestamp,
+}
+
+/// Its place and kind only: neither the room, who, a topic nor a nick.
+impl fmt::Debug for PublicOp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "PublicOp(seq {}, {}, ..)", self.seq, self.op.kind())
+    }
+}
+
+impl PublicOp {
+    /// After the genesis, and a mute that ends 12 h after its date: the date
+    /// is checked against the reader's clock, so the end is too.
+    fn is_well_formed(&self) -> bool {
+        let mute_ok = match &self.op {
+            RoomOp::Mute { until, .. } => *until == mute_until(self.at),
+            _ => true,
+        };
+        self.seq >= 1 && mute_ok
+    }
+}
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq, Clone, Copy)]
+pub enum PublicOpError {
+    #[error("unsupported protocol version {0}")]
+    UnsupportedVersion(u16),
+    #[error("malformed operation")]
+    Malformed,
+    #[error("bad signature")]
+    BadSignature,
+}
+
+/// A [`PublicOp`] signed by its author.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "RawPublicOp")]
+pub struct SignedPublicOp {
+    pub version: u16,
+    pub op: PublicOp,
+    #[serde(with = "sig_bytes")]
+    pub signature: [u8; 64],
+}
+
+/// As written, before its form is checked.
+#[derive(Deserialize)]
+struct RawPublicOp {
+    version: u16,
+    op: PublicOp,
+    #[serde(with = "sig_bytes")]
+    signature: [u8; 64],
+}
+
+/// An operation of a version this build reads, of a form it takes: nothing
+/// else is ever held, even before its signature is checked.
+impl TryFrom<RawPublicOp> for SignedPublicOp {
+    type Error = &'static str;
+
+    fn try_from(raw: RawPublicOp) -> Result<SignedPublicOp, &'static str> {
+        if !PUBLIC_OP_VERSIONS.contains(&raw.version) {
+            return Err("unsupported operation version");
+        }
+        if !raw.op.is_well_formed() {
+            return Err("malformed operation");
+        }
+        Ok(SignedPublicOp {
+            version: raw.version,
+            op: raw.op,
+            signature: raw.signature,
+        })
+    }
+}
+
+impl fmt::Debug for SignedPublicOp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "SignedPublicOp(v{}, {:?})", self.version, self.op)
+    }
+}
+
+impl SignedPublicOp {
+    /// Signs `op` as `by`, who must be its author.
+    pub fn sign(by: &Identity, op: PublicOp) -> SignedPublicOp {
+        let mut signed = SignedPublicOp {
+            version: PROTOCOL_VERSION,
+            op,
+            signature: [0u8; 64],
+        };
+        signed.signature = by.sign(PUBLIC_OP_DOMAIN, &signed.signing_bytes());
+        signed
+    }
+
+    /// Postcard of the version and of the operation: everything but the
+    /// signature.
+    fn signing_bytes(&self) -> Vec<u8> {
+        postcard::to_allocvec(&(self.version, &self.op)).expect("tuple encoding cannot fail")
+    }
+
+    /// The hash of the signed content: what tells two operations apart, and
+    /// what the next one names as `prev`.
+    pub fn hash(&self) -> [u8; 32] {
+        hash_in(PUBLIC_OP_HASH_DOMAIN, &[&self.signing_bytes()])
+    }
+
+    /// Checks the version, the form, then the signature of its author. Who
+    /// may make it is for [`RoomState::apply_public`].
+    pub fn verify(&self) -> Result<(), PublicOpError> {
+        if !PUBLIC_OP_VERSIONS.contains(&self.version) {
+            return Err(PublicOpError::UnsupportedVersion(self.version));
+        }
+        if !self.op.is_well_formed() {
+            return Err(PublicOpError::Malformed);
+        }
+        (self.op.author)
+            .verify(PUBLIC_OP_DOMAIN, &self.signing_bytes(), &self.signature)
+            .map_err(|_| PublicOpError::BadSignature)
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        postcard::to_allocvec(self).expect("operation encoding cannot fail")
+    }
+
+    /// Whether it stays within [`MAX_PUBLIC_OP_BYTES`] as written.
+    pub fn is_bounded(&self) -> bool {
+        self.encode().len() <= MAX_PUBLIC_OP_BYTES
+    }
+
+    /// Strict parse: bounded size, known version read first, form checked, no
+    /// trailing bytes. Does not check the signature: see
+    /// [`SignedPublicOp::verify`].
+    pub fn decode(bytes: &[u8]) -> Result<SignedPublicOp, WireError> {
+        if bytes.len() > MAX_PUBLIC_OP_BYTES {
+            return Err(WireError::TooLarge);
+        }
+        let version = peek_version(bytes)?;
+        if !PUBLIC_OP_VERSIONS.contains(&version) {
+            return Err(WireError::UnsupportedVersion(version));
+        }
+        let (value, rest) =
+            postcard::take_from_bytes::<SignedPublicOp>(bytes).map_err(|_| WireError::Malformed)?;
+        if !rest.is_empty() {
+            return Err(WireError::TrailingBytes);
+        }
+        Ok(value)
+    }
+}
 
 /// What the caller of a public service wants.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -358,6 +546,23 @@ mod tests {
     use crate::room::{RoomName, Topic};
     use crate::room_link::{BucketSum, Held};
 
+    const T: Timestamp = Timestamp(1_800_000_000_000);
+
+    /// The `seq`-th operation of a room, by `identity(1)`.
+    fn public_op(seq: u64) -> SignedPublicOp {
+        SignedPublicOp::sign(
+            &identity(1),
+            PublicOp {
+                room: ListingId([7; 32]),
+                seq,
+                prev: [seq as u8; 32],
+                op: RoomOp::Topic(Topic::parse("green and black").unwrap()),
+                author: identity(1).public(),
+                at: T,
+            },
+        )
+    }
+
     fn identity(n: u8) -> Identity {
         Identity::from_secret_bytes(&[n; 32])
     }
@@ -421,7 +626,7 @@ mod tests {
             },
             PublicBody::Attendance(SignedAttendance(vec![7; 1500])),
             PublicBody::Presence(presence),
-            PublicBody::Ops(vec![SignedPublicOp(vec![8; 200]); 3]),
+            PublicBody::Ops(vec![public_op(1), public_op(2), public_op(3)]),
             PublicBody::Head {
                 seq: 41,
                 hash: [9; 32],
@@ -484,7 +689,7 @@ mod tests {
             },
             // Beacons are bounded by the frame first: 12 at most fit in one.
             PublicBody::Listings(vec![listing(1); MAX_PUBLIC_BATCH + 1]),
-            PublicBody::Ops(vec![SignedPublicOp(vec![0; MAX_PUBLIC_OP_BYTES + 1])]),
+            PublicBody::Ops(vec![public_op(1); MAX_PUBLIC_BATCH + 1]),
             PublicBody::Attendance(SignedAttendance(vec![0; MAX_ATTENDANCE_BYTES + 1])),
             PublicBody::ItemsWanted(vec![key(1); MAX_BATCH + 1]),
         ];
@@ -548,7 +753,161 @@ mod tests {
         assert_ne!(RoomId::public(&listing), RoomId::private(&listing.0));
     }
 
+    #[test]
+    fn a_public_op_round_trips_and_verifies() {
+        let signed = public_op(3);
+        assert_eq!(signed.version, PROTOCOL_VERSION);
+        assert_eq!(signed.verify(), Ok(()));
+        let bytes = signed.encode();
+        assert!(bytes.len() <= MAX_PUBLIC_OP_BYTES);
+        assert_eq!(SignedPublicOp::decode(&bytes), Ok(signed.clone()));
+        // Each field is signed and hashed, the version and the date included.
+        let changes: [fn(&mut SignedPublicOp); 6] = [
+            |s| s.op.seq += 1,
+            |s| s.op.prev[0] ^= 1,
+            |s| s.op.room.0[0] ^= 1,
+            |s| s.op.at = Timestamp(s.op.at.0 + 1),
+            |s| s.op.author = identity(2).public(),
+            |s| s.op.op = RoomOp::Kick(identity(3).public()),
+        ];
+        for change in changes {
+            let mut changed = signed.clone();
+            change(&mut changed);
+            assert_eq!(changed.verify(), Err(PublicOpError::BadSignature));
+            assert_ne!(changed.hash(), signed.hash());
+        }
+        let mut old = signed.clone();
+        old.version = 3;
+        assert_eq!(old.verify(), Err(PublicOpError::UnsupportedVersion(3)));
+        // The hash is of the signed content, not of the signature.
+        let mut resigned = signed.clone();
+        resigned.signature = [0; 64];
+        assert_eq!(resigned.hash(), signed.hash());
+        // Its own domain: a listing's signature over the same bytes is not one.
+        let other = identity(1).sign(crate::listing::LISTING_DOMAIN, &signed.signing_bytes());
+        let forged = SignedPublicOp {
+            signature: other,
+            ..signed
+        };
+        assert_eq!(forged.verify(), Err(PublicOpError::BadSignature));
+    }
+
+    #[test]
+    fn a_public_op_decodes_strictly() {
+        let signed = public_op(1);
+        let bytes = signed.encode();
+        let mut longer = bytes.clone();
+        longer.push(0);
+        assert_eq!(
+            SignedPublicOp::decode(&longer),
+            Err(WireError::TrailingBytes)
+        );
+        assert_eq!(
+            SignedPublicOp::decode(&bytes[..bytes.len() - 1]),
+            Err(WireError::Malformed)
+        );
+        let mut old = signed.clone();
+        old.version = 3;
+        assert_eq!(
+            SignedPublicOp::decode(&old.encode()),
+            Err(WireError::UnsupportedVersion(3))
+        );
+        assert_eq!(
+            SignedPublicOp::decode(&[4; MAX_PUBLIC_OP_BYTES + 1]),
+            Err(WireError::TooLarge)
+        );
+        // Neither the genesis's seq, nor a mute that ends past 12 h after its
+        // date, even signed.
+        let mut genesis = signed.op.clone();
+        genesis.seq = 0;
+        let mut long = signed.op.clone();
+        long.op = RoomOp::Mute {
+            who: identity(4).public(),
+            until: Timestamp(mute_until(T).0 + 1),
+        };
+        for op in [genesis, long] {
+            let bad = SignedPublicOp::sign(&identity(1), op);
+            assert_eq!(bad.verify(), Err(PublicOpError::Malformed));
+            assert_eq!(
+                SignedPublicOp::decode(&bad.encode()),
+                Err(WireError::Malformed)
+            );
+            let body = postcard::to_allocvec(&(PROTOCOL_VERSION, PublicBody::Ops(vec![bad])));
+            assert_eq!(decode_body(&body.unwrap()), Err(WireError::Malformed));
+        }
+        let mut mute = signed.op;
+        mute.op = RoomOp::Mute {
+            who: identity(4).public(),
+            until: mute_until(T),
+        };
+        assert_eq!(SignedPublicOp::sign(&identity(1), mute).verify(), Ok(()));
+    }
+
+    #[test]
+    fn the_largest_public_op_fits_its_bound() {
+        let mut big = public_op(u64::MAX);
+        big.op.at = Timestamp(u64::MAX);
+        big.op.op = RoomOp::Topic(Topic::parse(&"😀".repeat(200)).unwrap());
+        let big = SignedPublicOp::sign(&identity(1), big.op);
+        let bytes = big.encode();
+        assert!(bytes.len() <= MAX_PUBLIC_OP_BYTES, "{}", bytes.len());
+        assert_eq!(SignedPublicOp::decode(&bytes), Ok(big));
+    }
+
+    #[test]
+    fn a_public_op_never_shows_content_in_debug() {
+        let signed = public_op(2);
+        let shown = [
+            format!("{signed:?}"),
+            format!("{:?}", signed.op),
+            format!("{:?}", PublicBody::Ops(vec![signed.clone()])),
+        ];
+        let who = identity(1).public().fingerprint().to_string();
+        for text in &shown {
+            assert!(!text.contains("green") && !text.contains(&who), "{text}");
+            assert!(!text.contains("7, 7"), "{text}");
+        }
+    }
+
+    #[test]
+    fn the_genesis_hash_is_of_the_room_and_its_state() {
+        let owner = identity(1).public();
+        let state = RoomState::public(RoomName::parse("tea").unwrap(), owner);
+        let room = ListingId([7; 32]);
+        let hash = genesis_hash(&room, &state);
+        assert_ne!(genesis_hash(&ListingId([8; 32]), &state), hash);
+        let other = RoomState::public(RoomName::parse("tea").unwrap(), identity(2).public());
+        assert_ne!(genesis_hash(&room, &other), hash);
+    }
+
     proptest! {
+        #[test]
+        fn public_op_decode_never_panics(bytes in vec(any::<u8>(), 0..3000)) {
+            if let Ok(op) = SignedPublicOp::decode(&bytes) {
+                prop_assert_eq!(SignedPublicOp::decode(&op.encode()), Ok(op.clone()));
+                prop_assert!(op.op.seq >= 1);
+                let _ = op.verify();
+                let _ = op.hash();
+            }
+        }
+
+        #[test]
+        fn a_public_op_with_changed_bytes_never_panics_nor_verifies(
+            flips in vec((any::<prop::sample::Index>(), any::<u8>()), 1..6)
+        ) {
+            let op = public_op(5);
+            let mut bytes = op.encode();
+            for (at, value) in flips {
+                let i = at.index(bytes.len());
+                bytes[i] = value;
+            }
+            if let Ok(changed) = SignedPublicOp::decode(&bytes)
+                && changed != op
+            {
+                prop_assert!(changed.verify().is_err());
+            }
+        }
+
         #[test]
         fn public_body_decode_never_panics(bytes in vec(any::<u8>(), 0..20000)) {
             if let Ok(body) = decode_body(&bytes) {
