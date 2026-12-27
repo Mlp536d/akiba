@@ -180,6 +180,10 @@ pub const PUBLIC_OP_DOMAIN: &[u8] = b"akiba/public/op/v1";
 const PUBLIC_OP_HASH_DOMAIN: &[u8] = b"akiba/public/op-hash/v1";
 /// Domain of the hash that the first operation of a room names as `prev`.
 const PUBLIC_GENESIS_DOMAIN: &[u8] = b"akiba/public/genesis/v1";
+/// The version whose encoding of the genesis state is hashed, whatever
+/// version this build writes: nodes of versions 4 and later agree on it, and
+/// a room saved before a version change still reads back.
+const GENESIS_STATE_VERSION: u16 = 4;
 /// Versions of public operations this build reads: they appeared with
 /// version 4.
 const PUBLIC_OP_VERSIONS: std::ops::RangeInclusive<u16> = 4..=PROTOCOL_VERSION;
@@ -204,9 +208,10 @@ fn hash_in(domain: &[u8], parts: &[&[u8]]) -> [u8; 32] {
 }
 
 /// What the first operation of the room `room` names as `prev`: its
-/// genesis state, as every node builds it.
+/// genesis state, as every node builds it, in the encoding of version 4.
 pub fn genesis_hash(room: &ListingId, genesis: &RoomState) -> [u8; 32] {
-    hash_in(PUBLIC_GENESIS_DOMAIN, &[&room.0, &genesis.encode()])
+    let state = genesis.encode_in(GENESIS_STATE_VERSION);
+    hash_in(PUBLIC_GENESIS_DOMAIN, &[&room.0, &state])
 }
 
 /// A change of a public room's state (plan 5, decision 17): the `seq`-th of
@@ -878,6 +883,26 @@ mod tests {
         assert_ne!(genesis_hash(&ListingId([8; 32]), &state), hash);
         let other = RoomState::public(RoomName::parse("tea").unwrap(), identity(2).public());
         assert_ne!(genesis_hash(&room, &other), hash);
+    }
+
+    #[test]
+    fn the_genesis_hash_does_not_move_with_the_protocol_version() {
+        // The bytes hashed are written out here: the length of the domain
+        // (u64 LE), the domain, the room, then the state as version 4 encodes
+        // it, whatever PROTOCOL_VERSION is.
+        let owner = identity(1).public();
+        let state = RoomState::public(RoomName::parse("tea").unwrap(), owner);
+        let room = ListingId([7; 32]);
+        let mut bytes = (PUBLIC_GENESIS_DOMAIN.len() as u64).to_le_bytes().to_vec();
+        bytes.extend_from_slice(b"akiba/public/genesis/v1");
+        bytes.extend_from_slice(&room.0);
+        bytes.extend(postcard::to_allocvec(&(4u16, &state)).unwrap());
+        let expected: [u8; 32] = Sha256::digest(&bytes).into();
+        assert_eq!(genesis_hash(&room, &state), expected);
+        // And pinned: a change of this value breaks every room followed.
+        let pinned = "832dd2a8579ba183ba01320aee562b4d84e4902f7f12550eeaed0bd104d5636a";
+        let hex: String = expected.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(hex, pinned);
     }
 
     proptest! {
