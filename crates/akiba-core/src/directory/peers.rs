@@ -71,13 +71,16 @@ impl fmt::Debug for Source {
     }
 }
 
+/// Sources kept per address: more would only give more ways to charge it,
+/// and an address vouched for by this many is charged to one of them anyway.
+const MAX_SOURCES: usize = 8;
+
 /// An address that may be called, and what is known of it.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Pooled {
     pub peer: OnionAddress,
-    /// The first source; `several`: another one gave it too.
-    first: Option<Source>,
-    several: bool,
+    /// Who gave it, [`MAX_SOURCES`] at most, the first first.
+    sources: Vec<Source>,
     /// A contact or the person gave it.
     vouched: bool,
     /// A link to it opened, and no call failed since.
@@ -88,7 +91,8 @@ pub struct Pooled {
 impl fmt::Debug for Pooled {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Pooled")
-            .field("sole", &self.sole())
+            .field("sources", &self.sources.len())
+            .field("vouched", &self.vouched)
             .field("answered", &self.answered)
             .finish_non_exhaustive()
     }
@@ -98,8 +102,7 @@ impl Pooled {
     pub fn new(peer: OnionAddress) -> Pooled {
         Pooled {
             peer,
-            first: None,
-            several: false,
+            sources: Vec::new(),
             vouched: false,
             answered: false,
         }
@@ -108,27 +111,50 @@ impl Pooled {
     /// One more source of this address.
     pub fn add(&mut self, source: Source) {
         self.vouched |= source.is_vouched();
-        match self.first {
-            None => self.first = Some(source),
-            Some(first) if first != source => self.several = true,
-            Some(_) => {}
+        if self.sources.len() < MAX_SOURCES && !self.sources.contains(&source) {
+            self.sources.push(source);
         }
     }
 
     /// The only source of this address, if it has one only.
     pub fn sole(&self) -> Option<Source> {
-        self.first.filter(|_| !self.several)
-    }
-
-    fn capped(&self) -> Option<Source> {
-        self.sole().filter(|s| s.is_capped())
+        match self.sources.as_slice() {
+            [only] => Some(*only),
+            _ => None,
+        }
     }
 }
 
+/// The source `pooled` is charged to: of those vouching for it, the one with
+/// the fewest places charged; [`Charge::Full`] if `room` is asked for and
+/// even that one holds [`MAX_PER_SOURCE`] places.
+fn charge(pooled: &Pooled, used: &HashMap<Source, usize>, room: bool) -> Charge {
+    // A contact or the person vouches for it: nothing to charge. Every other
+    // source is capped.
+    if pooled.vouched {
+        return Charge::Free;
+    }
+    let count = |s: &Source| used.get(s).copied().unwrap_or(0);
+    match pooled.sources.iter().min_by_key(|s| count(s)) {
+        None => Charge::Free,
+        Some(source) if !room || count(source) < MAX_PER_SOURCE => Charge::To(*source),
+        Some(_) => Charge::Full,
+    }
+}
+
+enum Charge {
+    Free,
+    To(Source),
+    /// Every source vouching for it holds [`MAX_PER_SOURCE`] places.
+    Full,
+}
+
 /// Which of `callable` to call, `want` at most: those that answered first,
-/// then in the order of `rank` (the mesh's, which rotates), never more than
-/// [`MAX_PER_SOURCE`] of the neighbours from one owner or one peer alone,
-/// `targeted` (linked or called now) included.
+/// then in the order of `rank` (the mesh's, which rotates). Each place among
+/// the neighbours, `targeted` (linked or called now) included, is charged to
+/// one capped source vouching for its address, the one with the fewest
+/// places: no owner and no answering peer holds more than [`MAX_PER_SOURCE`]
+/// of them, however many sources vouch for the same addresses.
 pub fn choose(
     targeted: &[&Pooled],
     callable: &[&Pooled],
@@ -136,8 +162,11 @@ pub fn choose(
     rank: impl Fn(&[u8; 32]) -> [u8; 32],
 ) -> Vec<OnionAddress> {
     let mut used: HashMap<Source, usize> = HashMap::new();
-    for source in targeted.iter().filter_map(|p| p.capped()) {
-        *used.entry(source).or_default() += 1;
+    // Those linked are charged whatever room is left: they are there.
+    for pooled in targeted {
+        if let Charge::To(source) = charge(pooled, &used, false) {
+            *used.entry(source).or_default() += 1;
+        }
     }
     let mut order: Vec<(bool, [u8; 32], &Pooled)> = (callable.iter())
         .map(|p| (!p.answered, rank(&p.peer.to_bytes()), *p))
@@ -148,12 +177,10 @@ pub fn choose(
         if chosen.len() >= want {
             break;
         }
-        if let Some(source) = pooled.capped() {
-            let count = used.entry(source).or_default();
-            if *count >= MAX_PER_SOURCE {
-                continue;
-            }
-            *count += 1;
+        match charge(pooled, &used, true) {
+            Charge::Free => {}
+            Charge::To(source) => *used.entry(source).or_default() += 1,
+            Charge::Full => continue,
         }
         chosen.push(pooled.peer);
     }

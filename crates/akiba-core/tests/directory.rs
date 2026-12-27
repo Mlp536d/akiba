@@ -76,6 +76,10 @@ fn sam() -> Identity {
     person(4)
 }
 
+fn orin() -> Identity {
+    person(5)
+}
+
 fn draft(owner: &Identity, id: u8, at: Timestamp) -> Listing {
     let salt = [id; 32];
     let moderators = [lina().public(), noor().public()];
@@ -1431,6 +1435,24 @@ async fn a_pasted_address_that_is_busy_or_no_session_says_so() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn pasting_a_silent_address_again_keeps_its_watch() {
+    let net = MemNetwork::new();
+    let clock = TokioClock(Instant::now());
+    let mut yuki = Node::start(net.transport(), "yuki", clock).await;
+    let unreachable = |e: &Event| matches!(e, Event::LobbyAddressUnreachable).then_some(());
+    let (mute, live) = mute_service(&net, false);
+    yuki.command(paste(mute.to_string())).await;
+    tokio::time::sleep(s(20)).await;
+    assert_eq!(live.load(Ordering::SeqCst), 1);
+    // Pasted again, linked and still silent: told 30 s after the first.
+    yuki.command(paste(mute.to_string())).await;
+    assert!(yuki.wait_for(s(12), unreachable).await.is_some());
+    tokio::time::sleep(s(1)).await;
+    assert_eq!(live.load(Ordering::SeqCst), 0);
+    yuki.quit().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn peers_wanted_is_answered_once_a_minute() {
     let net = MemNetwork::new();
     let clock = TokioClock(Instant::now());
@@ -1540,16 +1562,90 @@ fn one_listing_or_answer_gives_two_of_the_six_neighbours_at_most() {
         let range: HashSet<OnionAddress> = n.map(onion).collect();
         chosen.iter().filter(|c| range.contains(c)).count()
     };
-    assert_eq!(chosen.len(), 6);
-    assert_eq!(from(0..10), 2);
-    assert_eq!(from(100..110), 2);
-    assert!(chosen.contains(&onion(200)) && chosen.contains(&onion(300)));
+    // The one from both is charged to one of them: 4 places for the two,
+    // and the pasted one.
+    assert_eq!(chosen.len(), 5);
+    assert!(from(0..10) <= 2 && from(100..110) <= 2);
+    assert_eq!(from(0..10) + from(100..110) + from(200..201), 4);
+    assert!(chosen.contains(&onion(300)));
     // Two of the answer linked already: none more from it.
     let linked = [&pool[0], &pool[2]];
     let rest: Vec<&Pooled> = pool[4..].iter().collect();
     let chosen = choose(&linked, &rest, 4, same_rank);
     let answer: HashSet<OnionAddress> = (0..10).map(onion).collect();
     assert!(chosen.iter().all(|c| !answer.contains(c)));
+}
+
+#[test]
+fn a_neighbour_and_a_listing_of_one_attacker_hold_two_places_each() {
+    // orin is linked, and orin's answers name the sybils; orin also lists
+    // them as its own beacons.
+    let (by_answer, by_listing) = (Source::Answer(onion(900)), Source::Listing(orin().public()));
+    let linked = pooled(900, &[Source::Contact], true);
+    let sybils: Vec<Pooled> = (0..10)
+        .map(|n| pooled(n, &[by_answer, by_listing], true))
+        .collect();
+    let honest: Vec<Pooled> = (100..110)
+        .map(|n| pooled(n, &[Source::Contact], false))
+        .collect();
+    let callable: Vec<&Pooled> = sybils.iter().chain(&honest).collect();
+    // The sybils answered, so they come first: 2 places per source.
+    let chosen = choose(&[&linked], &callable, 5, same_rank);
+    let of_sybils = |chosen: &[OnionAddress]| {
+        let sybils: HashSet<OnionAddress> = (0..10).map(onion).collect();
+        chosen.iter().filter(|c| sybils.contains(c)).count()
+    };
+    assert_eq!(chosen.len(), 5);
+    assert_eq!(of_sybils(&chosen), 2 * MAX_PER_SOURCE);
+    // Two sybils linked already: two places left for them, whichever
+    // source each was charged to.
+    let targeted = [&linked, &sybils[0], &sybils[1]];
+    let rest: Vec<&Pooled> = sybils[2..].iter().chain(&honest).collect();
+    let chosen = choose(&targeted, &rest, 3, same_rank);
+    assert_eq!(of_sybils(&chosen), 2);
+}
+
+#[test]
+fn two_sources_naming_the_same_sybils_take_four_places() {
+    let (mika, tao) = (
+        Source::Answer(onion(900)),
+        Source::Listing(kenji().public()),
+    );
+    let sybils: Vec<Pooled> = (0..10).map(|n| pooled(n, &[mika, tao], false)).collect();
+    let callable: Vec<&Pooled> = sybils.iter().collect();
+    let chosen = choose(&[], &callable, 6, same_rank);
+    assert_eq!(chosen.len(), 2 * MAX_PER_SOURCE);
+    // Linked, all four: none more.
+    let targeted: Vec<&Pooled> = sybils[..4].iter().collect();
+    let rest: Vec<&Pooled> = sybils[4..].iter().collect();
+    assert!(choose(&targeted, &rest, 2, same_rank).is_empty());
+}
+
+#[test]
+fn three_honest_sources_fill_six_places() {
+    let sources = [
+        Source::Answer(onion(900)),
+        Source::Answer(onion(901)),
+        Source::Listing(lina().public()),
+    ];
+    // Each address named by all three.
+    let shared: Vec<Pooled> = (0..10).map(|n| pooled(n, &sources, false)).collect();
+    let callable: Vec<&Pooled> = shared.iter().collect();
+    assert_eq!(choose(&[], &callable, 6, same_rank).len(), 6);
+    // Two of them only: four.
+    let two: Vec<Pooled> = (0..10).map(|n| pooled(n, &sources[..2], false)).collect();
+    let callable: Vec<&Pooled> = two.iter().collect();
+    assert_eq!(choose(&[], &callable, 6, same_rank).len(), 4);
+    // Each its own addresses, some shared: six too.
+    let mut own: Vec<Pooled> = Vec::new();
+    for (i, source) in sources.iter().enumerate() {
+        let i = u16::try_from(i).unwrap();
+        own.extend((0..3).map(|n| pooled(100 + 10 * i + n, &[*source], false)));
+    }
+    own.push(pooled(200, &sources, false));
+    let callable: Vec<&Pooled> = own.iter().collect();
+    let chosen = choose(&[], &callable, 6, same_rank);
+    assert_eq!(chosen.len(), 6);
 }
 
 #[test]

@@ -196,6 +196,10 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         let run = &mut self.directory;
         let busy = run.busy();
         run.candidates.learn(address, Source::Pasted, &busy);
+        // Pasted again while it is called or watched: the watch goes on.
+        if run.pasted.as_ref().is_some_and(|p| p.address == address) {
+            return Ok(());
+        }
         if run.links.values().any(|l| l.peer == Some(address)) {
             run.pasted = None;
             return Ok(());
