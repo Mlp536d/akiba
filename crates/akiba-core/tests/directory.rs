@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use akiba_core::directory::peers::{
     Candidates, LobbyStep, MAX_CANDIDATES, MAX_PER_SOURCE, Pooled, Source, addresses, choose,
-    lobby_peers_due,
+    lobby_peers_due, relayed,
 };
 use akiba_core::directory::{
     BEACON_INTERVAL, Directory, Entry, LISTING_TTL, MAX_ANNOUNCERS, MAX_ENTRIES, MAX_PER_OWNER,
@@ -1697,6 +1697,31 @@ fn addresses_no_source_vouches_for_share_two_places() {
     let chosen = choose(&targeted, &rest, 4, same_rank);
     assert_eq!(chosen.len(), 4);
     assert_eq!(of_unsourced(&chosen), 0);
+}
+
+#[test]
+fn addresses_relayed_by_a_contact_share_two_places() {
+    // lina, a contact, gives her own address, then 7 of strangers.
+    let lina_at = onion(500);
+    let mut peers = vec![key(&lina_at)];
+    peers.extend((0..7).map(|n| key(&onion(n))));
+    let given = relayed(lina().public(), &peers);
+    assert_eq!(given[0], (lina_at, Source::Contact));
+    let mut candidates = Candidates::new();
+    for (peer, source) in given.iter().copied() {
+        candidates.learn(peer, source, &HashSet::new());
+    }
+    // The strangers answered before: they come first, and still share 2.
+    for n in 0..7 {
+        candidates.answered(onion(n));
+    }
+    let pool = candidates.pool(&[], &HashSet::new());
+    let callable: Vec<&Pooled> = pool.values().collect();
+    let chosen = choose(&[], &callable, 6, same_rank);
+    assert_eq!(chosen.len(), 1 + MAX_PER_SOURCE);
+    assert!(chosen.contains(&lina_at));
+    let by_lina = Source::Relayed(lina().public());
+    assert!(given[1..].iter().all(|(_, source)| *source == by_lina));
 }
 
 #[test]

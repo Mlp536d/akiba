@@ -11,7 +11,7 @@ use akiba_proto::session::MAX_LOBBY_PEERS;
 use sha2::{Digest, Sha256};
 
 use super::*;
-use crate::directory::peers::{LobbyStep, addresses, lobby_peers_due};
+use crate::directory::peers::{LobbyStep, addresses, lobby_peers_due, relayed};
 use crate::events::PastedAddress;
 
 /// One `PeersWanted` of a link answered per period at most.
@@ -220,15 +220,24 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
     // The contacts.
 
     /// What this node gives a contact: its own public address first, then
-    /// those of its neighbours and of the beacons it holds.
+    /// those of its neighbours and of the beacons it holds. The contact
+    /// takes the first for this node's own (see [`relayed`]): it is always
+    /// there, up or not yet, or nothing is given.
     fn lobby_peers(&self) -> Vec<OnionKey> {
         let run = &self.directory;
-        let own = (self.public.is_up())
-            .then(|| key(&self.public.address()))
-            .flatten();
+        let Some(own) = key(&self.public.address()) else {
+            return Vec::new();
+        };
         let neighbours: Vec<OnionKey> = run.neighbours().iter().filter_map(key).collect();
         let beacons: Vec<OnionKey> = run.book.peers().iter().filter_map(key).collect();
-        addresses(own, &neighbours, &beacons, &[], MAX_LOBBY_PEERS, shuffled())
+        addresses(
+            Some(own),
+            &neighbours,
+            &beacons,
+            &[],
+            MAX_LOBBY_PEERS,
+            shuffled(),
+        )
     }
 
     /// Sends the addresses of the directory to `contact` if they are due: see
@@ -266,12 +275,9 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         let me = self.public.address();
         let run = &mut self.directory;
         let busy = run.busy();
-        for peer in peers {
-            match OnionAddress::from_bytes(&peer.to_bytes()) {
-                Ok(peer) if peer != me => {
-                    run.candidates.learn(peer, Source::Contact, &busy);
-                }
-                _ => {}
+        for (peer, source) in relayed(contact, &peers) {
+            if peer != me {
+                run.candidates.learn(peer, source, &busy);
             }
         }
         self.offer_lobby_peers(contact, LobbyStep::Received);

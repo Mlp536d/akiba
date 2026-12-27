@@ -40,8 +40,11 @@ pub enum Source {
     Listing(PublicIdentity),
     /// The `Peers` answers of the peer at this address.
     Answer(OnionAddress),
-    /// A contact, in the conversation with it.
+    /// A contact, in the conversation with it: its own public address.
     Contact,
+    /// The other addresses this contact gave: its neighbours and beacons,
+    /// which it vouches for no more than a `Peers` answer does.
+    Relayed(PublicIdentity),
     /// The person pasted it.
     Pasted,
 }
@@ -50,7 +53,10 @@ impl Source {
     /// A source nobody vouches for: no more than [`MAX_PER_SOURCE`] of the
     /// neighbours may come from it alone.
     fn is_capped(self) -> bool {
-        matches!(self, Source::Listing(_) | Source::Answer(_))
+        matches!(
+            self,
+            Source::Listing(_) | Source::Answer(_) | Source::Relayed(_)
+        )
     }
 
     /// A contact, or the person.
@@ -66,6 +72,7 @@ impl fmt::Debug for Source {
             Source::Listing(_) => f.write_str("Listing(..)"),
             Source::Answer(_) => f.write_str("Answer(..)"),
             Source::Contact => f.write_str("Contact"),
+            Source::Relayed(_) => f.write_str("Relayed(..)"),
             Source::Pasted => f.write_str("Pasted"),
         }
     }
@@ -126,8 +133,8 @@ impl Pooled {
 }
 
 /// Who a place is charged to: a capped source, or `None`, the one shared
-/// by every address no source vouches for any more (a link that came in, a
-/// candidate forgotten while linked).
+/// by every address no source vouches for any more (a candidate evicted
+/// while it was neither linked nor called, then linked again).
 type Payer = Option<Source>;
 
 /// The source `pooled` is charged to: of those vouching for it, the one with
@@ -368,6 +375,23 @@ pub fn addresses(
 }
 
 /// When a conversation sends addresses of the directory.
+/// What the addresses a contact gave are: the first is its own public
+/// address, which the contact vouches for; the others it only relays, and
+/// share the places of one capped source, as an answer does.
+pub fn relayed(contact: PublicIdentity, peers: &[OnionKey]) -> Vec<(OnionAddress, Source)> {
+    (peers.iter().enumerate())
+        .filter_map(|(at, peer)| {
+            let peer = OnionAddress::from_bytes(&peer.to_bytes()).ok()?;
+            let source = if at == 0 {
+                Source::Contact
+            } else {
+                Source::Relayed(contact)
+            };
+            Some((peer, source))
+        })
+        .collect()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LobbyStep {
     /// The session with the other side opened.
