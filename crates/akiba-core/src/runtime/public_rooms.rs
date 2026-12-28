@@ -491,11 +491,16 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         Ok(())
     }
 
-    /// An own message that can no longer go: refused, with those held after
-    /// it, and the person told why.
+    /// An own message that can no longer go: refused, and the person told
+    /// why. Those held after it are refused with it when none of them may go
+    /// either (out of the room, the room closed, muted); for a permanent
+    /// message in a room for ephemeral ones only, the others stay held and
+    /// are checked each in turn.
     fn refuse_own(&mut self, id: ListingId, key: MessageKey, error: UserError) {
         self.out.push_back(Event::Refused(key));
-        if let Some(run) = self.public_rooms.runs.get_mut(&id) {
+        if error != UserError::EphemeralOnly
+            && let Some(run) = self.public_rooms.runs.get_mut(&id)
+        {
             for w in run.held.drain(..) {
                 self.out.push_back(Event::Refused(w.m.msg.key()));
             }
@@ -1239,7 +1244,13 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         if matches!(taken, Taken::Relay | Taken::Keep) {
             match self.keep_public(m, &state) {
                 true => self.show_message(view(&m.msg, MessageState::Received)),
-                false => taken = Taken::Drop(Dropped::Full),
+                false => {
+                    // Not held: no trace in the slow mode either.
+                    if live && let Some(run) = self.public_rooms.runs.get_mut(&room) {
+                        run.live.not_kept(m, wall);
+                    }
+                    taken = Taken::Drop(Dropped::Full);
+                }
             }
         }
         Some(taken)

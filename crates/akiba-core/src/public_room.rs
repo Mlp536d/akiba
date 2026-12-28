@@ -615,8 +615,12 @@ pub enum Dropped {
     Silenced,
     /// Silenced here, for overflows (task 14): never signed.
     AutoMuted(Timestamp),
-    /// The author's previous text within a minute.
+    /// The same text as one of its author's kept, signed less than a
+    /// minute from it.
     Repeat,
+    /// Live, but signed too long ago or dated too far ahead (task 14):
+    /// history comes through the catch-up.
+    Stale,
     /// Its author is ignored here.
     Ignored,
     /// Not kept here: past the bounds of the author or of the room, or
@@ -805,11 +809,15 @@ impl PublicLive {
 
     /// Checks `m`, in this order: its size, its room, its length, its
     /// signature, its work, the profile work of its author, then whether it
-    /// is banned or muted in `state`, ignored, taken already, past the bounds
-    /// of what is held, silenced here, a repeat, or past its rate (plan 5,
-    /// decision 19; task 14). All before it may be relayed: what is not kept
-    /// here is never relayed. A message caught up is kept, never relayed nor
-    /// slowed down: only the silences here hold it back.
+    /// is banned or muted in `state`, ignored, taken already, silenced here,
+    /// live but stale, a repeat, past its rate, then past the bounds of what
+    /// is held (plan 5, decision 19; task 14). All before it may be relayed:
+    /// what is not kept here is never relayed. A message caught up is kept,
+    /// never relayed nor slowed down: only the silences here hold it back.
+    ///
+    /// A live message taken ([`Taken::Relay`] or [`Taken::Keep`]) counts in
+    /// the slow mode of its author from then on: if it cannot be held after
+    /// all, [`PublicLive::not_kept`] takes it back.
     pub fn take_message(
         &mut self,
         state: &RoomState,
@@ -856,8 +864,9 @@ impl PublicLive {
         };
         match verdict {
             Verdict::Repeat => return Taken::Drop(Dropped::Repeat),
+            Verdict::Stale => return Taken::Drop(Dropped::Stale),
             Verdict::Muted(until) => return Taken::Drop(Dropped::AutoMuted(until)),
-            Verdict::Pass | Verdict::OverLimit | Verdict::Late => {}
+            Verdict::Pass | Verdict::OverLimit => {}
         }
         let full = match message.mode.is_ephemeral() {
             true => at.held.author >= MAX_AUTHOR_EPHEMERALS || at.held.room >= MAX_ROOM_EPHEMERALS,
@@ -866,10 +875,23 @@ impl PublicLive {
         if full {
             return Taken::Drop(Dropped::Full);
         }
+        if at.live {
+            let hash = text_hash(&message.body);
+            self.slow.keep(&author, hash, message.sent_at, at.wall);
+        }
         match verdict {
             Verdict::Pass => Taken::Relay,
             _ => Taken::Keep,
         }
+    }
+
+    /// A live message taken by [`PublicLive::take_message`] that could not be
+    /// held after all, arrived at `wall`: it leaves no trace in the slow mode,
+    /// no later repeat.
+    pub fn not_kept(&mut self, m: &PublicMessage, wall: Timestamp) {
+        let message = &m.msg.message;
+        let hash = text_hash(&message.body);
+        (self.slow).unkeep(&message.author, hash, message.sent_at, wall);
     }
 
     /// Takes our own `m`, checked when it was made: it is never relayed back.

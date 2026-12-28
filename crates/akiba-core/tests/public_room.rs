@@ -1062,6 +1062,45 @@ fn a_relay_that_holds_messages_back_never_silences_their_author() {
 }
 
 #[test]
+fn a_live_message_signed_more_than_5_min_ago_is_dropped() {
+    let (mut live, profiles) = live();
+    // Signed at T, held back by a relay for 5 min and a second.
+    let old = worked(&sam(), "old news");
+    let at = Timestamp(T.0 + 5 * MINUTE + 1000);
+    let taken = take_at(&mut live, &profiles, &genesis(), &old, at);
+    assert_eq!(taken, Taken::Drop(Dropped::Stale));
+    // Dated past the skew allowed: dropped as well.
+    akiba_proto::pow::fast_message_work_for_tests();
+    let ahead = PublicMessage::solve(said(&sam(), "from the future", secs_after(5 * 60 + 1)));
+    let taken = take_at(&mut live, &profiles, &genesis(), &ahead, T);
+    assert_eq!(taken, Taken::Drop(Dropped::Stale));
+}
+
+#[test]
+fn a_message_not_kept_leaves_no_repeat_behind() {
+    akiba_proto::pow::fast_message_work_for_tests();
+    let (mut live, profiles) = live();
+    let full = Arrival {
+        held: Held {
+            author: MAX_AUTHOR_EPHEMERALS,
+            room: 0,
+        },
+        ..Arrival::live(T, Duration::from_secs(1))
+    };
+    let first = PublicMessage::solve(said(&sam(), "tea time", T));
+    assert_eq!(
+        live.take_message(&genesis(), &profiles, &first, full),
+        Taken::Drop(Dropped::Full)
+    );
+    // Room again: the same text, never kept before, is no repeat.
+    let again = PublicMessage::solve(said(&sam(), "tea time", secs_after(1)));
+    assert_eq!(
+        take_at(&mut live, &profiles, &genesis(), &again, secs_after(1)),
+        Taken::Relay
+    );
+}
+
+#[test]
 fn the_same_text_twice_within_a_minute_is_refused() {
     akiba_proto::pow::fast_message_work_for_tests();
     let (mut live, profiles) = live();
@@ -1088,16 +1127,17 @@ fn the_same_text_twice_within_a_minute_is_refused() {
         take_at(&mut live, &profiles, &genesis(), &action, secs_after(31)),
         Taken::Relay
     );
-    // Another text in between: the first one is no longer the previous.
+    // Another text in between changes nothing: the first is still kept,
+    // signed less than a minute before.
     let back = buy(secs_after(32));
     assert_eq!(
         take_at(&mut live, &profiles, &genesis(), &back, secs_after(32)),
-        Taken::Relay
+        Taken::Drop(Dropped::Repeat)
     );
-    // Past the minute, the same text again is taken.
-    let later = buy(secs_after(93));
+    // A minute after the one kept, the same text again is taken.
+    let later = buy(secs_after(60));
     assert_eq!(
-        take_at(&mut live, &profiles, &genesis(), &later, secs_after(93)),
+        take_at(&mut live, &profiles, &genesis(), &later, secs_after(60)),
         Taken::Relay
     );
 }
@@ -2227,6 +2267,44 @@ async fn a_held_message_is_refused_once_its_author_is_muted() {
     wait_all(&mut nodes, s(10), |_| false).await;
     assert!(!nodes[0].heard("cup late"));
     assert_eq!(nodes[1].delivered + nodes[1].refused, 15);
+    for node in nodes {
+        node.quit().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_held_permanent_message_refused_for_a_new_rule_keeps_the_others() {
+    let net = MemNetwork::new();
+    let clock = TokioClock(Instant::now());
+    let (mut nodes, tea) = kenji_and_lina_in_tea(&net, &clock).await;
+    for n in 0..5 {
+        nodes[1].say(tea, &format!("cup {n}")).await;
+    }
+    assert!(
+        wait_all(&mut nodes[..1], s(8), |n| cups(n, "cup", 5) == 5).await,
+        "the first five did not come"
+    );
+    // A permanent one, then eight ephemeral ones: all held for the rate.
+    nodes[1].say_as(tea, MessageMode::Permanent, "recipe").await;
+    for n in 5..13 {
+        nodes[1].say(tea, &format!("cup {n}")).await;
+    }
+    // Meanwhile, kenji keeps ephemeral messages only.
+    let op = RoomOp::EphemeralOnly(Some(Timestamp(START)));
+    nodes[0]
+        .command(Command::ChangeRoom { room: tea, op })
+        .await;
+    wait_all(&mut nodes, s(60), |_| false).await;
+    let lina = &nodes[1];
+    assert_eq!(lina.refused, 1, "{:?}", lina.errors);
+    assert_eq!(lina.delivered, 13);
+    assert!(
+        lina.errors.contains(&UserError::EphemeralOnly),
+        "{:?}",
+        lina.errors
+    );
+    assert!(!nodes[0].heard("recipe"));
+    assert_eq!(cups(&nodes[0], "cup", 13), 13);
     for node in nodes {
         node.quit().await;
     }
