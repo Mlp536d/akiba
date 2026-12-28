@@ -35,8 +35,12 @@
 //! are anonymous in a public room (decision 15), so no node knows which link
 //! is the author's own to count it there.
 //!
-//! Every map is bounded by [`MAX_SLOW_AUTHORS`] authors: more authors than
-//! that, and the new ones are neither relayed nor counted.
+//! Every map is bounded by [`MAX_SLOW_AUTHORS`] authors. The slow mode makes
+//! room by forgetting the author seen least lately, by the arrival clock: a
+//! newcomer is always counted. An author forgotten so starts over, their
+//! rate and repeats with them; pushing one out takes 1024 others seen since,
+//! each with its profile work, and what they then send is still bounded by
+//! the messages kept per author.
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
@@ -70,18 +74,15 @@ pub const RELAY_AGE: Duration = MAX_FUTURE_SKEW;
 /// Signed times kept per author at most, the oldest forgotten first: more
 /// than an honest author signs within the times taken live.
 pub const MAX_SIGNED_KEPT: usize = 128;
+/// Texts the author's app remembers having planned, at most: more than five
+/// per 10 s and a margin sign within a minute and the margin.
+const MAX_RECENT_PLANNED: usize = 64;
 /// The warning shown to an author at the limit.
 pub const SLOW_DOWN: &str = "Slow down: you'll be muted for 12 h if this continues";
 
 /// A signed time older than that, by the arrival clock, can never matter
 /// again: any message still taken live is signed more than a minute after it.
 const FORGOTTEN: Duration = Duration::from_secs(RELAY_AGE.as_secs() + REPEAT_WINDOW.as_secs());
-/// An author nothing of whom arrived for that long may be forgotten: whatever
-/// they sign next and is taken live, they signed it more than a minute after
-/// all that is kept of them (at most [`MAX_FUTURE_SKEW`] ahead then, at most
-/// [`RELAY_AGE`] behind now). Forgetting them resets neither their rate nor
-/// their repeats.
-const IDLE: Duration = Duration::from_secs(FORGOTTEN.as_secs() + MAX_FUTURE_SKEW.as_secs());
 
 const DOMAIN: &[u8] = b"akiba/slow-mode/v1";
 
@@ -245,14 +246,18 @@ impl SlowMode {
         self.authors.is_empty()
     }
 
-    /// Room for `author`: those idle by the arrival clock go ([`IDLE`]),
-    /// none other. False if there is still none.
-    fn room_for(&mut self, author: &PublicIdentity, now: Timestamp) -> bool {
+    /// Room for `author`: the author seen least lately, by the arrival
+    /// clock, is forgotten, and starts over if they come back.
+    fn make_room(&mut self, author: &PublicIdentity) {
         if self.authors.contains_key(author) || self.authors.len() < MAX_SLOW_AUTHORS {
-            return true;
+            return;
         }
-        self.authors.retain(|_, a| since(now, a.last) < IDLE);
-        self.authors.len() < MAX_SLOW_AUTHORS
+        let oldest = (self.authors.iter())
+            .min_by_key(|(_, a)| a.last)
+            .map(|(who, _)| *who);
+        if let Some(oldest) = oldest {
+            self.authors.remove(&oldest);
+        }
     }
 
     /// The verdict on a live message of `author` signed at `sent` and
@@ -273,11 +278,7 @@ impl SlowMode {
         if !current(sent, now) {
             return Verdict::Stale;
         }
-        if !self.room_for(author, now) {
-            // Too many others lately: not relayed, and never silenced for
-            // what others did.
-            return Verdict::OverLimit;
-        }
+        self.make_room(author);
         let entry = (self.authors.entry(*author)).or_insert_with(|| Author::new(now));
         entry.expire(now);
         if entry.repeats(text_hash, sent) {
@@ -310,7 +311,7 @@ impl SlowMode {
         sent: Timestamp,
         now: Timestamp,
     ) {
-        // Not followed when the map is full of authors still active.
+        // Forgotten since it was checked: nothing to keep.
         let Some(entry) = self.authors.get_mut(author) else {
             return;
         };
@@ -490,8 +491,9 @@ impl AutoMute {
 pub struct Outgoing {
     /// The signed times of the last five planned.
     planned: VecDeque<Timestamp>,
-    /// The previous text, at its signed time.
-    last: Option<([u8; 32], Timestamp)>,
+    /// The texts planned, at their signed times, for as long as the others
+    /// would refuse them again: a minute and the margin.
+    recent: VecDeque<([u8; 32], Timestamp)>,
     /// When the last five went, by the monotonic clock.
     sent: VecDeque<Duration>,
 }
@@ -511,8 +513,9 @@ impl Outgoing {
     }
 
     /// The time to sign a message written `now` with, which the others would
-    /// take; `None` if they would refuse it as a repeat of the previous text,
-    /// compared at the times both are signed. Planned, unless a repeat.
+    /// take; `None` if they would refuse it as a repeat of any text planned
+    /// within a minute and the margin, compared at the times both are
+    /// signed. Planned, unless a repeat.
     pub fn plan(&mut self, text_hash: [u8; 32], now: Timestamp) -> Option<Timestamp> {
         let mut at = now.max(self.planned.back().copied().unwrap_or(now));
         if self.planned.len() >= SLOW_MODE_LIMIT
@@ -520,17 +523,22 @@ impl Outgoing {
         {
             at = at.max(plus(*front, RATE_PERIOD + OWN_MARGIN));
         }
-        if let Some((hash, then)) = self.last
-            && hash == text_hash
-            && since(at, then) < REPEAT_WINDOW + OWN_MARGIN
-        {
+        let window = REPEAT_WINDOW + OWN_MARGIN;
+        while (self.recent.front()).is_some_and(|(_, then)| since(at, *then) >= window) {
+            self.recent.pop_front();
+        }
+        if (self.recent.iter()).any(|(hash, _)| *hash == text_hash) {
             return None;
         }
         self.planned.push_back(at);
         while self.planned.len() > SLOW_MODE_LIMIT {
             self.planned.pop_front();
         }
-        self.last = Some((text_hash, at));
+        // Five per 10 s and a margin: some thirty within the window.
+        self.recent.push_back((text_hash, at));
+        while self.recent.len() > MAX_RECENT_PLANNED {
+            self.recent.pop_front();
+        }
         Some(at)
     }
 
@@ -724,34 +732,27 @@ mod tests {
     }
 
     #[test]
-    fn the_slow_mode_counts_1024_authors_at_most() {
+    fn a_full_author_map_evicts_the_least_recently_seen() {
         let mut slow = SlowMode::new();
-        for n in 0..MAX_SLOW_AUTHORS {
-            assert_eq!(slow.check_now(&who(n), hash("hi"), T), Verdict::Pass);
+        // sam first, then 1023 others a second later.
+        let sam = who(0);
+        assert_eq!(slow.check_now(&sam, hash("hi"), T), Verdict::Pass);
+        for n in 1..MAX_SLOW_AUTHORS {
+            assert_eq!(slow.check_now(&who(n), hash("hi"), after(1)), Verdict::Pass);
         }
         assert_eq!(slow.len(), MAX_SLOW_AUTHORS);
-        // One more, while all the others wrote lately: not relayed, and not
-        // counted toward a mute either.
-        let late = who(MAX_SLOW_AUTHORS);
-        for _ in 0..20 {
-            assert_eq!(
-                slow.check_now(&late, hash("hi"), after(1)),
-                Verdict::OverLimit
-            );
-        }
+        // A newcomer is taken at once: sam, seen least lately, goes.
+        let yuki = who(MAX_SLOW_AUTHORS);
+        assert_eq!(slow.check_now(&yuki, hash("hi"), after(2)), Verdict::Pass);
         assert_eq!(slow.len(), MAX_SLOW_AUTHORS);
+        assert!(!slow.authors.contains_key(&sam));
+        assert!(slow.authors.contains_key(&who(1)));
+        // sam, back, starts over: the same text is no repeat any more, and
+        // pushes out one of those seen at 1 s, never yuki.
+        assert_eq!(slow.check_now(&sam, hash("hi"), after(3)), Verdict::Pass);
+        assert_eq!(slow.len(), MAX_SLOW_AUTHORS);
+        assert!(slow.authors.contains_key(&yuki));
         assert_eq!(slow.mute.len(), 0);
-        // Idle for 11 min, the others are forgotten: room again.
-        assert_eq!(
-            slow.check_now(&late, hash("hi"), after(10 * 60 + 59)),
-            Verdict::OverLimit
-        );
-        assert_eq!(
-            slow.check_now(&late, hash("hi"), after(11 * 60)),
-            Verdict::Pass
-        );
-        assert!(slow.len() <= MAX_SLOW_AUTHORS);
-        assert_eq!(slow.len(), 1);
     }
 
     #[test]
@@ -806,6 +807,19 @@ mod tests {
         assert_eq!(out.plan(hash("coffee"), after(62)), Some(after(62)));
         assert_eq!(out.plan(hash("tea"), after(63)), Some(after(63)));
         assert_eq!(out.plan(hash("tea"), after(126)), Some(after(126)));
+    }
+
+    #[test]
+    fn the_author_app_holds_a_text_repeated_after_another_within_a_minute() {
+        let mut out = Outgoing::new();
+        assert_eq!(out.plan(hash("ok"), T), Some(T));
+        assert_eq!(out.plan(hash("yes"), after(1)), Some(after(1)));
+        // The others would refuse it: kept, signed a minute before at most.
+        assert_eq!(out.plan(hash("ok"), after(2)), None);
+        assert_eq!(out.plan(hash("ok"), after(61)), None);
+        // A minute and the margin after the first.
+        assert_eq!(out.plan(hash("ok"), after(62)), Some(after(62)));
+        assert_eq!(out.plan(hash("yes"), after(63)), Some(after(63)));
     }
 
     #[test]

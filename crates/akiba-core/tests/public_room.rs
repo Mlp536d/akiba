@@ -968,10 +968,7 @@ fn burst(
         .map(|i| {
             let m = PublicMessage::solve(said(by, &format!("{tag} {i}"), sent(i)));
             let arrival = Arrival {
-                held: Held {
-                    author: *held,
-                    room: *held,
-                },
+                held: Held { author: *held },
                 ..Arrival::live(at, mono)
             };
             let taken = live.take_message(&genesis(), profiles, &m, arrival);
@@ -1083,7 +1080,6 @@ fn a_message_not_kept_leaves_no_repeat_behind() {
     let full = Arrival {
         held: Held {
             author: MAX_AUTHOR_EPHEMERALS,
-            room: 0,
         },
         ..Arrival::live(T, Duration::from_secs(1))
     };
@@ -1145,22 +1141,18 @@ fn the_same_text_twice_within_a_minute_is_refused() {
 #[test]
 fn a_message_refused_here_is_never_relayed() {
     let (mut live, profiles) = live();
-    let arrival = |author, room| Arrival {
-        held: Held { author, room },
+    let arrival = |author| Arrival {
+        held: Held { author },
         ..Arrival::live(T, Duration::from_secs(1))
     };
     // sam holds as many ephemeral messages here as he may.
     let m = worked(&sam(), "one too many");
     assert_eq!(
-        live.take_message(&genesis(), &profiles, &m, arrival(MAX_AUTHOR_EPHEMERALS, 0)),
+        live.take_message(&genesis(), &profiles, &m, arrival(MAX_AUTHOR_EPHEMERALS)),
         Taken::Drop(Dropped::Full)
     );
-    // The room holds as many as it may.
-    let m = worked(&sam(), "one more");
-    assert_eq!(
-        live.take_message(&genesis(), &profiles, &m, arrival(1, MAX_ROOM_EPHEMERALS)),
-        Taken::Drop(Dropped::Full)
-    );
+    // The room holds as many as it may: room is made for him (see
+    // `a_room_full_of_sybils_still_takes_a_new_author`).
     // A permanent message, in a room that keeps ephemeral messages only.
     let mut state = genesis();
     state.settings.ephemeral_since = Some(Timestamp(T.0 - MINUTE));
@@ -1175,18 +1167,17 @@ fn a_message_refused_here_is_never_relayed() {
     .unwrap();
     let kept = PublicMessage::solve(kept);
     assert_eq!(
-        live.take_message(&state, &profiles, &kept, arrival(0, 0)),
+        live.take_message(&state, &profiles, &kept, arrival(0)),
         Taken::Drop(Dropped::Full)
     );
     // Under every bound, it goes on.
     let m = worked(&sam(), "just right");
-    let room = MAX_ROOM_EPHEMERALS - 1;
     assert_eq!(
         live.take_message(
             &genesis(),
             &profiles,
             &m,
-            arrival(MAX_AUTHOR_EPHEMERALS - 1, room)
+            arrival(MAX_AUTHOR_EPHEMERALS - 1)
         ),
         Taken::Relay
     );
@@ -1200,6 +1191,59 @@ fn a_message_refused_here_is_never_relayed() {
         live.take_message(&genesis(), &profiles, &m, caught),
         Taken::Keep
     );
+}
+
+#[test]
+fn a_room_full_of_sybils_still_takes_a_new_author() {
+    use akiba_messages::clock::ManualClock;
+    use akiba_messages::ephemeral::{EphemeralStore, InsertOutcome};
+    use akiba_proto::message::Lifetime;
+    let mut store = EphemeralStore::new(ManualClock::new(T));
+    let tea = tea_id();
+    let sybil = |n: usize| person(100 + n as u8);
+    // 100 sybils, 50 each: the room holds all it may.
+    for n in 0..MAX_ROOM_EPHEMERALS / MAX_AUTHOR_EPHEMERALS {
+        for i in 0..MAX_AUTHOR_EPHEMERALS {
+            let at = Timestamp(T.0 - 60_000 + i as u64 * 1000);
+            let m = said(&sybil(n), &format!("buy {i}"), at);
+            assert_eq!(store.insert(m).unwrap(), InsertOutcome::Inserted);
+        }
+    }
+    assert_eq!(store.room_count(&tea), MAX_ROOM_EPHEMERALS);
+    // sam, new, is taken, and relayed: room is made among the sybils.
+    let (mut live, profiles) = live();
+    let m = worked(&sam(), "tea anyone?");
+    let held = Held {
+        author: store.author_count(&tea, &sam().public()),
+    };
+    let arrival = Arrival {
+        held,
+        ..Arrival::live(T, Duration::from_secs(1))
+    };
+    assert_eq!(
+        live.take_message(&genesis(), &profiles, &m, arrival),
+        Taken::Relay
+    );
+    let gone = store.make_room(&tea, MAX_ROOM_EPHEMERALS);
+    assert_eq!(gone.len(), 1);
+    assert_eq!(
+        store.insert_within(m.msg.clone(), Lifetime::MAX).unwrap(),
+        InsertOutcome::Inserted
+    );
+    assert_eq!(store.room_count(&tea), MAX_ROOM_EPHEMERALS);
+    assert_eq!(store.author_count(&tea, &sam().public()), 1);
+    // The sybils push each other out from then on, never sam.
+    for i in 0..200u64 {
+        let n = (i % 100) as usize;
+        let m = said(&sybil(n), &format!("again {i}"), Timestamp(T.0 + i));
+        if store.author_count(&tea, &sybil(n).public()) >= MAX_AUTHOR_EPHEMERALS {
+            continue;
+        }
+        store.make_room(&tea, MAX_ROOM_EPHEMERALS);
+        store.insert(m).unwrap();
+    }
+    assert_eq!(store.author_count(&tea, &sam().public()), 1);
+    assert_eq!(store.room_count(&tea), MAX_ROOM_EPHEMERALS);
 }
 
 #[test]
@@ -1403,6 +1447,8 @@ struct Node {
     /// Own messages told delivered, and refused.
     delivered: usize,
     refused: usize,
+    /// Ephemeral messages taken off the view.
+    expired: usize,
 }
 
 impl Node {
@@ -1492,6 +1538,7 @@ impl Node {
             ignored: Vec::new(),
             delivered: 0,
             refused: 0,
+            expired: 0,
         }
     }
 
@@ -1516,6 +1563,7 @@ impl Node {
                 Event::Ignored(ignored) => self.ignored = ignored,
                 Event::Delivered(_) => self.delivered += 1,
                 Event::Refused(_) => self.refused += 1,
+                Event::Expired(_) => self.expired += 1,
                 _ => {}
             }
         }
@@ -2308,6 +2356,55 @@ async fn a_held_permanent_message_refused_for_a_new_rule_keeps_the_others() {
     for node in nodes {
         node.quit().await;
     }
+}
+
+/// lina writes three ephemeral messages and a permanent one in #tea, then
+/// kenji signs `op` against her: he takes her ephemeral ones off, and only
+/// them.
+async fn kenji_purges_lina(op: impl FnOnce(RoomId, PublicIdentity) -> Command) {
+    let net = MemNetwork::new();
+    let clock = TokioClock(Instant::now());
+    let (mut nodes, tea) = kenji_and_lina_in_tea(&net, &clock).await;
+    for n in 0..3 {
+        nodes[1].say(tea, &format!("cup {n}")).await;
+    }
+    nodes[1].say_as(tea, MessageMode::Permanent, "recipe").await;
+    assert!(
+        wait_all(&mut nodes[..1], s(30), |n| cups(n, "cup", 3) == 3
+            && n.heard("recipe"))
+        .await,
+        "kenji did not get them"
+    );
+    assert_eq!(nodes[0].expired, 0);
+    let lina = nodes[1].me;
+    nodes[0].command(op(tea, lina)).await;
+    assert!(
+        wait_all(&mut nodes[..1], s(30), |n| n.expired == 3).await,
+        "kenji still shows them: {}",
+        nodes[0].expired
+    );
+    wait_all(&mut nodes, s(10), |_| false).await;
+    assert_eq!(nodes[0].expired, 3, "more than her ephemeral ones went");
+    for node in nodes {
+        node.quit().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_ban_purges_the_target_s_held_messages() {
+    kenji_purges_lina(|room, who| Command::ChangeRoom {
+        room,
+        op: RoomOp::Ban {
+            who,
+            nick: Nick::parse("lina").unwrap(),
+        },
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_signed_mute_purges_the_target_s_held_messages() {
+    kenji_purges_lina(|room, who| Command::Mute { room, who }).await;
 }
 
 #[tokio::test(start_paused = true)]

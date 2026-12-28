@@ -600,7 +600,9 @@ pub enum AttendanceRefusal {
 pub const MAX_ATTENDEES: usize = 1024;
 /// Ephemeral messages of one author held for one public room (decision 19).
 pub const MAX_AUTHOR_EPHEMERALS: usize = 50;
-/// Ephemeral messages held for one public room (decision 19).
+/// Ephemeral messages held for one public room (decision 19): past them,
+/// room is made from the author who holds the most, never refused to one
+/// under [`MAX_AUTHOR_EPHEMERALS`].
 pub const MAX_ROOM_EPHEMERALS: usize = 5000;
 
 /// Why a public message is neither shown nor relayed.
@@ -623,8 +625,8 @@ pub enum Dropped {
     Stale,
     /// Its author is ignored here.
     Ignored,
-    /// Not kept here: past the bounds of the author or of the room, or
-    /// permanent in a room for ephemeral messages only. Never relayed.
+    /// Not kept here: past the bound of the author, or permanent in a room
+    /// for ephemeral messages only. Never relayed.
     Full,
     /// Taken already.
     Seen,
@@ -635,8 +637,6 @@ pub enum Dropped {
 pub struct Held {
     /// Ephemeral messages of the author in the room.
     pub author: usize,
-    /// Ephemeral messages of the room.
-    pub room: usize,
 }
 
 /// How a public message arrives.
@@ -810,8 +810,8 @@ impl PublicLive {
     /// Checks `m`, in this order: its size, its room, its length, its
     /// signature, its work, the profile work of its author, then whether it
     /// is banned or muted in `state`, ignored, taken already, silenced here,
-    /// live but stale, a repeat, past its rate, then past the bounds of what
-    /// is held (plan 5, decision 19; task 14). All before it may be relayed:
+    /// live but stale, a repeat, past its rate, then past the bound of what
+    /// is held of its author (plan 5, decision 19; task 14). All before it may be relayed:
     /// what is not kept here is never relayed. A message caught up is kept,
     /// never relayed nor slowed down: only the silences here hold it back.
     ///
@@ -869,7 +869,7 @@ impl PublicLive {
             Verdict::Pass | Verdict::OverLimit => {}
         }
         let full = match message.mode.is_ephemeral() {
-            true => at.held.author >= MAX_AUTHOR_EPHEMERALS || at.held.room >= MAX_ROOM_EPHEMERALS,
+            true => at.held.author >= MAX_AUTHOR_EPHEMERALS,
             false => ephemeral_only(state, message.sent_at),
         };
         if full {

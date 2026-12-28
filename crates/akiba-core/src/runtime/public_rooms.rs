@@ -1220,7 +1220,6 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
             ignored: self.local.ignored.contains(&author),
             held: crate::public_room::Held {
                 author: ephemeral.author_count(&msg_room, &author),
-                room: ephemeral.room_count(&msg_room),
             },
             ..Arrival::live(wall, mono)
         };
@@ -1256,8 +1255,11 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         Some(taken)
     }
 
-    /// Ephemeral in memory, within the limits of a public room; permanent in
-    /// the log, within its quota. Its work and its author's profile work,
+    /// Ephemeral in memory, within the limits of a public room: past those
+    /// of the room, room is made from the author who holds the most there,
+    /// taken off the view
+    /// ([`akiba_messages::ephemeral::EphemeralStore::make_room`]); permanent
+    /// in the log, within its quota. Its work and its author's profile work,
     /// checked, are kept with it, to serve it again once its author is gone.
     /// Whether it was new: never without its author's profile work.
     fn keep_public(&mut self, worked: &PublicMessage, state: &RoomState) -> bool {
@@ -1277,10 +1279,16 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         if m.message.mode.is_ephemeral() {
             let ephemeral = &mut self.local.ephemeral;
             if ephemeral.author_count(&room, &author) >= MAX_AUTHOR_EPHEMERALS
-                || ephemeral.room_count(&room) >= MAX_ROOM_EPHEMERALS
+                || ephemeral.knows(&m.key())
             {
                 return false;
             }
+            for key in ephemeral.make_room(&room, MAX_ROOM_EPHEMERALS) {
+                if self.shown.remove(&key) {
+                    self.out.push_back(Event::Expired(key));
+                }
+            }
+            let ephemeral = &mut self.local.ephemeral;
             let kept = ephemeral.insert_worked(m.clone(), state.settings.max_lifetime, work);
             matches!(kept, Ok(InsertOutcome::Inserted))
         } else {
@@ -1391,7 +1399,11 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         let me = self.local.me();
         for op in ops {
             let who = match &op.op.op {
-                RoomOp::Kick(who) | RoomOp::Ban { who, .. } => *who,
+                RoomOp::Kick(who) => *who,
+                RoomOp::Ban { who, .. } => {
+                    self.purge_author(room, who);
+                    *who
+                }
                 // Told to the one muted, while it holds.
                 RoomOp::Mute { who, until } if *who == me => {
                     if *until > self.local.clock.wall() {
@@ -1399,6 +1411,12 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
                             room: RoomId::public(&room),
                             until: *until,
                         });
+                    }
+                    continue;
+                }
+                RoomOp::Mute { who, until } => {
+                    if *until > self.local.clock.wall() {
+                        self.purge_author(room, who);
                     }
                     continue;
                 }
@@ -1419,6 +1437,24 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         }
         self.sync_public_staff();
         self.show_public_rooms();
+    }
+
+    /// Takes the ephemeral messages of `who`, banned or muted in `room`, off
+    /// the store and the view, so that they hold no room any more. Their keys
+    /// stay known: never taken again. Permanent messages stay.
+    fn purge_author(&mut self, room: ListingId, who: &PublicIdentity) {
+        if *who == self.local.me() {
+            return;
+        }
+        for key in self
+            .local
+            .ephemeral
+            .remove_author(&RoomId::public(&room), who)
+        {
+            if self.shown.remove(&key) {
+                self.out.push_back(Event::Expired(key));
+            }
+        }
     }
 
     /// The beacons follow the chain: its owner and its moderators announce the
