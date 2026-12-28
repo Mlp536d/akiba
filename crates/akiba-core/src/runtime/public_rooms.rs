@@ -105,12 +105,19 @@ struct PublicRun {
     attended: Option<Duration>,
     /// Kicked or banned: out of the session until entered again.
     out: bool,
-    /// Own messages sent, to keep within the rate of the room.
+    /// Own messages planned and sent, to keep within the rate of the room.
     outgoing: Outgoing,
-    /// Own messages done, waiting for that rate, in order.
-    held: VecDeque<Box<PublicMessage>>,
+    /// Own messages done, waiting for the time they were signed at, in order.
+    held: VecDeque<Waiting>,
     /// Own messages whose work is being solved.
     solving: usize,
+}
+
+/// An own message done, held until its time.
+struct Waiting {
+    m: Box<PublicMessage>,
+    /// When it may go, by the monotonic clock.
+    at: Duration,
 }
 
 struct RoomLink {
@@ -364,7 +371,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         let Some(room) = self.public_rooms.book.get(&id) else {
             return Err(UserError::NotInRoom);
         };
-        let (now, hasty) = (self.now(), self.hasty);
+        let hasty = self.hasty;
         let Some(run) = self.public_rooms.runs.get(&id) else {
             return Err(UserError::NotInRoom);
         };
@@ -385,7 +392,8 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         if body.char_count() > MAX_PUBLIC_CHARS {
             return Err(UserError::MessageTooLong);
         }
-        if let Some(until) = muted_until(state, &me, wall) {
+        // A hasty app sends it all the same: the others refuse it.
+        if !hasty && let Some(until) = muted_until(state, &me, wall) {
             return Err(UserError::Muted { until });
         }
         if !mode.is_ephemeral() && catch_up::ephemeral_only(state, wall) {
@@ -394,14 +402,17 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         let Some(run) = self.public_rooms.runs.get_mut(&id) else {
             return Err(UserError::NotInRoom);
         };
-        // The others would refuse it (plan 5, task 14): last, as it is kept.
-        if !hasty && run.outgoing.repeats(text_hash(&body), now) {
-            return Err(UserError::Repeated);
-        }
+        // Signed at the time it may go, as the others count signed times; a
+        // repeat they would refuse is not sent (plan 5, task 14). Last, as it
+        // is kept.
+        let sent = match hasty {
+            true => wall,
+            false => (run.outgoing.plan(text_hash(&body), wall)).ok_or(UserError::Repeated)?,
+        };
         let mode = clamp(mode, state.settings.max_lifetime);
         let room_id = RoomId::public(&id);
         let identity = &self.local.profile.identity;
-        let msg = SignedMessage::sign(identity, room_id, wall, mode, body)?;
+        let msg = SignedMessage::sign(identity, room_id, sent, mode, body)?;
         run.solving += 1;
         self.show_message(view(&msg, MessageState::Pending));
         let inbox = self.inbox.clone();
@@ -415,12 +426,15 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
     /// The work of an own message is done: it is sent, or held while the
     /// others would refuse it for its rate, and the person warned.
     pub(super) fn on_message_work(&mut self, id: ListingId, m: PublicMessage) {
-        let (now, hasty) = (self.now(), self.hasty);
+        let (now, wall, hasty) = (self.now(), self.local.clock.wall(), self.hasty);
         let Some(run) = self.public_rooms.runs.get_mut(&id) else {
             return;
         };
         run.solving = run.solving.saturating_sub(1);
-        if hasty || (run.held.is_empty() && run.outgoing.hold(now).is_none()) {
+        let ahead = m.msg.message.sent_at.0.saturating_sub(wall.0);
+        let at = now.saturating_add(Duration::from_millis(ahead));
+        let free = run.held.is_empty() && run.outgoing.hold(now).is_none();
+        if hasty || (at <= now && free) {
             self.send_own(id, m, now);
             return;
         }
@@ -429,31 +443,78 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
                 room: RoomId::public(&id),
             });
         }
-        run.held.push_back(Box::new(m));
+        // The work of two messages may end out of order.
+        let i = run.held.partition_point(|w| w.at <= at);
+        let m = Box::new(m);
+        run.held.insert(i, Waiting { m, at });
     }
 
-    /// Own messages held, sent once the rate of their room allows.
+    /// Own messages held, sent once their time has come and the rate of
+    /// their room allows.
     fn release_held(&mut self, id: ListingId, now: Duration) {
         loop {
             let Some(run) = self.public_rooms.runs.get_mut(&id) else {
                 return;
             };
-            if run.outgoing.hold(now).is_some() {
+            if run.outgoing.hold(now).is_some() || run.held.front().is_none_or(|w| w.at > now) {
                 return;
             }
-            let Some(m) = run.held.pop_front() else {
+            let Some(w) = run.held.pop_front() else {
                 return;
             };
-            self.send_own(id, *m, now);
+            self.send_own(id, *w.m, now);
         }
     }
 
-    /// An own message: kept, then sent.
+    /// Whether an own message, checked when it was written, may still go: a
+    /// mute, a closed room or a new rule may have come since.
+    fn may_still_send(
+        &self,
+        id: &ListingId,
+        state: &RoomState,
+        m: &PublicMessage,
+    ) -> Result<(), UserError> {
+        let wall = self.local.clock.wall();
+        let in_room = (self.public_rooms.runs.get(id)).is_some_and(|run| !run.out);
+        let Some(room) = self.public_rooms.book.get(id).filter(|_| in_room) else {
+            return Err(UserError::NotInRoom);
+        };
+        if !self.public_open(&room.listing.listing, state, wall) {
+            return Err(UserError::RoomClosed);
+        }
+        if let Some(until) = muted_until(state, &self.local.me(), wall) {
+            return Err(UserError::Muted { until });
+        }
+        if !m.msg.message.mode.is_ephemeral() && catch_up::ephemeral_only(state, wall) {
+            return Err(UserError::EphemeralOnly);
+        }
+        Ok(())
+    }
+
+    /// An own message that can no longer go: refused, with those held after
+    /// it, and the person told why.
+    fn refuse_own(&mut self, id: ListingId, key: MessageKey, error: UserError) {
+        self.out.push_back(Event::Refused(key));
+        if let Some(run) = self.public_rooms.runs.get_mut(&id) {
+            for w in run.held.drain(..) {
+                self.out.push_back(Event::Refused(w.m.msg.key()));
+            }
+        }
+        self.out.push_back(Event::Error(error));
+    }
+
+    /// An own message: kept, then sent, if it may still go.
     fn send_own(&mut self, id: ListingId, m: PublicMessage, now: Duration) {
         let key = m.msg.key();
         let Some(state) = self.room_state(&id) else {
             return;
         };
+        if !self.hasty
+            && let Err(error) = self.may_still_send(&id, &state, &m)
+        {
+            self.refuse_own(id, key, error);
+            return;
+        }
         let Some(run) = self.public_rooms.runs.get_mut(&id) else {
             return;
         };

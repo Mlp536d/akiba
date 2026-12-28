@@ -942,12 +942,123 @@ fn a_sixth_message_in_10_s_is_not_relayed() {
     let fine = worked(&sam(), "tea anyone?");
     assert_eq!(take(&mut live, &profiles, &genesis(), &fine), Taken::Relay);
     // 10 s later, mika is relayed again.
-    let later = worked(&mika(), "cup 6");
+    akiba_proto::pow::fast_message_work_for_tests();
+    let later = PublicMessage::solve(said(&mika(), "cup 6", secs_after(10)));
     let at = secs_after(10);
     assert_eq!(
         take_at(&mut live, &profiles, &genesis(), &later, at),
         Taken::Relay
     );
+}
+
+/// `n` messages of `by` tagged `tag`, signed at `sent` and arriving at `at`
+/// with as many of the author held here as `held` says.
+fn burst(
+    live: &mut PublicLive,
+    profiles: &ProfileWorks,
+    by: &Identity,
+    (tag, n): (&str, usize),
+    sent: impl Fn(usize) -> Timestamp,
+    at: Timestamp,
+    held: &mut usize,
+) -> Vec<Taken> {
+    akiba_proto::pow::fast_message_work_for_tests();
+    let mono = Duration::from_millis(1000 + at.0 - T.0);
+    (0..n)
+        .map(|i| {
+            let m = PublicMessage::solve(said(by, &format!("{tag} {i}"), sent(i)));
+            let arrival = Arrival {
+                held: Held {
+                    author: *held,
+                    room: *held,
+                },
+                ..Arrival::live(at, mono)
+            };
+            let taken = live.take_message(&genesis(), profiles, &m, arrival);
+            if matches!(taken, Taken::Relay | Taken::Keep) {
+                *held += 1;
+            }
+            taken
+        })
+        .collect()
+}
+
+#[test]
+fn an_author_who_fills_the_bounds_is_still_silenced() {
+    let (mut live, profiles) = live();
+    let mut held = 0;
+    // A first flood: 50 held here, the rest past the bound.
+    let first = burst(
+        &mut live,
+        &profiles,
+        &mika(),
+        ("cup", 60),
+        |_| T,
+        T,
+        &mut held,
+    );
+    assert_eq!(held, MAX_AUTHOR_EPHEMERALS);
+    assert_eq!(first[59], Taken::Drop(Dropped::Full));
+    assert_eq!(live.auto_muted(&mika().public(), T), None);
+    // A second, 11 s later, while the bound is still full: silenced.
+    let at = secs_after(11);
+    let second = burst(
+        &mut live,
+        &profiles,
+        &mika(),
+        ("tea", 10),
+        |_| at,
+        at,
+        &mut held,
+    );
+    assert!(
+        matches!(second[5], Taken::Drop(Dropped::AutoMuted(_))),
+        "{second:?}"
+    );
+    assert!(live.auto_muted(&mika().public(), at).is_some());
+}
+
+#[test]
+fn a_relay_that_holds_messages_back_never_silences_their_author() {
+    let (mut live, profiles) = live();
+    // sam writes every 3 s; a relay holds each 30 s of them, then lets
+    // them go together, for an hour.
+    for batch in 0..120 {
+        let mut held = 0;
+        let at = secs_after(batch * 30 + 30);
+        let sent = |n: usize| secs_after(batch * 30 + 3 * n as u64);
+        let tag = format!("tea {batch}");
+        let taken = burst(
+            &mut live,
+            &profiles,
+            &sam(),
+            (&tag, 10),
+            sent,
+            at,
+            &mut held,
+        );
+        let relayed = taken.iter().filter(|t| **t == Taken::Relay).count();
+        assert_eq!(relayed, 5, "batch {batch}: {taken:?}");
+        assert!(
+            taken
+                .iter()
+                .all(|t| matches!(t, Taken::Relay | Taken::Keep))
+        );
+    }
+    let end = secs_after(120 * 30 + 30);
+    assert_eq!(live.auto_muted(&sam().public(), end), None);
+    // sam, on time, is relayed as ever.
+    let mut held = 0;
+    let on_time = burst(
+        &mut live,
+        &profiles,
+        &sam(),
+        ("cup", 1),
+        |_| end,
+        end,
+        &mut held,
+    );
+    assert_eq!(on_time, vec![Taken::Relay]);
 }
 
 #[test]
@@ -1249,6 +1360,9 @@ struct Node {
     /// Bans suggested to this profile.
     suggested: Vec<PublicIdentity>,
     ignored: Vec<PublicIdentity>,
+    /// Own messages told delivered, and refused.
+    delivered: usize,
+    refused: usize,
 }
 
 impl Node {
@@ -1336,6 +1450,8 @@ impl Node {
             muted: Vec::new(),
             suggested: Vec::new(),
             ignored: Vec::new(),
+            delivered: 0,
+            refused: 0,
         }
     }
 
@@ -1358,6 +1474,8 @@ impl Node {
                 Event::Muted { until, .. } => self.muted.push(until),
                 Event::SuggestBan { who, .. } => self.suggested.push(who),
                 Event::Ignored(ignored) => self.ignored = ignored,
+                Event::Delivered(_) => self.delivered += 1,
+                Event::Refused(_) => self.refused += 1,
                 _ => {}
             }
         }
@@ -2015,30 +2133,100 @@ async fn a_signed_mute_is_applied_by_every_node() {
         let fine = worked(&sam(), "tea anyone?");
         assert_eq!(take(&mut live, &profiles, &state, &fine), Taken::Relay);
     }
-    // At home, mika is told, and her app refuses to send.
+    // Over the network: mika, through lina only, is told; her app, hasty or
+    // modified, sends all the same, and nobody takes it.
     let net = MemNetwork::new();
     let clock = TokioClock(Instant::now());
     let (mut nodes, tea) = kenji_and_lina_in_tea(&net, &clock).await;
-    let mika = Node::start(net.transport(), "mika", clock.clone()).await;
-    enters_tea(&mut nodes, mika, 0).await;
+    let op = RoomOp::Op(nodes[1].me);
+    nodes[0]
+        .command(Command::ChangeRoom { room: tea, op })
+        .await;
+    let lina_id = nodes[1].me;
+    assert!(
+        wait_named(&mut nodes, lina_id).await,
+        "the listing does not name lina"
+    );
+    let mika = Node::hasty(net.transport(), "mika", clock.clone()).await;
+    net.set_apart(&mika.transport, &nodes[0].transport, true);
+    enters_tea(&mut nodes, mika, 1).await;
+    nodes[2].say(tea, "hello").await;
+    assert!(
+        wait_all(&mut nodes[..2], s(60), |n| n.heard("hello")).await,
+        "mika's message did not go through lina"
+    );
     let who = nodes[2].me;
     nodes[0].command(Command::Mute { room: tea, who }).await;
     assert!(
         wait_all(&mut nodes[2..], s(120), |n| !n.muted.is_empty()).await,
         "mika was not told"
     );
+    let sent = nodes[2].delivered;
     nodes[2].say(tea, "buy now").await;
     assert!(
-        wait_all(&mut nodes[2..], s(10), |n| n
-            .errors
-            .iter()
-            .any(|e| matches!(e, UserError::Muted { .. })))
-        .await,
-        "mika's app sent it: {:?}",
+        wait_all(&mut nodes[2..], s(10), |n| n.delivered == sent + 1).await,
+        "mika's app did not send it: {:?}",
         nodes[2].errors
     );
     wait_all(&mut nodes, s(30), |_| false).await;
-    assert!(!nodes[..2].iter().any(|n| n.heard("buy now")));
+    for (n, node) in nodes[..2].iter().enumerate() {
+        assert!(!node.heard("buy now"), "node {n} took it");
+    }
+    for node in nodes {
+        node.quit().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_held_message_is_refused_once_its_author_is_muted() {
+    let net = MemNetwork::new();
+    let clock = TokioClock(Instant::now());
+    let (mut nodes, tea) = kenji_and_lina_in_tea(&net, &clock).await;
+    for n in 0..5 {
+        nodes[1].say(tea, &format!("cup {n}")).await;
+    }
+    assert!(
+        wait_all(&mut nodes[..1], s(8), |n| cups(n, "cup", 5) == 5).await,
+        "the first five did not come"
+    );
+    // Ten more: held 10 s, then 20 s, for the rate.
+    for n in 5..15 {
+        nodes[1].say(tea, &format!("cup {n}")).await;
+    }
+    let who = nodes[1].me;
+    nodes[0].command(Command::Mute { room: tea, who }).await;
+    assert!(
+        wait_all(&mut nodes[1..], s(60), |n| !n.muted.is_empty()).await,
+        "lina was not told"
+    );
+    wait_all(&mut nodes, s(40), |_| false).await;
+    let lina = &nodes[1];
+    assert_eq!(lina.delivered + lina.refused, 15, "{:?}", lina.errors);
+    assert!(
+        lina.refused >= 5,
+        "held messages went out: {}",
+        lina.delivered
+    );
+    assert!(
+        (lina.errors.iter()).any(|e| matches!(e, UserError::Muted { .. })),
+        "{:?}",
+        lina.errors
+    );
+    assert!((10..15).all(|n| !nodes[0].heard(&format!("cup {n}"))));
+    // Written once she knows: refused at once.
+    let errors = nodes[1].errors.len();
+    nodes[1].say(tea, "cup late").await;
+    assert!(
+        wait_all(&mut nodes[1..], s(10), |n| n.errors[errors..]
+            .iter()
+            .any(|e| matches!(e, UserError::Muted { .. })))
+        .await,
+        "lina's app sent it: {:?}",
+        nodes[1].errors
+    );
+    wait_all(&mut nodes, s(10), |_| false).await;
+    assert!(!nodes[0].heard("cup late"));
+    assert_eq!(nodes[1].delivered + nodes[1].refused, 15);
     for node in nodes {
         node.quit().await;
     }

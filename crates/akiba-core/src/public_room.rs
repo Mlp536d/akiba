@@ -842,6 +842,23 @@ impl PublicLive {
             return Taken::Drop(Dropped::Seen);
         }
         self.seen.insert(key, at.mono);
+        // Counted before the bounds: an author who fills them is still
+        // slowed down, then silenced.
+        let verdict = match at.live {
+            true => {
+                let hash = text_hash(&message.body);
+                self.slow.check(&author, hash, message.sent_at, at.wall)
+            }
+            false => match self.slow.muted(&author, at.wall) {
+                Some(until) => Verdict::Muted(until),
+                None => Verdict::OverLimit,
+            },
+        };
+        match verdict {
+            Verdict::Repeat => return Taken::Drop(Dropped::Repeat),
+            Verdict::Muted(until) => return Taken::Drop(Dropped::AutoMuted(until)),
+            Verdict::Pass | Verdict::OverLimit | Verdict::Late => {}
+        }
         let full = match message.mode.is_ephemeral() {
             true => at.held.author >= MAX_AUTHOR_EPHEMERALS || at.held.room >= MAX_ROOM_EPHEMERALS,
             false => ephemeral_only(state, message.sent_at),
@@ -849,17 +866,9 @@ impl PublicLive {
         if full {
             return Taken::Drop(Dropped::Full);
         }
-        if !at.live {
-            return match self.slow.muted(&author, at.wall) {
-                Some(until) => Taken::Drop(Dropped::AutoMuted(until)),
-                None => Taken::Keep,
-            };
-        }
-        match self.slow.check(&author, text_hash(&message.body), at.wall) {
+        match verdict {
             Verdict::Pass => Taken::Relay,
-            Verdict::OverLimit => Taken::Keep,
-            Verdict::Repeat => Taken::Drop(Dropped::Repeat),
-            Verdict::Muted(until) => Taken::Drop(Dropped::AutoMuted(until)),
+            _ => Taken::Keep,
         }
     }
 
