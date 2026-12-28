@@ -155,7 +155,11 @@ impl MainScreen {
             | Event::LobbyAddress(_)
             | Event::LobbyAddressUnreachable
             | Event::LobbyAddressBusy
-            | Event::PublicRooms(_) => {}
+            | Event::PublicRooms(_)
+            | Event::SlowDown { .. }
+            | Event::Muted { .. }
+            | Event::SuggestBan { .. }
+            | Event::Ignored(_) => {}
             Event::Rooms(rooms) => self.talk.set_rooms(rooms),
             Event::RoomsUnreadable(rooms) => self.talk.set_unreadable(rooms),
             Event::RoomNotice { room, at, notice } => self.talk.add_notice(room, at, notice),

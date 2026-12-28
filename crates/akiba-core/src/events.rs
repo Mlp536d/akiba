@@ -159,6 +159,11 @@ pub enum Command {
         room: RoomId,
         who: PublicIdentity,
     },
+    /// Hides everything `who` writes, everywhere, kept in the profile; in a
+    /// public room their messages are not relayed either. In a private room
+    /// they are relayed still: the room needs every member.
+    Ignore(PublicIdentity),
+    Unignore(PublicIdentity),
     /// Asks to leave; another member commits it.
     LeaveRoom(RoomId),
     /// Erases a room this profile is no longer in, its messages included.
@@ -462,6 +467,25 @@ pub enum Event {
     /// The session at the address pasted last has all the links it takes:
     /// say [`ADDRESS_BUSY`], and let the person paste another.
     LobbyAddressBusy,
+    /// This profile reached its rate in a public room: its next messages
+    /// wait. Say [`crate::spam::SLOW_DOWN`].
+    SlowDown {
+        room: RoomId,
+    },
+    /// The owner or a moderator muted this profile in a public room, until
+    /// then.
+    Muted {
+        room: RoomId,
+        until: Timestamp,
+    },
+    /// `who`, silenced here for flooding, still writes in a public room this
+    /// profile moderates: offer to ban them. Never done without a person.
+    SuggestBan {
+        room: RoomId,
+        who: PublicIdentity,
+    },
+    /// Those this profile ignores, at start and whenever it changes.
+    Ignored(Vec<PublicIdentity>),
     Error(UserError),
 }
 
@@ -585,6 +609,17 @@ pub enum UserError {
     InvalidLobbyAddress,
     #[error("This is your own lobby address")]
     OwnLobbyAddress,
+    /// The same text as the previous one, within a minute: the room would
+    /// refuse it.
+    #[error("You just sent this")]
+    Repeated,
+    /// Too many messages wait for the rate of the room already.
+    #[error("Slow down: too many messages are waiting")]
+    TooManyWaiting,
+    #[error("You cannot ignore yourself")]
+    CannotIgnoreYourself,
+    #[error("You ignore too many people already")]
+    IgnoreListFull,
 }
 
 impl From<StoreError> for UserError {
@@ -660,6 +695,7 @@ impl From<ContactError> for UserError {
             ContactError::Full { max_contacts } => UserError::ContactsFull { max: max_contacts },
             ContactError::KeyInUse => UserError::Internal,
             ContactError::Damaged => UserError::ProfileDamaged,
+            ContactError::IgnoreListFull => UserError::IgnoreListFull,
             ContactError::Store(e) => e.into(),
             ContactError::Mls(e) => e.into(),
         }

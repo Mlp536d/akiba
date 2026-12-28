@@ -47,7 +47,7 @@ use tokio::task::JoinSet;
 use tokio::time::MissedTickBehavior;
 use tracing::{debug, info, warn};
 
-use crate::contacts::{ContactBook, OnionKeys};
+use crate::contacts::{ContactBook, IgnoreList, OnionKeys};
 use crate::events::{
     CancelReason, Command, ContactView, Event, ExchangeId, ExchangeOutcome, MessageState,
     MessageView, PhraseText, Target, UserError,
@@ -149,6 +149,7 @@ impl Runtime {
             profile,
             contact_quota: Quota::CONTACT,
             work,
+            hasty: false,
         })
     }
 }
@@ -160,6 +161,8 @@ pub struct OpenProfile {
     profile: Profile,
     contact_quota: Quota,
     work: WorkSlot,
+    /// Sends at once in a public room, past its rate: only tests flood.
+    hasty: bool,
 }
 
 impl OpenProfile {
@@ -173,6 +176,13 @@ impl OpenProfile {
     #[cfg(feature = "test-hooks")]
     pub fn forget_profile_work_for_tests(&mut self) {
         self.work = WorkSlot::default();
+    }
+
+    /// For tests: the app sends at once in a public room, never waiting for
+    /// its rate nor refusing its repeats, as a spammer's would.
+    #[cfg(feature = "test-hooks")]
+    pub fn send_without_waiting_for_tests(&mut self) {
+        self.hasty = true;
     }
 
     /// For tests: the space for the permanent messages of each contact, otherwise
@@ -218,8 +228,10 @@ impl OpenProfile {
             contact_quota,
             // A computation under way seals the work on its own.
             work,
+            hasty,
         } = self;
         let book = ContactBook::load(&store)?;
+        let ignored = IgnoreList::load(&store)?;
         finish_erases(&store, &book, clock.wall())?;
         drop_older_queues(&store, &profile.identity, &book, clock.wall())?;
         let rooms = RoomBook::load(&store)?;
@@ -249,6 +261,7 @@ impl OpenProfile {
                 profile,
                 store,
                 book,
+                ignored,
                 ephemeral: EphemeralStore::new(clock.clone()),
                 outbox: Outbox::new(),
                 clock,
@@ -287,6 +300,7 @@ impl OpenProfile {
             joining_services: HashMap::new(),
             public_rooms,
             work,
+            hasty,
             writers: JoinSet::new(),
             inbox,
             out: VecDeque::from([Event::Bridges(bridges)]),
@@ -430,6 +444,8 @@ struct Local<C: Clock + Clone> {
     profile: Profile,
     store: Arc<EncryptedStore>,
     book: ContactBook,
+    /// Those whose messages are never shown (`/ignore`).
+    ignored: IgnoreList,
     ephemeral: EphemeralStore<C>,
     outbox: Outbox,
     clock: C,
@@ -734,6 +750,8 @@ struct Core<T: Transport, C: Clock + Clone> {
     public_rooms: public_rooms::PublicRooms,
     /// The profile's work, once done: given in attendances.
     work: WorkSlot,
+    /// Sends past the rate of a public room: tests only.
+    hasty: bool,
 }
 
 async fn accept<S: OnionService>(service: &mut Option<S>) -> Option<S::Stream> {
@@ -838,6 +856,12 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
                 Some(id) => self.mute_public(id, who)?,
                 None => self.mute_in_room(room, who)?,
             },
+            Command::Ignore(who) => self.ignore(who)?,
+            Command::Unignore(who) => {
+                if self.local.ignored.unignore(&self.local.store, &who)? {
+                    self.show_ignored();
+                }
+            }
             Command::LeaveRoom(room) => match self.public_rooms.listing_of(&room) {
                 Some(id) => self.leave_public(id)?,
                 None => self.leave_room(room)?,
@@ -870,6 +894,11 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
                     let contact = self.contact_of(&room)?;
                     self.local.older(&contact, room)?
                 };
+                let me = self.local.me();
+                let ignored = &self.local.ignored;
+                let messages = (messages.into_iter())
+                    .filter(|m| m.author == me || !ignored.contains(&m.author))
+                    .collect();
                 self.out.push_back(Event::History {
                     room,
                     messages,

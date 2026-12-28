@@ -7,7 +7,8 @@ use std::time::Duration;
 use akiba_core::directory::Entry;
 use akiba_core::events::{Command, Event, PastedAddress, PublicRoomView, Target, UserError};
 use akiba_core::public_room::{
-    Applied, Invalid, MAX_PUBLIC_OPS, ProfileWorks, PublicChain, PublicLive, Taken, public_staff,
+    Applied, Arrival, Dropped, Held, Invalid, MAX_AUTHOR_EPHEMERALS, MAX_PUBLIC_OPS,
+    MAX_ROOM_EPHEMERALS, ProfileWorks, PublicChain, PublicLive, Taken, public_staff,
 };
 use akiba_core::rooms::{PublicRoomBook, RoomError, RoomKind};
 use akiba_core::runtime::{Runtime, RuntimeHandle};
@@ -908,7 +909,146 @@ fn take(
     state: &RoomState,
     m: &PublicMessage,
 ) -> Taken {
-    live.take_message(state, profiles, m, T, Duration::from_secs(1))
+    take_at(live, profiles, state, m, T)
+}
+
+/// [`take`], arriving at `at`.
+fn take_at(
+    live: &mut PublicLive,
+    profiles: &ProfileWorks,
+    state: &RoomState,
+    m: &PublicMessage,
+    at: Timestamp,
+) -> Taken {
+    let mono = Duration::from_millis(1000 + at.0 - T.0);
+    live.take_message(state, profiles, m, Arrival::live(at, mono))
+}
+
+fn secs_after(secs: u64) -> Timestamp {
+    Timestamp(T.0 + secs * 1000)
+}
+
+#[test]
+fn a_sixth_message_in_10_s_is_not_relayed() {
+    let (mut live, profiles) = live();
+    for n in 0..5 {
+        let m = worked(&mika(), &format!("cup {n}"));
+        assert_eq!(take(&mut live, &profiles, &genesis(), &m), Taken::Relay);
+    }
+    // Kept and shown, not relayed.
+    let sixth = worked(&mika(), "cup 5");
+    assert_eq!(take(&mut live, &profiles, &genesis(), &sixth), Taken::Keep);
+    // The others are not slowed by mika.
+    let fine = worked(&sam(), "tea anyone?");
+    assert_eq!(take(&mut live, &profiles, &genesis(), &fine), Taken::Relay);
+    // 10 s later, mika is relayed again.
+    let later = worked(&mika(), "cup 6");
+    let at = secs_after(10);
+    assert_eq!(
+        take_at(&mut live, &profiles, &genesis(), &later, at),
+        Taken::Relay
+    );
+}
+
+#[test]
+fn the_same_text_twice_within_a_minute_is_refused() {
+    akiba_proto::pow::fast_message_work_for_tests();
+    let (mut live, profiles) = live();
+    let buy = |at| PublicMessage::solve(said(&mika(), "buy now", at));
+    let first = buy(T);
+    assert_eq!(take(&mut live, &profiles, &genesis(), &first), Taken::Relay);
+    // Another message, the same text: neither kept, nor shown, nor relayed.
+    let again = buy(secs_after(30));
+    assert_eq!(
+        take_at(&mut live, &profiles, &genesis(), &again, secs_after(30)),
+        Taken::Drop(Dropped::Repeat)
+    );
+    // The same words as an action are another text.
+    let action = SignedMessage::sign(
+        &mika(),
+        tea_id(),
+        secs_after(31),
+        MessageMode::default(),
+        Body::Action("buy now".to_owned()),
+    )
+    .unwrap();
+    let action = PublicMessage::solve(action);
+    assert_eq!(
+        take_at(&mut live, &profiles, &genesis(), &action, secs_after(31)),
+        Taken::Relay
+    );
+    // Another text in between: the first one is no longer the previous.
+    let back = buy(secs_after(32));
+    assert_eq!(
+        take_at(&mut live, &profiles, &genesis(), &back, secs_after(32)),
+        Taken::Relay
+    );
+    // Past the minute, the same text again is taken.
+    let later = buy(secs_after(93));
+    assert_eq!(
+        take_at(&mut live, &profiles, &genesis(), &later, secs_after(93)),
+        Taken::Relay
+    );
+}
+
+#[test]
+fn a_message_refused_here_is_never_relayed() {
+    let (mut live, profiles) = live();
+    let arrival = |author, room| Arrival {
+        held: Held { author, room },
+        ..Arrival::live(T, Duration::from_secs(1))
+    };
+    // sam holds as many ephemeral messages here as he may.
+    let m = worked(&sam(), "one too many");
+    assert_eq!(
+        live.take_message(&genesis(), &profiles, &m, arrival(MAX_AUTHOR_EPHEMERALS, 0)),
+        Taken::Drop(Dropped::Full)
+    );
+    // The room holds as many as it may.
+    let m = worked(&sam(), "one more");
+    assert_eq!(
+        live.take_message(&genesis(), &profiles, &m, arrival(1, MAX_ROOM_EPHEMERALS)),
+        Taken::Drop(Dropped::Full)
+    );
+    // A permanent message, in a room that keeps ephemeral messages only.
+    let mut state = genesis();
+    state.settings.ephemeral_since = Some(Timestamp(T.0 - MINUTE));
+    akiba_proto::pow::fast_message_work_for_tests();
+    let kept = SignedMessage::sign(
+        &sam(),
+        tea_id(),
+        T,
+        MessageMode::Permanent,
+        Body::Text("keep this".to_owned()),
+    )
+    .unwrap();
+    let kept = PublicMessage::solve(kept);
+    assert_eq!(
+        live.take_message(&state, &profiles, &kept, arrival(0, 0)),
+        Taken::Drop(Dropped::Full)
+    );
+    // Under every bound, it goes on.
+    let m = worked(&sam(), "just right");
+    let room = MAX_ROOM_EPHEMERALS - 1;
+    assert_eq!(
+        live.take_message(
+            &genesis(),
+            &profiles,
+            &m,
+            arrival(MAX_AUTHOR_EPHEMERALS - 1, room)
+        ),
+        Taken::Relay
+    );
+    // Caught up, a message is never relayed, even under its rate.
+    let m = worked(&lina(), "from the catch-up");
+    let caught = Arrival {
+        live: false,
+        ..Arrival::live(T, Duration::from_secs(1))
+    };
+    assert_eq!(
+        live.take_message(&genesis(), &profiles, &m, caught),
+        Taken::Keep
+    );
 }
 
 #[test]
@@ -1094,6 +1234,7 @@ impl Clock for TokioClock {
 struct Node {
     _dir: TempDir,
     me: PublicIdentity,
+    transport: MemTransport,
     handle: RuntimeHandle,
     public: OnionAddress,
     directory: Vec<Entry>,
@@ -1101,6 +1242,13 @@ struct Node {
     /// The texts received, by room.
     heard: Vec<(RoomId, String)>,
     errors: Vec<UserError>,
+    /// Times told to slow down.
+    slow_downs: usize,
+    /// Ends of the signed mutes of this profile, as told.
+    muted: Vec<Timestamp>,
+    /// Bans suggested to this profile.
+    suggested: Vec<PublicIdentity>,
+    ignored: Vec<PublicIdentity>,
 }
 
 impl Node {
@@ -1110,6 +1258,21 @@ impl Node {
 
     /// A new profile; `worked`: its proof of work is done.
     async fn create(transport: MemTransport, name: &str, clock: TokioClock, worked: bool) -> Node {
+        Node::create_as(transport, name, clock, worked, false).await
+    }
+
+    /// A new profile whose app sends at once, never waiting for its rate.
+    async fn hasty(transport: MemTransport, name: &str, clock: TokioClock) -> Node {
+        Node::create_as(transport, name, clock, true, true).await
+    }
+
+    async fn create_as(
+        transport: MemTransport,
+        name: &str,
+        clock: TokioClock,
+        worked: bool,
+        hasty: bool,
+    ) -> Node {
         akiba_proto::pow::fast_profile_work_for_tests();
         akiba_proto::pow::fast_request_work_for_tests();
         akiba_proto::pow::fast_message_work_for_tests();
@@ -1120,7 +1283,7 @@ impl Node {
         Profile::save_work(&store, &work).unwrap();
         drop(store);
         let me = profile.identity.public();
-        Node::open(transport, dir, me, clock, worked).await
+        Node::open_as(transport, dir, me, clock, worked, hasty).await
     }
 
     /// The profile of `me` in `dir`, online.
@@ -1131,11 +1294,25 @@ impl Node {
         clock: TokioClock,
         worked: bool,
     ) -> Node {
+        Node::open_as(transport, dir, me, clock, worked, false).await
+    }
+
+    async fn open_as(
+        transport: MemTransport,
+        dir: TempDir,
+        me: PublicIdentity,
+        clock: TokioClock,
+        worked: bool,
+        hasty: bool,
+    ) -> Node {
         let mut profile = Runtime::open(dir.path(), PASSWORD).unwrap();
         if !worked {
             profile.forget_profile_work_for_tests();
         }
-        let mut handle = profile.start_with(transport, clock, FAST).unwrap();
+        if hasty {
+            profile.send_without_waiting_for_tests();
+        }
+        let mut handle = profile.start_with(transport.clone(), clock, FAST).unwrap();
         let wait = async {
             loop {
                 match handle.events.recv().await.expect("runtime stopped") {
@@ -1148,12 +1325,17 @@ impl Node {
         Node {
             _dir: dir,
             me,
+            transport,
             handle,
             public,
             directory: Vec::new(),
             rooms: Vec::new(),
             heard: Vec::new(),
             errors: Vec::new(),
+            slow_downs: 0,
+            muted: Vec::new(),
+            suggested: Vec::new(),
+            ignored: Vec::new(),
         }
     }
 
@@ -1172,6 +1354,10 @@ impl Node {
                     }
                 }
                 Event::Error(error) => self.errors.push(error),
+                Event::SlowDown { .. } => self.slow_downs += 1,
+                Event::Muted { until, .. } => self.muted.push(until),
+                Event::SuggestBan { who, .. } => self.suggested.push(who),
+                Event::Ignored(ignored) => self.ignored = ignored,
                 _ => {}
             }
         }
@@ -1724,4 +1910,234 @@ async fn a_new_owner_keeps_a_public_room_open() {
         "the room is closed with its new owner online"
     );
     sam_enters_through(&net, clock, nodes.remove(0), tea).await;
+}
+
+/// `name` comes through `host`, enters #tea and is seen present by those in
+/// `nodes`.
+async fn enters_tea(nodes: &mut Vec<Node>, visitor: Node, host: usize) {
+    visitor.command(paste(nodes[host].public)).await;
+    nodes.push(visitor);
+    let last = nodes.len() - 1;
+    assert!(
+        wait_all(&mut nodes[last..], s(180), |n| n.sees_online("tea")).await,
+        "the visitor does not see the room open"
+    );
+    nodes[last].join("#tea").await;
+    let count = nodes.len();
+    assert!(
+        wait_all(nodes, s(180), |n| n
+            .room("tea")
+            .is_some_and(|r| r.open && r.present == count))
+        .await,
+        "not all present: {:?}",
+        nodes.iter().map(|n| n.room("tea")).collect::<Vec<_>>()
+    );
+}
+
+fn cups(node: &Node, tag: &str, n: usize) -> usize {
+    (0..n).filter(|i| node.heard(&format!("{tag} {i}"))).count()
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_author_app_waits_instead_of_sending_a_refused_message() {
+    let net = MemNetwork::new();
+    let clock = TokioClock(Instant::now());
+    let (mut nodes, tea) = kenji_and_lina_in_tea(&net, &clock).await;
+    for n in 0..8 {
+        nodes[1].say(tea, &format!("cup {n}")).await;
+    }
+    // Five go out at once; the others wait for the rate, not refused.
+    assert!(
+        wait_all(&mut nodes[..1], s(8), |n| cups(n, "cup", 8) >= 5).await,
+        "the first five did not come"
+    );
+    assert_eq!(
+        cups(&nodes[0], "cup", 8),
+        5,
+        "lina's app sent past its rate"
+    );
+    assert!(
+        wait_all(&mut nodes[..1], s(60), |n| cups(n, "cup", 8) == 8).await,
+        "the held messages never came: {:?}",
+        nodes[1].errors
+    );
+    for node in nodes {
+        node.quit().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_author_is_warned_at_the_limit() {
+    assert_eq!(
+        akiba_core::spam::SLOW_DOWN,
+        "Slow down: you'll be muted for 12 h if this continues"
+    );
+    let net = MemNetwork::new();
+    let clock = TokioClock(Instant::now());
+    let (mut nodes, tea) = kenji_and_lina_in_tea(&net, &clock).await;
+    for n in 0..5 {
+        nodes[1].say(tea, &format!("cup {n}")).await;
+    }
+    wait_all(&mut nodes, s(3), |_| false).await;
+    assert_eq!(nodes[1].slow_downs, 0, "warned within the rate");
+    nodes[1].say(tea, "cup 5").await;
+    assert!(
+        wait_all(&mut nodes[1..], s(3), |n| n.slow_downs == 1).await,
+        "lina was not warned"
+    );
+    for node in nodes {
+        node.quit().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_signed_mute_is_applied_by_every_node() {
+    // Every node refuses the messages of someone muted in the chain.
+    let mut chain = chain();
+    let until = mute_until(T);
+    let mute = signed_after(
+        &kenji(),
+        chain.head(),
+        RoomOp::Mute {
+            who: mika().public(),
+            until,
+        },
+    );
+    assert_eq!(chain.offer(mute, T), Applied::New);
+    let state = chain.state().clone();
+    for _node in ["lina", "sam"] {
+        let (mut live, profiles) = live();
+        let m = worked(&mika(), "buy now");
+        assert_eq!(
+            take(&mut live, &profiles, &state, &m),
+            Taken::Drop(Dropped::Silenced)
+        );
+        let fine = worked(&sam(), "tea anyone?");
+        assert_eq!(take(&mut live, &profiles, &state, &fine), Taken::Relay);
+    }
+    // At home, mika is told, and her app refuses to send.
+    let net = MemNetwork::new();
+    let clock = TokioClock(Instant::now());
+    let (mut nodes, tea) = kenji_and_lina_in_tea(&net, &clock).await;
+    let mika = Node::start(net.transport(), "mika", clock.clone()).await;
+    enters_tea(&mut nodes, mika, 0).await;
+    let who = nodes[2].me;
+    nodes[0].command(Command::Mute { room: tea, who }).await;
+    assert!(
+        wait_all(&mut nodes[2..], s(120), |n| !n.muted.is_empty()).await,
+        "mika was not told"
+    );
+    nodes[2].say(tea, "buy now").await;
+    assert!(
+        wait_all(&mut nodes[2..], s(10), |n| n
+            .errors
+            .iter()
+            .any(|e| matches!(e, UserError::Muted { .. })))
+        .await,
+        "mika's app sent it: {:?}",
+        nodes[2].errors
+    );
+    wait_all(&mut nodes, s(30), |_| false).await;
+    assert!(!nodes[..2].iter().any(|n| n.heard("buy now")));
+    for node in nodes {
+        node.quit().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_ban_is_never_automatic() {
+    let net = MemNetwork::new();
+    let clock = TokioClock(Instant::now());
+    let (mut nodes, tea) = kenji_and_lina_in_tea(&net, &clock).await;
+    let mika = Node::hasty(net.transport(), "mika", clock.clone()).await;
+    enters_tea(&mut nodes, mika, 0).await;
+    let mika = nodes[2].me;
+    // A first flood: past the rate, not relayed, shown.
+    for n in 0..7 {
+        nodes[2].say(tea, &format!("spam {n}")).await;
+    }
+    assert!(
+        wait_all(&mut nodes[..1], s(10), |n| cups(n, "spam", 7) == 7).await,
+        "kenji did not get the first flood"
+    );
+    // A second, within the hour: 12 h of silence at kenji's, and lina's,
+    // from its sixth message on. None comes after it yet.
+    wait_all(&mut nodes, s(15), |_| false).await;
+    for n in 0..6 {
+        nodes[2].say(tea, &format!("flood {n}")).await;
+    }
+    wait_all(&mut nodes, s(10), |_| false).await;
+    assert!(cups(&nodes[0], "flood", 6) < 6, "kenji took all the flood");
+    assert!(
+        nodes[0].suggested.is_empty(),
+        "suggested before the silence"
+    );
+    // mika keeps on: kenji, the owner, is told once; lina, a visitor, never.
+    for n in 0..20 {
+        nodes[2].say(tea, &format!("still {n}")).await;
+        wait_all(&mut nodes, s(1), |_| false).await;
+    }
+    assert_eq!(nodes[0].suggested, vec![mika]);
+    assert!(nodes[1].suggested.is_empty());
+    assert_eq!(cups(&nodes[0], "still", 20), 0);
+    assert_eq!(cups(&nodes[1], "still", 20), 0);
+    // Nobody signed a ban: 12 h later, mika writes again.
+    wait_all(&mut nodes, s(12 * 3600 + 60), |_| false).await;
+    nodes[2].say(tea, "sorry").await;
+    assert!(
+        wait_all(&mut nodes[..2], s(60), |n| n.heard("sorry")).await,
+        "mika is still silenced, or banned"
+    );
+    assert!(nodes[2].muted.is_empty(), "a mute was signed");
+    for node in nodes {
+        node.quit().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_ignored_author_is_not_relayed_in_a_public_room() {
+    let net = MemNetwork::new();
+    let clock = TokioClock(Instant::now());
+    let (mut nodes, tea) = kenji_and_lina_in_tea(&net, &clock).await;
+    // A moderator: her beacon lets sam in without kenji.
+    let op = RoomOp::Op(nodes[1].me);
+    nodes[0]
+        .command(Command::ChangeRoom { room: tea, op })
+        .await;
+    let lina_id = nodes[1].me;
+    assert!(
+        wait_named(&mut nodes, lina_id).await,
+        "the listing does not name lina"
+    );
+    let yuki = Node::start(net.transport(), "yuki", clock.clone()).await;
+    enters_tea(&mut nodes, yuki, 0).await;
+    // sam reaches lina only.
+    let sam = Node::start(net.transport(), "sam", clock.clone()).await;
+    net.set_apart(&sam.transport, &nodes[0].transport, true);
+    net.set_apart(&sam.transport, &nodes[2].transport, true);
+    enters_tea(&mut nodes, sam, 1).await;
+    nodes[3].say(tea, "first cup").await;
+    assert!(
+        wait_all(&mut nodes[..3], s(60), |n| n.heard("first cup")).await,
+        "sam's message did not go through lina"
+    );
+    let sam = nodes[3].me;
+    nodes[1].command(Command::Ignore(sam)).await;
+    assert!(wait_all(&mut nodes[1..2], s(10), |n| n.ignored == vec![sam]).await);
+    nodes[3].say(tea, "second cup").await;
+    wait_all(&mut nodes, s(120), |_| false).await;
+    for (n, node) in nodes[..3].iter().enumerate() {
+        assert!(!node.heard("second cup"), "node {n} got it");
+    }
+    // Ignored no more: relayed again.
+    nodes[1].command(Command::Unignore(sam)).await;
+    assert!(wait_all(&mut nodes[1..2], s(10), |n| n.ignored.is_empty()).await);
+    nodes[3].say(tea, "third cup").await;
+    assert!(
+        wait_all(&mut nodes[..3], s(60), |n| n.heard("third cup")).await,
+        "sam is still ignored"
+    );
+    for node in nodes {
+        node.quit().await;
+    }
 }

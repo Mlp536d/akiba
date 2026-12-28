@@ -41,11 +41,12 @@ use crate::events::PublicRoomView;
 use crate::mesh::{LinkInfo, Neighbours, Rules};
 use crate::public_link::{PUBLIC_FRAME_LIMIT, PUBLIC_MESSAGE_LIMIT, PublicClientAuth};
 use crate::public_room::{
-    Applied, AttendanceRefusal, Dropped, MAX_AUTHOR_EPHEMERALS, MAX_PUBLIC_OPS,
+    Applied, Arrival, AttendanceRefusal, Dropped, MAX_AUTHOR_EPHEMERALS, MAX_PUBLIC_OPS,
     MAX_ROOM_EPHEMERALS, ProfileWorks, PublicChain, PublicLive, Taken, public_staff,
 };
 use crate::rooms::{PublicRoomBook, is_open, muted_until, silenced};
 use crate::session::Rate;
+use crate::spam::{Outgoing, text_hash};
 
 /// Frames a room link sends per period at most: two thirds of what the other
 /// side takes, as for the directory.
@@ -73,6 +74,8 @@ const LINK_ATTENDANCES: usize = 48;
 const BUSY_ATTENDANCES: usize = 16;
 /// The ephemeral messages a newcomer catches up.
 const EPHEMERAL_HISTORY: Duration = Duration::from_secs(24 * 60 * 60);
+/// Own messages waiting for the rate of their room, or for their work.
+const MAX_HELD: usize = 10;
 /// One attempt per call: the pause above is the retry.
 const ROOM_CALL: RetryPolicy = RetryPolicy {
     attempt_timeout: Duration::from_secs(20),
@@ -102,6 +105,12 @@ struct PublicRun {
     attended: Option<Duration>,
     /// Kicked or banned: out of the session until entered again.
     out: bool,
+    /// Own messages sent, to keep within the rate of the room.
+    outgoing: Outgoing,
+    /// Own messages done, waiting for that rate, in order.
+    held: VecDeque<Box<PublicMessage>>,
+    /// Own messages whose work is being solved.
+    solving: usize,
 }
 
 struct RoomLink {
@@ -195,6 +204,9 @@ impl PublicRun {
             mesh: Neighbours::new(*crate::random::<32>(), now),
             attended: None,
             out: false,
+            outgoing: Outgoing::new(),
+            held: VecDeque::new(),
+            solving: 0,
         }
     }
 }
@@ -352,8 +364,15 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         let Some(room) = self.public_rooms.book.get(&id) else {
             return Err(UserError::NotInRoom);
         };
-        if self.public_rooms.runs.get(&id).is_none_or(|run| run.out) {
+        let (now, hasty) = (self.now(), self.hasty);
+        let Some(run) = self.public_rooms.runs.get(&id) else {
             return Err(UserError::NotInRoom);
+        };
+        if run.out {
+            return Err(UserError::NotInRoom);
+        }
+        if run.held.len() + run.solving >= MAX_HELD && !hasty {
+            return Err(UserError::TooManyWaiting);
         }
         // Without it, no peer would take the message (plan 5, decision 13).
         if self.work.get().is_none() {
@@ -372,10 +391,18 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         if !mode.is_ephemeral() && catch_up::ephemeral_only(state, wall) {
             return Err(UserError::EphemeralOnly);
         }
+        let Some(run) = self.public_rooms.runs.get_mut(&id) else {
+            return Err(UserError::NotInRoom);
+        };
+        // The others would refuse it (plan 5, task 14): last, as it is kept.
+        if !hasty && run.outgoing.repeats(text_hash(&body), now) {
+            return Err(UserError::Repeated);
+        }
         let mode = clamp(mode, state.settings.max_lifetime);
         let room_id = RoomId::public(&id);
         let identity = &self.local.profile.identity;
         let msg = SignedMessage::sign(identity, room_id, wall, mode, body)?;
+        run.solving += 1;
         self.show_message(view(&msg, MessageState::Pending));
         let inbox = self.inbox.clone();
         tokio::task::spawn_blocking(move || {
@@ -385,9 +412,44 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         Ok(())
     }
 
-    /// The work of an own message is done: it is kept, then sent.
+    /// The work of an own message is done: it is sent, or held while the
+    /// others would refuse it for its rate, and the person warned.
     pub(super) fn on_message_work(&mut self, id: ListingId, m: PublicMessage) {
-        let mono = self.now();
+        let (now, hasty) = (self.now(), self.hasty);
+        let Some(run) = self.public_rooms.runs.get_mut(&id) else {
+            return;
+        };
+        run.solving = run.solving.saturating_sub(1);
+        if hasty || (run.held.is_empty() && run.outgoing.hold(now).is_none()) {
+            self.send_own(id, m, now);
+            return;
+        }
+        if run.held.is_empty() {
+            self.out.push_back(Event::SlowDown {
+                room: RoomId::public(&id),
+            });
+        }
+        run.held.push_back(Box::new(m));
+    }
+
+    /// Own messages held, sent once the rate of their room allows.
+    fn release_held(&mut self, id: ListingId, now: Duration) {
+        loop {
+            let Some(run) = self.public_rooms.runs.get_mut(&id) else {
+                return;
+            };
+            if run.outgoing.hold(now).is_some() {
+                return;
+            }
+            let Some(m) = run.held.pop_front() else {
+                return;
+            };
+            self.send_own(id, *m, now);
+        }
+    }
+
+    /// An own message: kept, then sent.
+    fn send_own(&mut self, id: ListingId, m: PublicMessage, now: Duration) {
         let key = m.msg.key();
         let Some(state) = self.room_state(&id) else {
             return;
@@ -395,7 +457,8 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         let Some(run) = self.public_rooms.runs.get_mut(&id) else {
             return;
         };
-        run.live.take_own(&m, mono);
+        run.outgoing.sent(now);
+        run.live.take_own(&m, now);
         self.keep_public(&m, &state);
         self.out.push_back(Event::Delivered(key));
         self.relay_public(
@@ -590,6 +653,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
             if let Some(run) = self.public_rooms.runs.get_mut(&id) {
                 run.live.expire(wall);
             }
+            self.release_held(id, now);
             self.attend(id, now);
             self.plan_public_mesh(id);
         }
@@ -1057,7 +1121,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         if m.msg.key() != key {
             return false;
         }
-        match self.take_public(room, &m) {
+        match self.take_public(room, &m, true) {
             Some(Taken::Relay) => {
                 self.relay_public(
                     room,
@@ -1077,17 +1141,45 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         }
     }
 
-    /// Checks `m`, then keeps it and shows it if it is new.
-    fn take_public(&mut self, room: ListingId, m: &PublicMessage) -> Option<Taken> {
-        let (wall, mono) = (self.local.clock.wall(), self.now());
+    /// Checks `m`, then keeps it and shows it if it is new. Whatever is not
+    /// kept here is not relayed either; `live` when it comes live, not
+    /// caught up. The owner and the moderators are told when an author
+    /// silenced here keeps writing: a ban is theirs to sign.
+    fn take_public(&mut self, room: ListingId, m: &PublicMessage, live: bool) -> Option<Taken> {
+        let (wall, mono, me) = (self.local.clock.wall(), self.now(), self.local.me());
+        let (msg_room, author) = (m.msg.message.room, m.msg.message.author);
+        let ephemeral = &self.local.ephemeral;
+        let arrival = Arrival {
+            live,
+            ignored: self.local.ignored.contains(&author),
+            held: crate::public_room::Held {
+                author: ephemeral.author_count(&msg_room, &author),
+                room: ephemeral.room_count(&msg_room),
+            },
+            ..Arrival::live(wall, mono)
+        };
         let rooms = &mut self.public_rooms;
         let state = rooms.book.get(&room)?.chain.state().clone();
         let run = rooms.runs.get_mut(&room)?;
-        let taken = run
-            .live
-            .take_message(&state, &rooms.profiles, m, wall, mono);
-        if matches!(taken, Taken::Relay | Taken::Keep) && self.keep_public(m, &state) {
-            self.show_message(view(&m.msg, MessageState::Received));
+        // Writing again once silenced, not the message that silences.
+        let silenced_before = run.live.auto_muted(&author, wall).is_some();
+        let mut taken = run.live.take_message(&state, &rooms.profiles, m, arrival);
+        if matches!(taken, Taken::Drop(Dropped::AutoMuted(_)))
+            && silenced_before
+            && live
+            && (state.owner == Some(me) || state.moderators.contains(&me))
+            && run.live.suggest_ban(&author, wall)
+        {
+            self.out.push_back(Event::SuggestBan {
+                room: RoomId::public(&room),
+                who: author,
+            });
+        }
+        if matches!(taken, Taken::Relay | Taken::Keep) {
+            match self.keep_public(m, &state) {
+                true => self.show_message(view(&m.msg, MessageState::Received)),
+                false => taken = Taken::Drop(Dropped::Full),
+            }
         }
         Some(taken)
     }
@@ -1228,6 +1320,16 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         for op in ops {
             let who = match &op.op.op {
                 RoomOp::Kick(who) | RoomOp::Ban { who, .. } => *who,
+                // Told to the one muted, while it holds.
+                RoomOp::Mute { who, until } if *who == me => {
+                    if *until > self.local.clock.wall() {
+                        self.out.push_back(Event::Muted {
+                            room: RoomId::public(&room),
+                            until: *until,
+                        });
+                    }
+                    continue;
+                }
                 _ => continue,
             };
             if who == me {
@@ -1418,7 +1520,10 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
             let author = entry.key.author;
             let worth = own.admits(mode, entry.at)
                 && !banned(&state, &author)
-                && !silenced(&state, &author, entry.at, wall);
+                && !silenced(&state, &author, entry.at, wall)
+                && !self.local.ignored.contains(&author)
+                && (self.public_rooms.runs.get_mut(&room))
+                    .is_none_or(|run| run.live.auto_muted(&author, wall).is_none());
             let want = worth
                 && match entry.held {
                     Held::Ephemeral => {
@@ -1553,7 +1658,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
                 debug!("public profile work forged: link cut");
                 return false;
             }
-            match self.take_public(room, &m) {
+            match self.take_public(room, &m, false) {
                 Some(Taken::Drop(Dropped::Invalid(_) | Dropped::Unbounded)) => {
                     debug!("public message forged: link cut");
                     return false;

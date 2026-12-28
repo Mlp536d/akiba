@@ -393,7 +393,11 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         }
     }
 
+    /// Shows `message`, unless its author is ignored.
     pub(super) fn show_message(&mut self, message: MessageView) {
+        if message.author != self.local.me() && self.local.ignored.contains(&message.author) {
+            return;
+        }
         if message.mode.is_ephemeral() {
             self.shown.insert(message.key);
         }
@@ -453,6 +457,24 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         self.show_rooms_at_start();
         self.show_modes();
         self.show_nick();
+        self.show_ignored();
+    }
+
+    pub(super) fn show_ignored(&mut self) {
+        let ignored = self.local.ignored.iter().copied().collect();
+        self.out.push_back(Event::Ignored(ignored));
+    }
+
+    /// Ignores `who`: their messages are no longer shown, and in a public
+    /// room no longer relayed. Those shown already stay on screen.
+    pub(super) fn ignore(&mut self, who: PublicIdentity) -> Result<(), UserError> {
+        if who == self.local.me() {
+            return Err(UserError::CannotIgnoreYourself);
+        }
+        if self.local.ignored.ignore(&self.local.store, who)? {
+            self.show_ignored();
+        }
+        Ok(())
     }
 
     pub(super) fn show_nick(&mut self) {

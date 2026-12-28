@@ -104,7 +104,11 @@ fn apply(event: &Event, ui: &AppWindow) {
         | Event::LobbyAddress(_)
         | Event::LobbyAddressUnreachable
         | Event::LobbyAddressBusy
-        | Event::PublicRooms(_) => {}
+        | Event::PublicRooms(_)
+        | Event::SlowDown { .. }
+        | Event::Muted { .. }
+        | Event::SuggestBan { .. }
+        | Event::Ignored(_) => {}
     }
 }
 

@@ -35,8 +35,10 @@ use akiba_proto::public::{
 };
 use akiba_proto::room::{Authority, OpRefusal, Rank, RoomState};
 
-use crate::mesh::{AuthorRates, Rules, Seen};
+use crate::catch_up::ephemeral_only;
+use crate::mesh::Seen;
 use crate::rooms::silenced;
+use crate::spam::{SlowMode, Verdict, text_hash};
 
 /// Operations of one public room at most: past it, none is taken. A room
 /// changes its state seldom; a snapshot would let it go on (not yet). It is
@@ -609,30 +611,77 @@ pub enum Dropped {
     /// Of someone whose profile work is not known here: no attendance came.
     UnknownProfile,
     Banned,
+    /// Muted in the chain, signed.
     Silenced,
+    /// Silenced here, for overflows (task 14): never signed.
+    AutoMuted(Timestamp),
+    /// The author's previous text within a minute.
+    Repeat,
+    /// Its author is ignored here.
+    Ignored,
+    /// Not kept here: past the bounds of the author or of the room, or
+    /// permanent in a room for ephemeral messages only. Never relayed.
+    Full,
     /// Taken already.
     Seen,
+}
+
+/// What this node holds already, for the bounds of a public room.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Held {
+    /// Ephemeral messages of the author in the room.
+    pub author: usize,
+    /// Ephemeral messages of the room.
+    pub room: usize,
+}
+
+/// How a public message arrives.
+#[derive(Clone, Copy, Debug)]
+pub struct Arrival {
+    /// The wall clock now: the mutes and the slow mode.
+    pub wall: Timestamp,
+    /// The monotonic clock now: the keys seen.
+    pub mono: Duration,
+    /// From a neighbour, as it is written; false: from the catch-up, never
+    /// relayed and not slowed down.
+    pub live: bool,
+    /// Its author is ignored here.
+    pub ignored: bool,
+    pub held: Held,
+}
+
+impl Arrival {
+    /// A message from a neighbour, of an author not ignored, nothing held.
+    pub fn live(wall: Timestamp, mono: Duration) -> Arrival {
+        Arrival {
+            wall,
+            mono,
+            live: true,
+            ignored: false,
+            held: Held::default(),
+        }
+    }
 }
 
 /// What becomes of a public message offered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Taken {
-    /// New and within its author's rate: shown, and relayed.
+    /// New and within its author's rate: kept, shown and relayed.
     Relay,
-    /// New, past its author's rate: shown, not relayed.
+    /// New, past its author's rate or caught up: kept and shown, not relayed.
     Keep,
     Drop(Dropped),
 }
 
 /// What a public room holds in memory only: those present, the keys of the
-/// messages taken and the rates of their authors. The works of the messages
+/// messages taken and the slow mode of their authors. The works of the messages
 /// are held with them ([`akiba_messages`]).
 pub struct PublicLive {
     room: ListingId,
     id: RoomId,
     attendances: HashMap<PublicIdentity, SignedAttendance>,
     seen: Seen,
-    rates: AuthorRates,
+    slow: SlowMode,
 }
 
 /// Counts only.
@@ -656,7 +705,7 @@ impl PublicLive {
             id: RoomId::public(&room),
             attendances: HashMap::new(),
             seen: Seen::new(),
-            rates: AuthorRates::new(),
+            slow: SlowMode::new(),
         }
     }
 
@@ -740,19 +789,33 @@ impl PublicLive {
     /// Forgets the attendance of `who`: banned, or gone.
     pub fn forget(&mut self, who: &PublicIdentity) {
         self.attendances.remove(who);
+        self.slow.forget(who);
+    }
+
+    /// Until when `author` is silenced here for overflows, if they are.
+    pub fn auto_muted(&mut self, author: &PublicIdentity, now: Timestamp) -> Option<Timestamp> {
+        self.slow.muted(author, now)
+    }
+
+    /// Whether to suggest banning `author`, silenced here and still writing:
+    /// once per silence. Nothing is signed here.
+    pub fn suggest_ban(&mut self, author: &PublicIdentity, now: Timestamp) -> bool {
+        self.slow.suggest_ban(author, now)
     }
 
     /// Checks `m`, in this order: its size, its room, its length, its
     /// signature, its work, the profile work of its author, then whether it
-    /// is banned or muted in `state`, taken already, or past its rate (plan 5,
-    /// decision 19). `wall` dates the mute; `mono` the rate and the keys seen.
+    /// is banned or muted in `state`, ignored, taken already, past the bounds
+    /// of what is held, silenced here, a repeat, or past its rate (plan 5,
+    /// decision 19; task 14). All before it may be relayed: what is not kept
+    /// here is never relayed. A message caught up is kept, never relayed nor
+    /// slowed down: only the silences here hold it back.
     pub fn take_message(
         &mut self,
         state: &RoomState,
         profiles: &ProfileWorks,
         m: &PublicMessage,
-        wall: Timestamp,
-        mono: Duration,
+        at: Arrival,
     ) -> Taken {
         if !m.is_bounded() {
             return Taken::Drop(Dropped::Unbounded);
@@ -768,18 +831,35 @@ impl PublicLive {
         if banned(state, &author) {
             return Taken::Drop(Dropped::Banned);
         }
-        if silenced(state, &author, message.sent_at, wall) {
+        if silenced(state, &author, message.sent_at, at.wall) {
             return Taken::Drop(Dropped::Silenced);
         }
+        if at.ignored {
+            return Taken::Drop(Dropped::Ignored);
+        }
         let key = m.msg.key();
-        if self.seen.contains(&key, mono) {
+        if self.seen.contains(&key, at.mono) {
             return Taken::Drop(Dropped::Seen);
         }
-        self.seen.insert(key, mono);
-        if self.rates.hit_under(Rules::Public, &author, mono) {
-            Taken::Relay
-        } else {
-            Taken::Keep
+        self.seen.insert(key, at.mono);
+        let full = match message.mode.is_ephemeral() {
+            true => at.held.author >= MAX_AUTHOR_EPHEMERALS || at.held.room >= MAX_ROOM_EPHEMERALS,
+            false => ephemeral_only(state, message.sent_at),
+        };
+        if full {
+            return Taken::Drop(Dropped::Full);
+        }
+        if !at.live {
+            return match self.slow.muted(&author, at.wall) {
+                Some(until) => Taken::Drop(Dropped::AutoMuted(until)),
+                None => Taken::Keep,
+            };
+        }
+        match self.slow.check(&author, text_hash(&message.body), at.wall) {
+            Verdict::Pass => Taken::Relay,
+            Verdict::OverLimit => Taken::Keep,
+            Verdict::Repeat => Taken::Drop(Dropped::Repeat),
+            Verdict::Muted(until) => Taken::Drop(Dropped::AutoMuted(until)),
         }
     }
 

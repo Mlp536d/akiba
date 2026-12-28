@@ -23,6 +23,7 @@ pub mod rooms;
 pub mod runtime;
 pub mod session;
 mod settings;
+pub mod spam;
 
 pub use settings::Connection;
 

@@ -18,10 +18,14 @@ use crate::handshake::NewContact;
 
 /// One authorized key of the private service is kept for the reachability probe.
 pub const MAX_CONTACTS: usize = MAX_AUTHORIZED_CLIENTS - 1;
+/// People ignored at most (`/ignore`).
+pub const MAX_IGNORED: usize = 1024;
 
 /// Not 32 bytes, so never an identity.
 const INDEX_KEY: &[u8] = b"index";
 const ONION_KEYS_KEY: &[u8] = b"private";
+/// Not 32 bytes either.
+const IGNORED_KEY: &[u8] = b"ignored";
 const VERSION: u8 = 1;
 /// Version, two nicks of 24 characters (4 bytes each at most) with their
 /// length, four 32-byte fields, date.
@@ -36,6 +40,8 @@ pub enum ContactError {
     KeyInUse,
     #[error("the contact book is damaged")]
     Damaged,
+    #[error("too many people ignored ({MAX_IGNORED})")]
+    IgnoreListFull,
     #[error(transparent)]
     Store(#[from] StoreError),
     #[error(transparent)]
@@ -421,5 +427,168 @@ impl OnionKeys {
             txn.put(Table::Onion, ONION_KEYS_KEY, &*record)?;
             Ok(keys)
         })
+    }
+}
+
+/// Those this profile ignores (`/ignore`): sealed in the profile like the
+/// contacts, whoever they are. `Debug` shows how many only.
+#[derive(Default)]
+pub struct IgnoreList {
+    ignored: Vec<PublicIdentity>,
+}
+
+impl fmt::Debug for IgnoreList {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "IgnoreList({} ignored)", self.ignored.len())
+    }
+}
+
+fn parse_ignored(record: &[u8]) -> Option<Vec<PublicIdentity>> {
+    let (&VERSION, ids) = record.split_first()? else {
+        return None;
+    };
+    let (ids, rest) = ids.as_chunks::<32>();
+    if !rest.is_empty() || ids.len() > MAX_IGNORED {
+        return None;
+    }
+    let ids: Vec<PublicIdentity> = ids
+        .iter()
+        .map(|id| PublicIdentity::from_bytes(id).ok())
+        .collect::<Option<_>>()?;
+    let unique = (1..ids.len()).all(|i| !ids[..i].contains(&ids[i]));
+    unique.then_some(ids)
+}
+
+impl IgnoreList {
+    pub fn load(store: &EncryptedStore) -> Result<IgnoreList, ContactError> {
+        let Some(record) = store.get(Table::Contacts, IGNORED_KEY)? else {
+            return Ok(IgnoreList::default());
+        };
+        let ignored = parse_ignored(&record).ok_or(ContactError::Damaged)?;
+        Ok(IgnoreList { ignored })
+    }
+
+    pub fn contains(&self, who: &PublicIdentity) -> bool {
+        self.ignored.contains(who)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &PublicIdentity> {
+        self.ignored.iter()
+    }
+
+    pub fn len(&self) -> usize {
+        self.ignored.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ignored.is_empty()
+    }
+
+    /// Ignores `who`; whether they were not already. Saved first.
+    pub fn ignore(
+        &mut self,
+        store: &EncryptedStore,
+        who: PublicIdentity,
+    ) -> Result<bool, ContactError> {
+        if self.contains(&who) {
+            return Ok(false);
+        }
+        if self.ignored.len() >= MAX_IGNORED {
+            return Err(ContactError::IgnoreListFull);
+        }
+        let mut next = self.ignored.clone();
+        next.push(who);
+        self.save(store, next)?;
+        Ok(true)
+    }
+
+    /// Ignores `who` no more; whether they were. Saved first.
+    pub fn unignore(
+        &mut self,
+        store: &EncryptedStore,
+        who: &PublicIdentity,
+    ) -> Result<bool, ContactError> {
+        if !self.contains(who) {
+            return Ok(false);
+        }
+        let next = self.ignored.iter().copied().filter(|i| i != who).collect();
+        self.save(store, next)?;
+        Ok(true)
+    }
+
+    fn save(
+        &mut self,
+        store: &EncryptedStore,
+        next: Vec<PublicIdentity>,
+    ) -> Result<(), ContactError> {
+        let mut record = Zeroizing::new(vec![VERSION]);
+        next.iter()
+            .for_each(|id| record.extend_from_slice(&id.to_bytes()));
+        store.update(|txn| match next.is_empty() {
+            true => txn.delete(Table::Contacts, IGNORED_KEY).map(|_| ()),
+            false => txn.put(Table::Contacts, IGNORED_KEY, &record),
+        })?;
+        self.ignored = next;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use akiba_proto::identity::Identity;
+    use akiba_store::kdf::KdfParams;
+
+    use super::*;
+
+    fn store(dir: &tempfile::TempDir) -> EncryptedStore {
+        let fast = KdfParams {
+            m_cost_kib: 64,
+            t_cost: 1,
+            p_cost: 1,
+        };
+        EncryptedStore::create(dir.path(), b"password", fast).unwrap()
+    }
+
+    fn who(n: usize) -> PublicIdentity {
+        let mut secret = [0u8; 32];
+        secret[..8].copy_from_slice(&(n as u64).to_le_bytes());
+        secret[31] = 1;
+        Identity::from_secret_bytes(&secret).public()
+    }
+
+    #[test]
+    fn the_ignore_list_is_kept_in_the_profile_and_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(&dir);
+        let mut list = IgnoreList::load(&store).unwrap();
+        assert!(list.is_empty());
+        assert!(list.ignore(&store, who(1)).unwrap());
+        assert!(!list.ignore(&store, who(1)).unwrap());
+        assert!(list.ignore(&store, who(2)).unwrap());
+        drop(store);
+        let store = EncryptedStore::open(dir.path(), b"password").unwrap();
+        let mut list = IgnoreList::load(&store).unwrap();
+        assert_eq!(
+            list.iter().copied().collect::<Vec<_>>(),
+            vec![who(1), who(2)]
+        );
+        assert!(list.unignore(&store, &who(1)).unwrap());
+        assert!(!list.unignore(&store, &who(1)).unwrap());
+        assert!(!IgnoreList::load(&store).unwrap().contains(&who(1)));
+        // Filled at once: a commit each would be slow.
+        list.save(&store, (2..MAX_IGNORED + 1).map(who).collect())
+            .unwrap();
+        assert_eq!(list.len(), MAX_IGNORED - 1);
+        assert!(list.ignore(&store, who(MAX_IGNORED + 1)).unwrap());
+        assert_eq!(list.len(), MAX_IGNORED);
+        assert!(matches!(
+            list.ignore(&store, who(0)),
+            Err(ContactError::IgnoreListFull)
+        ));
+        assert_eq!(IgnoreList::load(&store).unwrap().len(), MAX_IGNORED);
+        assert_eq!(
+            format!("{list:?}"),
+            format!("IgnoreList({MAX_IGNORED} ignored)")
+        );
     }
 }
