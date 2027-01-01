@@ -9,6 +9,7 @@ pub mod phrase;
 pub mod pow;
 pub mod presence;
 pub mod public;
+pub mod request;
 pub mod room;
 pub mod room_link;
 pub mod session;

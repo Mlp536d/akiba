@@ -108,6 +108,8 @@ fn apply(event: &Event, ui: &AppWindow) {
         | Event::SlowDown { .. }
         | Event::Muted { .. }
         | Event::SuggestBan { .. }
+        | Event::Requests(_)
+        | Event::Knocks(_)
         | Event::Ignored(_) => {}
     }
 }

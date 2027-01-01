@@ -64,6 +64,11 @@ impl PublicService {
     pub(super) fn contact_public(&self) -> &XWingPublic {
         &self.contact.1
     }
+
+    /// The private half: what knocks at this session are sealed to.
+    pub(super) fn contact_key(&self) -> &SessionKey {
+        &self.contact.0
+    }
 }
 
 impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
@@ -192,7 +197,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
                     self.connections.remove(&id);
                 }
             }
-            Purpose::Request => {}
+            Purpose::Request => self.request_link_opened(id),
         }
     }
 
@@ -205,6 +210,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
     ) {
         let Some(frame) = frame else {
             self.public_room_link_over(id);
+            self.request_link_over(id);
             return self.directory_link_over(id);
         };
         match public_link.open(self.now(), &frame) {
@@ -221,18 +227,18 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
                 debug!(?reason, "public link cut");
                 self.directory_link_over(id);
                 self.public_room_link_over(id);
+                self.request_link_over(id);
             }
         }
     }
 
     /// A body of the open public link `id`, bounded, read and within the
-    /// link's limits. The public rooms (task 13) and the requests (task 15)
-    /// take theirs later.
+    /// link's limits.
     fn on_public_body(&mut self, id: u64, purpose: Purpose, body: PublicBody) {
         match purpose {
             Purpose::Directory => self.on_directory_body(id, body),
             Purpose::Room(room) => self.on_room_body(id, room, body),
-            Purpose::Request => {}
+            Purpose::Request => self.on_request_body(id, body),
         }
     }
 }

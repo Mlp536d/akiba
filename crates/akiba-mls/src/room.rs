@@ -13,6 +13,7 @@ use std::fmt;
 use akiba_proto::PROTOCOL_VERSION;
 use akiba_proto::chain::{CertFields, CommitCert, LeaveNote, state_digest};
 use akiba_proto::identity::{Identity, PublicIdentity};
+use akiba_proto::listing::ListingId;
 use akiba_proto::message::{RoomId, Timestamp};
 use akiba_proto::room::{OpRecord, Rank, Role, RoomName, RoomOp, RoomState};
 use akiba_store::record::Table;
@@ -26,7 +27,7 @@ use zeroize::Zeroizing;
 
 use crate::branch::Winner;
 use crate::card::{
-    MemberCard, capabilities, check_binding, key_package_extensions, leaf_card, leaf_extensions,
+    MemberCard, capabilities, check_binding_in, key_package_extensions, leaf_card, leaf_extensions,
 };
 use crate::checks::{self, ProposalKind, Refusal, TreeView};
 use crate::dm::{
@@ -468,6 +469,21 @@ impl RoomGroup {
         RoomGroup::create_with(me, card, context, capabilities(), None)
     }
 
+    /// A new listed private room (ADR 0017): as [`RoomGroup::create`], its
+    /// state carrying from the start the identifier of its listing.
+    pub fn create_listed(
+        me: &Identity,
+        card: MemberCard,
+        name: RoomName,
+        at: Timestamp,
+        listed: ListingId,
+    ) -> Result<RoomGroup, MlsError> {
+        let mut state = RoomState::create(name, me.public(), at);
+        state.settings.listed = Some(listed);
+        let context = room_checks::admitted_context(&state)?;
+        RoomGroup::create_with(me, card, context, capabilities(), None)
+    }
+
     /// A room with the group id of another, as a forger would make it: the
     /// same [`RoomId`], none of its members or chain.
     #[cfg(feature = "test-hooks")]
@@ -712,7 +728,7 @@ impl RoomGroup {
                     if owner != *who {
                         return Err(Refusal::UnexpectedMember.into());
                     }
-                    check_binding(&key_package, g.room)?;
+                    check_binding_in(&key_package, g.room, &g.state)?;
                     leaf_card(key_package.leaf_node())?;
                     room_checks::check_not_in_table(who, &g.state)?;
                     room_checks::check_not_in_tree(

@@ -385,6 +385,8 @@ impl Conversations {
             RoomOp::Mute { who: muted, .. } => {
                 format!("{} was muted for 12 h by {by}", who(muted))
             }
+            RoomOp::Listed(Some(_)) => "the room is now listed in the lobby".into(),
+            RoomOp::Listed(None) => "the room is no longer listed in the lobby".into(),
         }
     }
 

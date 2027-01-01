@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::PROTOCOL_VERSION;
 use crate::identity::{Nick, NickError, PublicIdentity, name_rules};
+use crate::listing::ListingId;
 use crate::message::{Lifetime, Timestamp};
 use crate::wire::{WireError, peek_version};
 
@@ -196,6 +197,10 @@ pub struct RoomSettings {
     /// moderator is online (ADR 0017, section 4). Off by default; from
     /// version 4.
     pub moderator_required: bool,
+    /// A listed private room (ADR 0017): the identifier of its listing in the
+    /// lobby, unrelated to its group, sealed here with the rest of the state.
+    /// Only its owner sets it; from version 4.
+    pub listed: Option<ListingId>,
 }
 
 impl Default for RoomSettings {
@@ -205,6 +210,7 @@ impl Default for RoomSettings {
             history: false,
             max_lifetime: Lifetime::MAX,
             moderator_required: false,
+            listed: None,
         }
     }
 }
@@ -242,6 +248,10 @@ pub enum RoomOp {
         who: PublicIdentity,
         until: Timestamp,
     },
+    /// From version 4: the owner lists the room in the lobby under this
+    /// identifier, or withdraws it (`None`): its listing is no longer renewed
+    /// and ends with time. Never in a public room.
+    Listed(Option<ListingId>),
 }
 
 impl RoomOp {
@@ -261,9 +271,10 @@ impl RoomOp {
             | RoomOp::EphemeralOnly(_)
             | RoomOp::History(_)
             | RoomOp::Leave(_) => *STATE_VERSIONS.start(),
-            RoomOp::MaxLifetime(_) | RoomOp::ModeratorRequired(_) | RoomOp::Mute { .. } => {
-                VERSION_4
-            }
+            RoomOp::MaxLifetime(_)
+            | RoomOp::ModeratorRequired(_)
+            | RoomOp::Mute { .. }
+            | RoomOp::Listed(_) => VERSION_4,
         }
     }
 }
@@ -294,6 +305,7 @@ impl RoomOp {
             RoomOp::MaxLifetime(_) => "MaxLifetime",
             RoomOp::ModeratorRequired(_) => "ModeratorRequired",
             RoomOp::Mute { .. } => "Mute",
+            RoomOp::Listed(_) => "Listed",
         }
     }
 }
@@ -502,7 +514,8 @@ impl RoomState {
             | RoomOp::EphemeralOnly(_)
             | RoomOp::History(_)
             | RoomOp::MaxLifetime(_)
-            | RoomOp::ModeratorRequired(_) => owner,
+            | RoomOp::ModeratorRequired(_)
+            | RoomOp::Listed(_) => owner,
             RoomOp::Leave(who) => *who == author,
         };
         if !needed {
@@ -635,6 +648,12 @@ impl RoomState {
                 }
                 next.settings.moderator_required = *on;
             }
+            RoomOp::Listed(listed) => {
+                if *listed == self.settings.listed {
+                    return Err(OpRefusal::NothingToDo);
+                }
+                next.settings.listed = *listed;
+            }
             RoomOp::Mute { who, until } => {
                 if self.owner.as_ref() == Some(who) {
                     return Err(OpRefusal::OwnerIsProtected);
@@ -719,7 +738,7 @@ impl RoomState {
         let staff = rank != Rank::Member;
         let owner = rank == Rank::Owner;
         let needed = match op {
-            RoomOp::Add { .. } | RoomOp::Leave(_) => false,
+            RoomOp::Add { .. } | RoomOp::Leave(_) | RoomOp::Listed(_) => false,
             RoomOp::Kick(_)
             | RoomOp::Ban { .. }
             | RoomOp::Unban(_)
@@ -748,7 +767,9 @@ impl RoomState {
 
         let mut next = self.clone();
         match op {
-            RoomOp::Add { .. } | RoomOp::Leave(_) => return Err(OpRefusal::NotAllowed),
+            RoomOp::Add { .. } | RoomOp::Leave(_) | RoomOp::Listed(_) => {
+                return Err(OpRefusal::NotAllowed);
+            }
             RoomOp::Kick(who) => {
                 if protected(who) {
                     return Err(OpRefusal::OwnerIsProtected);
@@ -995,6 +1016,7 @@ impl RoomState {
         let settings_fit = version >= VERSION_4
             || (self.settings.max_lifetime == Lifetime::MAX
                 && !self.settings.moderator_required
+                && self.settings.listed.is_none()
                 && self.mutes.is_empty());
         last_fits && settings_fit
     }
@@ -1116,6 +1138,7 @@ impl From<LegacyState> for RoomState {
                 history: old.settings.history,
                 max_lifetime: Lifetime::MAX,
                 moderator_required: false,
+                listed: None,
             },
             rev: old.rev,
             last: old.last,

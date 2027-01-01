@@ -10,6 +10,7 @@ mod directory;
 mod phrases;
 mod public;
 mod public_rooms;
+mod requests;
 mod rooms;
 mod work;
 
@@ -301,6 +302,7 @@ impl OpenProfile {
             public_rooms,
             work,
             hasty,
+            requests: requests::RequestRun::default(),
             writers: JoinSet::new(),
             inbox,
             out: VecDeque::from([Event::Bridges(bridges)]),
@@ -356,6 +358,10 @@ enum Inbox<S> {
         akiba_proto::listing::ListingId,
         Box<akiba_proto::public::PublicMessage>,
     ),
+    /// The work of the own knock with this number.
+    KnockWork(u64, akiba_proto::pow::Work),
+    /// The end of the request call with this number: a knock or an admission.
+    RequestCalled(u64, Result<S, ConnectError>),
 }
 
 type Sender<T> = mpsc::Sender<Inbox<<T as Transport>::Stream>>;
@@ -752,6 +758,8 @@ struct Core<T: Transport, C: Clock + Clone> {
     work: WorkSlot,
     /// Sends past the rate of a public room: tests only.
     hasty: bool,
+    /// The knocks, sent and received, in memory only.
+    requests: requests::RequestRun,
 }
 
 async fn accept<S: OnionService>(service: &mut Option<S>) -> Option<S::Stream> {
@@ -843,13 +851,23 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
                 name,
                 kind: RoomKind::Public,
             } => self.create_public_room(name),
-            // A listed room's listing comes with task 15.
-            Command::CreateRoom { name, .. } => self.create_room(name)?,
+            Command::CreateRoom {
+                name,
+                kind: RoomKind::Listed,
+            } => self.create_room(name, Some(*crate::random::<32>()))?,
+            Command::CreateRoom { name, .. } => self.create_room(name, None)?,
+            Command::Knock { name, owner } => self.knock(name, owner)?,
+            Command::Admit(who) => self.admit(who)?,
+            Command::Deny(who) => self.deny(who)?,
             Command::Join { name, owner } => self.join_public(name, owner)?,
             Command::Invite { room, who } => self.invite(room, who)?,
             Command::AnswerInvite { id, accept } => self.answer_invite(id, accept)?,
             Command::ChangeRoom { room, op } => match self.public_rooms.listing_of(&room) {
                 Some(id) => self.change_public(id, op)?,
+                // A listed room goes under a fresh identifier of its owner.
+                None if matches!(op, akiba_proto::room::RoomOp::Listed(Some(_))) => {
+                    self.list_private(room)?
+                }
                 None => self.change_room(room, op)?,
             },
             Command::Mute { room, who } => match self.public_rooms.listing_of(&room) {
@@ -946,6 +964,8 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
                 self.on_public_room_called(room, who, peer, number, stream);
             }
             Inbox::MessageWork(room, message) => self.on_message_work(room, *message),
+            Inbox::KnockWork(number, work) => self.on_knock_work(number, work),
+            Inbox::RequestCalled(number, stream) => self.on_request_called(number, stream),
         }
     }
 
@@ -985,6 +1005,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
             }
         }
         self.tick_rooms();
+        self.tick_requests();
         self.place_calls(now);
     }
 

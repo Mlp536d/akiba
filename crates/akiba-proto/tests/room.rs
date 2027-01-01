@@ -92,6 +92,7 @@ fn allowed(role: Role, op: &RoomOp) -> bool {
         RoomOp::MaxLifetime(_) => owner,
         RoomOp::ModeratorRequired(_) => owner,
         RoomOp::Mute { .. } => staff,
+        RoomOp::Listed(_) => owner,
     }
 }
 
@@ -127,6 +128,7 @@ fn rights_match_the_table_of_the_design() {
                 who: yuki(),
                 until: mute_until(T),
             },
+            RoomOp::Listed(Some(akiba_proto::listing::ListingId([1; 32]))),
         ];
         for op in ops {
             let got = s.apply(author, &op);

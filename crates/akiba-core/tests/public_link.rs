@@ -19,9 +19,10 @@ use akiba_proto::message::{
 };
 use akiba_proto::pow::{ProfileWork, WORK_BYTES, Work};
 use akiba_proto::public::{
-    MAX_PUBLIC_FRAME_BYTES, PublicBody, PublicItem, PublicMessage, Purpose, decode_body,
-    encode_body, encode_opening,
+    MAX_PUBLIC_FRAME_BYTES, PublicBody, PublicItem, PublicMessage, Purpose, SealedRequest,
+    decode_body, encode_body, encode_opening,
 };
+use akiba_proto::request::MAX_ADMISSION_PIECES;
 use akiba_store::kdf::KdfParams;
 use akiba_store::profile::Profile;
 use akiba_tor::mem::{MemNetwork, MemTransport};
@@ -513,27 +514,26 @@ async fn a_flooding_public_link_is_cut() {
     let _ = write_frame(&mut stream, &ping).await;
     assert!(is_cut(&mut stream).await);
 
-    // Messages have a lower limit. On a request link: a directory link cuts
-    // what is not of the directory at once.
+    // A request link takes requests only (task 15): anything else is cut at
+    // once, and no more requests than a knock and an admission need.
     let mut stream = open(&net, &address, Purpose::Request).await;
-    for n in 0..PUBLIC_MESSAGE_LIMIT {
-        let frame = encode_body(&live(n as u8)).unwrap();
-        write_frame(&mut stream, &frame).await.unwrap();
-    }
-    assert!(stays_open(&mut stream, s(1)).await);
-    let _ = write_frame(&mut stream, &encode_body(&live(0)).unwrap()).await;
+    write_frame(&mut stream, &encode_body(&live(0)).unwrap())
+        .await
+        .unwrap();
     assert!(is_cut(&mut stream).await);
-
-    // The catch-up has the same limit.
     let mut stream = open(&net, &address, Purpose::Request).await;
-    let items = PublicBody::Items(vec![unworked_item(1); PUBLIC_MESSAGE_LIMIT / 2]);
-    for _ in 0..2 {
-        write_frame(&mut stream, &encode_body(&items).unwrap())
-            .await
-            .unwrap();
+    let items = PublicBody::Items(vec![unworked_item(1); 2]);
+    write_frame(&mut stream, &encode_body(&items).unwrap())
+        .await
+        .unwrap();
+    assert!(is_cut(&mut stream).await);
+    let junk = encode_body(&PublicBody::Request(SealedRequest(vec![7; 64]))).unwrap();
+    let mut stream = open(&net, &address, Purpose::Request).await;
+    for _ in 0..=MAX_ADMISSION_PIECES {
+        write_frame(&mut stream, &junk).await.unwrap();
     }
     assert!(stays_open(&mut stream, s(1)).await);
-    let _ = write_frame(&mut stream, &encode_body(&live(0)).unwrap()).await;
+    let _ = write_frame(&mut stream, &junk).await;
     assert!(is_cut(&mut stream).await);
 
     // A frame over its bound is refused before it is read.

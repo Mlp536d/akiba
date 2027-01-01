@@ -599,6 +599,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
                     changed = true;
                 }
                 RoomOut::Joined { who, info } => {
+                    self.admitted_joined(room, who, &info);
                     invites.extend(self.on_joined_room(room, who, &info));
                 }
                 RoomOut::OpenChanged(_) => changed = true,
@@ -611,6 +612,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
                     changed = true;
                 }
                 RoomOut::AddLost { who, by_phrase } => {
+                    self.admission_lost(room, who);
                     let Some(i) = self.run_index(&room) else {
                         continue;
                     };
@@ -1192,15 +1194,77 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
 
     // Commands.
 
-    pub(super) fn create_room(&mut self, name: RoomName) -> Result<(), UserError> {
+    /// A private room; listed in the directory if `salt` is given, by the
+    /// identifier made from it (decision 16), kept with the room.
+    pub(super) fn create_room(
+        &mut self,
+        name: RoomName,
+        salt: Option<[u8; 32]>,
+    ) -> Result<(), UserError> {
         let (local, now) = (&self.local, self.local.clock.wall());
         let keys = RoomKeys::generate();
         let card = keys.card(local.profile.nick.clone());
-        let group = RoomGroup::create(&local.profile.identity, card, name, now)?;
+        let me = &local.profile.identity;
+        let group = match salt {
+            Some(salt) => {
+                let listed = akiba_proto::listing::ListingId::derive(&me.public(), &salt);
+                RoomGroup::create_listed(me, card, name, now, listed)?
+            }
+            None => RoomGroup::create(me, card, name, now)?,
+        };
         let chain = Chain::new(group.room());
         let room = Room::new(keys, group, chain, now)?;
+        if let Some(salt) = salt {
+            super::requests::save_salt(&self.local.store, &room.id, &salt)?;
+        }
         let room = self.save_room(room)?;
         self.add_run(room, None);
+        self.show_rooms();
+        Ok(())
+    }
+
+    /// The state of each room this member is active in.
+    pub(super) fn active_states(&self) -> impl Iterator<Item = (RoomId, &RoomState)> {
+        (self.rooms.iter())
+            .filter(|run| run.active())
+            .map(|run| (run.id(), run.hub.room().group.state()))
+    }
+
+    /// Adds the author of a knock by its KeyPackage, as an invitation does.
+    pub(super) fn add_by_knock(
+        &mut self,
+        room: RoomId,
+        who: PublicIdentity,
+        key_package: Vec<u8>,
+    ) -> Result<(), UserError> {
+        let op = RoomOp::Add {
+            who,
+            at: self.local.clock.wall(),
+            by_phrase: false,
+        };
+        if !self.is_room_active(&room) {
+            return Err(UserError::NotInRoom);
+        }
+        self.with_hub(room, |hub, env| hub.request(env, op, Some(key_package)))
+    }
+
+    /// A room entered by a knock: as by an invitation, nobody made a contact.
+    pub(super) fn enter_by_knock(&mut self, room: Room) -> Result<(), UserError> {
+        let id = room.id;
+        let held = self.run_index(&id).map(|i| &self.rooms[i].hub.room().chain);
+        let former = self.formers.iter().find(|f| f.id == id);
+        let goes_on = match (held, former) {
+            (Some(chain), _) => akiba_mls::branch::continues(chain, &room.chain),
+            (None, Some(former)) => former.continued_by(&room.chain),
+            (None, None) => true,
+        };
+        if !goes_on || self.is_room_active(&id) {
+            return Err(UserError::AlreadyInRoom);
+        }
+        self.close_run(&id);
+        let room = self.save_room(room)?;
+        self.add_run(room, None);
+        info!("room entered");
         self.show_rooms();
         Ok(())
     }

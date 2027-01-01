@@ -1049,7 +1049,8 @@ mod tests {
         let expected: [u8; 32] = Sha256::digest(&bytes).into();
         assert_eq!(genesis_hash(&room, &state), expected);
         // And pinned: a change of this value breaks every room followed.
-        let pinned = "832dd2a8579ba183ba01320aee562b4d84e4902f7f12550eeaed0bd104d5636a";
+        // Task 15 added `listed` to the settings, before any release.
+        let pinned = "17f060405bb13427df5bcfc0e019458168292c3cebcddd77c9315b0bae0958c6";
         let hex: String = expected.iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(hex, pinned);
     }

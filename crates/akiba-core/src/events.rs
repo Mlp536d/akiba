@@ -125,8 +125,9 @@ pub enum Command {
     },
     /// A new room, with this profile as its owner, alone in it. Public: listed
     /// in the directory at once, its listing signed with its work (plan 5).
-    /// Unlisted: a private room. Listed: a private room too, whose listing
-    /// comes with task 15.
+    /// Unlisted: a private room. Listed: a private room too, listed in the
+    /// directory by its name, its topic and its owner alone: whoever wants in
+    /// knocks ([`Command::Knock`]).
     CreateRoom {
         name: RoomName,
         kind: RoomKind,
@@ -138,6 +139,18 @@ pub enum Command {
         name: RoomName,
         owner: Option<Fingerprint>,
     },
+    /// Asks to enter the listed private room `name` of the directory, at its
+    /// owner or a moderator online; `owner` as for [`Command::Join`]. Shown
+    /// there as an [`Event::Requests`] line; nothing comes back on a refusal.
+    Knock {
+        name: RoomName,
+        owner: Option<Fingerprint>,
+    },
+    /// Lets in the person of an [`Event::Requests`] line, as owner or
+    /// moderator of its room: added as by an invitation, not made a contact.
+    Admit(PublicIdentity),
+    /// Drops the request of this person: nothing is sent.
+    Deny(PublicIdentity),
     /// Invites a contact into a room; as owner or moderator only.
     Invite {
         room: RoomId,
@@ -333,6 +346,44 @@ impl fmt::Debug for PublicRoomView {
     }
 }
 
+/// A request to enter a listed private room, waiting at its owner or a
+/// moderator: one per person, an hour at most.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RequestView {
+    pub room: RoomId,
+    pub who: PublicIdentity,
+    /// As the knocker gave it: not checked against anything.
+    pub nick: Nick,
+    pub at: Timestamp,
+}
+
+/// Neither who nor the nick.
+impl fmt::Debug for RequestView {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RequestView")
+            .field("at", &self.at)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A knock of this profile, waiting: there is no answer to a refusal, so it
+/// goes after an hour.
+#[derive(Clone, PartialEq, Eq)]
+pub struct KnockView {
+    pub listing: ListingId,
+    pub name: RoomName,
+    pub sent_at: Timestamp,
+}
+
+/// Not the name of the room.
+impl fmt::Debug for KnockView {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KnockView")
+            .field("sent_at", &self.sent_at)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Why a phrase issued here was cancelled without the person asking.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CancelReason {
@@ -484,6 +535,11 @@ pub enum Event {
         room: RoomId,
         who: PublicIdentity,
     },
+    /// The requests to enter the listed rooms this profile runs, whenever
+    /// they change.
+    Requests(Vec<RequestView>),
+    /// The knocks of this profile still waiting, whenever they change.
+    Knocks(Vec<KnockView>),
     /// Those this profile ignores, at start and whenever it changes.
     Ignored(Vec<PublicIdentity>),
     Error(UserError),
@@ -596,6 +652,12 @@ pub enum UserError {
     /// No public room of the directory has this name, or none can be reached.
     #[error("No such room in the lobby")]
     NoSuchRoom,
+    /// Three knocks at this room, or eight in all, wait already.
+    #[error("Your requests to enter wait already: try again later")]
+    TooManyKnocks,
+    /// Nobody of this identity asks to enter a room this profile runs.
+    #[error("No such request")]
+    NoSuchRequest,
     /// Muted in this room by its owner or a moderator: nothing was sent. The
     /// interface says until when, by its own clock.
     #[error("You are muted in this room")]

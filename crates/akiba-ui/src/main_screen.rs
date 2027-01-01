@@ -159,6 +159,8 @@ impl MainScreen {
             | Event::SlowDown { .. }
             | Event::Muted { .. }
             | Event::SuggestBan { .. }
+            | Event::Requests(_)
+            | Event::Knocks(_)
             | Event::Ignored(_) => {}
             Event::Rooms(rooms) => self.talk.set_rooms(rooms),
             Event::RoomsUnreadable(rooms) => self.talk.set_unreadable(rooms),
