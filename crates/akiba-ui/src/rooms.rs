@@ -469,6 +469,9 @@ impl Conversations {
 
     /// Only a room whose settings say so.
     pub fn ephemeral_only(&self, id: &RoomId) -> bool {
+        if let Some(room) = self.public_view(id) {
+            return room.ephemeral_only;
+        }
         let room = self.room_view(id);
         room.is_some_and(|r| r.settings.ephemeral_since.is_some())
     }
@@ -476,6 +479,9 @@ impl Conversations {
     /// The longest an ephemeral message lives in this conversation: a room's
     /// setting, or a day with a contact.
     pub fn max_lifetime(&self, id: &RoomId) -> Lifetime {
+        if let Some(room) = self.public_view(id) {
+            return room.max_lifetime;
+        }
         self.room_view(id)
             .map_or(Lifetime::MAX, |r| r.settings.max_lifetime)
     }

@@ -1807,6 +1807,26 @@ fn the_composer_spells_the_mode_out() {
 }
 
 #[test]
+fn a_public_room_offers_only_the_modes_its_settings_allow() {
+    let main = Main::with(&["lina"]);
+    let garden = entry("#garden", ListingKind::Public, "kenji", 1, true);
+    let mut view = public_view(&garden, 2);
+    view.max_lifetime = Lifetime::H4;
+    view.ephemeral_only = true;
+    main.event(Event::Directory(vec![garden.clone()]));
+    main.event(Event::PublicRooms(vec![view]));
+    main.app.click(&format!(
+        "#garden, owner #{}, public room",
+        garden.listing.owner.fingerprint()
+    ));
+    main.shows(&["Message mode: Ephemeral 4 h"]);
+    main.app.click("Message mode: Ephemeral 4 h");
+    assert!(main.has("Ephemeral 1 h"));
+    assert!(!main.has("Ephemeral 8 h"));
+    assert!(!main.has("Permanent"));
+}
+
+#[test]
 fn ephemeral_only_still_refuses_permanent() {
     let main = Main::with(&["lina"]);
     let (family, _) = main.family();
@@ -4064,6 +4084,8 @@ fn public_view(entry: &Entry, present: usize) -> PublicRoomView {
         owned: false,
         open: true,
         present,
+        max_lifetime: Lifetime::H24,
+        ephemeral_only: false,
     }
 }
 

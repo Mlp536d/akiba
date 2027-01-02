@@ -849,7 +849,6 @@ impl PublicLive {
         if self.seen.contains(&key, at.mono) {
             return Taken::Drop(Dropped::Seen);
         }
-        self.seen.insert(key, at.mono);
         // Counted before the bounds: an author who fills them is still
         // slowed down, then silenced.
         let verdict = match at.live {
@@ -862,6 +861,10 @@ impl PublicLive {
                 None => Verdict::OverLimit,
             },
         };
+        // Not seen if stale: the catch-up may still bring it.
+        if !matches!(verdict, Verdict::Stale) {
+            self.seen.insert(key, at.mono);
+        }
         match verdict {
             Verdict::Repeat => return Taken::Drop(Dropped::Repeat),
             Verdict::Stale => return Taken::Drop(Dropped::Stale),

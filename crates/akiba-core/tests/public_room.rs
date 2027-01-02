@@ -6,6 +6,8 @@ use std::time::Duration;
 
 use akiba_core::directory::Entry;
 use akiba_core::events::{Command, Event, PastedAddress, PublicRoomView, Target, UserError};
+use akiba_core::framing::{read_frame, write_frame};
+use akiba_core::public_link::{PublicClientAuth, PublicLink};
 use akiba_core::public_room::{
     Applied, Arrival, Dropped, Held, Invalid, MAX_AUTHOR_EPHEMERALS, MAX_PUBLIC_OPS,
     MAX_ROOM_EPHEMERALS, ProfileWorks, PublicChain, PublicLive, Taken, public_staff,
@@ -19,16 +21,17 @@ use akiba_proto::message::{Body, MessageMode, RoomId, SignedMessage, Timestamp};
 use akiba_proto::pow::{ProfileWork, Work};
 use akiba_proto::presence::{Attendance, SignedAttendance};
 use akiba_proto::public::{
-    OnionKey, PublicMessage, PublicMessageError, PublicOp, SignedPublicOp, XWING_PUBLIC_LEN,
-    XWingPublic,
+    MAX_PUBLIC_BATCH, OnionKey, PublicBody, PublicMessage, PublicMessageError, PublicOp,
+    SignedPublicOp, XWING_PUBLIC_LEN, XWingPublic,
 };
 use akiba_proto::room::{OpRefusal, RoomName, RoomOp, RoomState, Topic, mute_until};
 use akiba_store::kdf::KdfParams;
 use akiba_store::profile::Profile;
 use akiba_store::store::EncryptedStore;
-use akiba_tor::OnionAddress;
 use akiba_tor::mem::{MemNetwork, MemTransport};
+use akiba_tor::{IsolationToken, OnionAddress, Transport};
 use tempfile::TempDir;
+use tokio::io::DuplexStream;
 use tokio::time::{Instant, timeout};
 
 const T: Timestamp = Timestamp(1_800_000_000_000);
@@ -2737,4 +2740,183 @@ async fn a_public_room_is_entered_by_its_listing_among_namesakes() {
     for node in nodes {
         node.quit().await;
     }
+}
+
+// Operations held already: no effect a second time.
+
+/// A room link to a node, held by the test itself.
+struct Wire {
+    stream: DuplexStream,
+    link: PublicLink,
+    clock: TokioClock,
+}
+
+impl Wire {
+    async fn room(
+        net: &MemNetwork,
+        clock: &TokioClock,
+        me: &Identity,
+        room: ListingId,
+        to: OnionAddress,
+    ) -> Wire {
+        let mut stream = (net.transport())
+            .connect_once(&to, IsolationToken::fresh(), s(30))
+            .await
+            .unwrap();
+        let (mut auth, frames) = PublicClientAuth::room(me, room, to);
+        for frame in frames {
+            write_frame(&mut stream, &frame).await.unwrap();
+        }
+        let link = loop {
+            let frame = timeout(s(30), read_frame(&mut stream)).await;
+            let step = auth.on_frame(me, &frame.unwrap().unwrap()).unwrap();
+            if let Some(send) = step.send {
+                write_frame(&mut stream, &send).await.unwrap();
+            }
+            if let Some(link) = step.link {
+                break link;
+            }
+        };
+        Wire {
+            stream,
+            link,
+            clock: clock.clone(),
+        }
+    }
+
+    async fn send(&mut self, body: PublicBody) {
+        let frame = self.link.seal(&body).unwrap();
+        write_frame(&mut self.stream, &frame).await.unwrap();
+    }
+
+    /// The next branch of operations sent on the link.
+    async fn branch(&mut self) -> Vec<SignedPublicOp> {
+        let mut branch = Vec::new();
+        loop {
+            let frame = timeout(s(30), read_frame(&mut self.stream)).await;
+            let frame = frame.expect("no operations").expect("link cut");
+            if let PublicBody::Ops(ops) = self.link.open(self.clock.mono(), &frame).unwrap() {
+                let last = ops.len() < MAX_PUBLIC_BATCH;
+                branch.extend(ops);
+                if last {
+                    return branch;
+                }
+            }
+        }
+    }
+}
+
+/// kenji makes sam, whom the test plays, a moderator of #tea, then kicks lina,
+/// who joins again. Returns sam and the chain as lina holds it.
+async fn lina_kicked_and_back(
+    net: &MemNetwork,
+    clock: &TokioClock,
+) -> (Vec<Node>, RoomId, Wire, Vec<SignedPublicOp>) {
+    let (mut nodes, tea) = kenji_and_lina_in_tea(net, clock).await;
+    let op = RoomOp::Op(sam().public());
+    nodes[0]
+        .command(Command::ChangeRoom { room: tea, op })
+        .await;
+    wait_all(&mut nodes, s(10), |_| false).await;
+    let op = RoomOp::Kick(nodes[1].me);
+    nodes[0]
+        .command(Command::ChangeRoom { room: tea, op })
+        .await;
+    wait_all(&mut nodes, s(20), |_| false).await;
+    nodes[1].join("#tea").await;
+    wait_all(&mut nodes, s(6 * 60), |_| false).await;
+    nodes[1].say(tea, "back again").await;
+    assert!(
+        wait_all(&mut nodes[..1], s(60), |n| n.heard("back again")).await,
+        "lina is not back: {:?}",
+        nodes[1].errors
+    );
+    let listing = nodes[1].room("tea").unwrap().listing;
+    let mut wire = Wire::room(net, clock, &sam(), listing, nodes[1].public).await;
+    let (seq, hash) = (0, [0; 32]);
+    wire.send(PublicBody::Head { seq, hash }).await;
+    let held = wire.branch().await;
+    assert_eq!(held.len(), 2);
+    (nodes, tea, wire, held)
+}
+
+/// A topic signed by sam in the place after `before`.
+fn sams_topic(before: &SignedPublicOp, at: Timestamp) -> SignedPublicOp {
+    let sam = sam();
+    SignedPublicOp::sign(
+        &sam,
+        PublicOp {
+            room: before.op.room,
+            seq: before.op.seq + 1,
+            prev: before.hash(),
+            op: topic("green tea"),
+            author: sam.public(),
+            at,
+        },
+    )
+}
+
+/// lina is in the session still: what she writes goes out and reaches kenji.
+async fn lina_is_still_in(nodes: &mut [Node], tea: RoomId) {
+    wait_all(nodes, s(15), |_| false).await;
+    nodes[1].say(tea, "still here").await;
+    assert!(
+        wait_all(&mut nodes[..1], s(60), |n| n.heard("still here")).await,
+        "lina was put out again: {:?}",
+        nodes[1].errors
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_branch_over_an_old_kick_does_not_put_the_one_back_out_again() {
+    let net = MemNetwork::new();
+    let clock = TokioClock(Instant::now());
+    let (mut nodes, tea, mut wire, mut branch) = lina_kicked_and_back(&net, &clock).await;
+    // The operations she holds, the kick among them, and a new one.
+    let new = sams_topic(&branch[1], clock.wall());
+    branch.push(new);
+    wire.send(PublicBody::Ops(branch)).await;
+    assert!(
+        wait_all(&mut nodes[1..], s(30), |n| n
+            .room("tea")
+            .is_some_and(|r| r.topic.as_str() == "green tea"))
+        .await,
+        "the new operation was not taken"
+    );
+    lina_is_still_in(&mut nodes, tea).await;
+    for node in nodes {
+        node.quit().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_branch_that_loses_does_not_put_the_one_back_out_again() {
+    let net = MemNetwork::new();
+    let clock = TokioClock(Instant::now());
+    let (mut nodes, tea, mut wire, held) = lina_kicked_and_back(&net, &clock).await;
+    // A moderator's operation in the place of the kick: the owner's wins.
+    let theirs = sams_topic(&held[0], clock.wall());
+    wire.send(PublicBody::Ops(vec![held[0].clone(), theirs]))
+        .await;
+    // The branch kept is sent back.
+    assert_eq!(wire.branch().await, held[1..]);
+    lina_is_still_in(&mut nodes, tea).await;
+    for node in nodes {
+        node.quit().await;
+    }
+}
+
+#[test]
+fn a_message_refused_as_stale_comes_back_by_the_catch_up() {
+    let (mut live, profiles) = live();
+    let old = worked(&sam(), "old news");
+    let at = Timestamp(T.0 + 5 * MINUTE + 1000);
+    let taken = take_at(&mut live, &profiles, &genesis(), &old, at);
+    assert_eq!(taken, Taken::Drop(Dropped::Stale));
+    let caught_up = Arrival {
+        live: false,
+        ..Arrival::live(at, Duration::from_secs(2))
+    };
+    let taken = live.take_message(&genesis(), &profiles, &old, caught_up);
+    assert_eq!(taken, Taken::Keep);
 }

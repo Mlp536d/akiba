@@ -621,7 +621,8 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
             return Err(UserError::Internal);
         }
         PublicRoomBook::save(&self.local.store, room)?;
-        self.ops_taken(id, None, std::slice::from_ref(&signed));
+        self.relay_ops(id, None, std::slice::from_ref(&signed));
+        self.ops_taken(id, std::slice::from_ref(&signed));
         Ok(())
     }
 
@@ -754,6 +755,8 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
                     owned: state.owner.unwrap_or(room.listing.listing.owner) == me,
                     open: self.public_open(&room.listing.listing, state, wall),
                     present: present_with(&run.live, wall, &me),
+                    max_lifetime: state.settings.max_lifetime,
+                    ephemeral_only: state.settings.ephemeral_since.is_some(),
                 })
             })
             .collect();
@@ -1406,15 +1409,25 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         let Some(r) = self.public_rooms.book.get_mut(&room) else {
             return true;
         };
+        let (held, head) = r.chain.head();
         match r.chain.offer_branch(branch.clone(), wall) {
             Applied::New => {
                 if PublicRoomBook::save(store, r).is_err() {
                     warn!("public room operations not saved");
                 }
-                self.ops_taken(room, Some(link_id), &branch);
+                // The branch may start with operations held already: their
+                // effect is not applied a second time.
+                let new: Vec<_> = (branch.iter().filter(|op| op.op.seq > held))
+                    .cloned()
+                    .collect();
+                self.relay_ops(room, Some(link_id), &branch);
+                self.ops_taken(room, &new);
                 true
             }
             Applied::Conflict { kept, dropped } => {
+                // A head unchanged: the branch kept is the own one, applied
+                // already.
+                let replaced = r.chain.head() != (held, head);
                 // Own operations of the branch that lost are signed again on
                 // the one kept.
                 let again = r
@@ -1431,9 +1444,13 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
                 }
                 // The branch kept goes to every link, the one that sent the
                 // other too: the losing one never leaves this node.
-                self.ops_taken(room, None, &kept);
+                self.relay_ops(room, None, &kept);
+                if replaced {
+                    self.ops_taken(room, &kept);
+                }
                 if !proposed.is_empty() {
-                    self.ops_taken(room, None, &proposed);
+                    self.relay_ops(room, None, &proposed);
+                    self.ops_taken(room, &proposed);
                 }
                 true
             }
@@ -1445,12 +1462,15 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         }
     }
 
-    /// Operations newly on the chain: sent on, and their effect on the
-    /// session.
-    fn ops_taken(&mut self, room: ListingId, from: Option<u64>, ops: &[SignedPublicOp]) {
+    /// Sends a branch on to the room's links, but the one it came from.
+    fn relay_ops(&mut self, room: ListingId, from: Option<u64>, ops: &[SignedPublicOp]) {
         for link in self.room_links(room, from) {
             self.send_ops(link, ops);
         }
+    }
+
+    /// The effect on the session of operations newly on the chain.
+    fn ops_taken(&mut self, room: ListingId, ops: &[SignedPublicOp]) {
         let me = self.local.me();
         for op in ops {
             let who = match &op.op.op {

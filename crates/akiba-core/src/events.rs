@@ -9,7 +9,9 @@ use akiba_mls::MlsError;
 use akiba_mls::checks::Refusal;
 use akiba_proto::identity::{Fingerprint, Nick, PublicIdentity};
 use akiba_proto::listing::ListingId;
-use akiba_proto::message::{Body, MessageError, MessageKey, MessageMode, RoomId, Timestamp};
+use akiba_proto::message::{
+    Body, Lifetime, MessageError, MessageKey, MessageMode, RoomId, Timestamp,
+};
 use akiba_proto::phrase::AbortReason;
 use akiba_proto::room::{Ban, OpRecord, OpRefusal, Role, RoomName, RoomOp, RoomSettings, Topic};
 use akiba_proto::session::RoomInviteId;
@@ -353,6 +355,10 @@ pub struct PublicRoomView {
     pub open: bool,
     /// Those present, as their attendances say, this profile included.
     pub present: usize,
+    /// The longest an ephemeral message lives in it, as its settings say.
+    pub max_lifetime: Lifetime,
+    /// Its settings take no permanent message.
+    pub ephemeral_only: bool,
 }
 
 /// Neither its name nor its owner.
