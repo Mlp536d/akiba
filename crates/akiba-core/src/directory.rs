@@ -131,10 +131,29 @@ struct Held {
     followed: bool,
 }
 
+/// What an entry weighs in a full book: the lowest leaves first.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Rank {
+    Other,
+    /// With a recent beacon, which costs no work.
+    Beaconed,
+    Followed,
+}
+
 impl Held {
     fn may_announce(&self, who: &PublicIdentity) -> bool {
         let l = &self.listing.listing;
         l.owner == *who || l.moderators.contains(who)
+    }
+
+    fn rank(&self, now: Timestamp) -> Rank {
+        if self.followed {
+            Rank::Followed
+        } else if (self.announcers.values()).any(|b| is_current(b.beacon.at, now)) {
+            Rank::Beaconed
+        } else {
+            Rank::Other
+        }
     }
 
     fn current(&self, now: Timestamp) -> Vec<&SignedBeacon> {
@@ -208,24 +227,37 @@ impl Directory {
             .min()
     }
 
-    /// Which entry leaves first when the book is full: those with no recent
-    /// beacon, then the oldest signature, a date ahead counting as `now`.
-    /// `true`: one neither followed nor with a recent beacon.
-    fn weakest(&self, now: Timestamp) -> Option<(bool, Timestamp, ListingId)> {
+    /// Which entry leaves first when the book is full: the lowest [`Rank`]
+    /// (neither, then a recent beacon, then followed here), and within a rank
+    /// the oldest signature, a date ahead counting as `now`.
+    fn weakest(&self, now: Timestamp) -> Option<(Rank, Timestamp, ListingId)> {
         (self.entries.iter())
-            .map(|(id, held)| {
-                let kept = held.followed || !held.current(now).is_empty();
-                (kept, held.listing.listing.signed_at.min(now), *id)
-            })
+            .map(|(id, held)| (held.rank(now), held.listing.listing.signed_at.min(now), *id))
             .min()
-            .map(|(kept, at, id)| (!kept, at, id))
     }
 
-    /// [`Directory::offer_listing`], for the listing kept with a room followed
-    /// here: it is the last to leave a full book, and enters one however old
-    /// where an entry has neither a recent beacon nor this.
+    /// [`Directory::offer_listing`], for the listing of a room followed here.
+    /// A full book takes it, however old, in place of an entry not followed;
+    /// where all are followed, only if newer than the oldest of them. Once
+    /// held, no entry not followed takes its place in a full book. Only the
+    /// cap of [`MAX_PER_OWNER`], by its own owner's newer listings, and its
+    /// [`LISTING_TTL`] drop it.
     pub fn offer_followed(&mut self, signed: SignedListing, now: Timestamp) -> Offer {
         self.offer(signed, now, true)
+    }
+
+    /// Marks the entry held of `id` as that of a room followed here, as
+    /// [`Directory::offer_followed`] does. `false` if none is held.
+    pub fn follow(&mut self, id: &ListingId) -> bool {
+        let held = self.entries.get_mut(id);
+        held.map(|held| held.followed = true).is_some()
+    }
+
+    /// The room of `id` is followed no more: its entry stays, as any other.
+    pub fn unfollow(&mut self, id: &ListingId) {
+        if let Some(held) = self.entries.get_mut(id) {
+            held.followed = false;
+        }
     }
 
     /// Checks `signed` and keeps it if it is new: see [`Offer`].
@@ -271,9 +303,14 @@ impl Directory {
                     leaves = Some(oldest);
                 }
             } else if self.entries.len() >= MAX_ENTRIES
-                && let Some((weak, at, weakest)) = self.weakest(now)
+                && let Some((rank, at, weakest)) = self.weakest(now)
             {
-                if !(followed && weak) && (signed_at.min(now), id) <= (at, weakest) {
+                let newer = (signed_at.min(now), id) > (at, weakest);
+                let enters = match rank {
+                    Rank::Followed => followed && newer,
+                    Rank::Other | Rank::Beaconed => followed || newer,
+                };
+                if !enters {
                     return Offer::Old;
                 }
                 leaves = Some(weakest);

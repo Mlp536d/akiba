@@ -26,7 +26,7 @@ use akiba_core::runtime::{Runtime, RuntimeHandle};
 use akiba_messages::clock::Clock;
 use akiba_proto::identity::{Identity, Nick, PublicIdentity};
 use akiba_proto::listing::{Beacon, Listing, ListingId, ListingKind, SignedBeacon, SignedListing};
-use akiba_proto::message::Timestamp;
+use akiba_proto::message::{RoomId, Timestamp};
 use akiba_proto::pow::{Work, fast_request_work_for_tests};
 use akiba_proto::presence::PRESENCE_TIMEOUT;
 use akiba_proto::public::{
@@ -414,6 +414,80 @@ fn a_flood_pushes_out_neither_the_rooms_present_nor_those_followed() {
     assert_eq!(directory.offer_followed(back.clone(), T), Offer::New);
     assert!(ids(&directory.entries(T)).contains(&back.listing.id));
     assert_eq!(directory.len(), MAX_ENTRIES);
+}
+
+/// [`many`], each with the beacon of its owner at `heard`.
+fn beaconed(count: u16, at: Timestamp, heard: Timestamp) -> Vec<(SignedListing, SignedBeacon)> {
+    (many(count, |_| at).into_iter().zip(1..=count))
+        .map(|(l, n)| {
+            let b = beacon(&person(100 + n), &l, heard);
+            (l, b)
+        })
+        .collect()
+}
+
+/// Offers the listings of a flood, each with its beacon.
+fn flood(directory: &mut Directory, entries: Vec<(SignedListing, SignedBeacon)>, now: Timestamp) {
+    for (listing, by_owner) in entries {
+        directory.offer_listing(listing, now);
+        directory.offer_beacon(by_owner, now);
+    }
+}
+
+#[test]
+fn a_flood_with_beacons_pushes_out_no_room_followed() {
+    fast_request_work_for_tests();
+    let earlier = Timestamp(T.0 - 24 * 3600 * 1000);
+    let mut directory = Directory::new();
+    let followed = listed(&lina(), 1, earlier);
+    assert_eq!(directory.offer_followed(followed.clone(), T), Offer::New);
+    flood(&mut directory, beaconed(MAX_ENTRIES as u16, T, T), T);
+    assert_eq!(directory.len(), MAX_ENTRIES);
+    assert!(ids(&directory.entries(T)).contains(&followed.listing.id));
+
+    // Unfollowed, it is an ordinary entry: with no beacon, the first to leave.
+    directory.unfollow(&followed.listing.id);
+    assert!(ids(&directory.entries(T)).contains(&followed.listing.id));
+    let next = listed(&sam(), 1, T);
+    assert_eq!(directory.offer_listing(next, T), Offer::New);
+    assert!(!ids(&directory.entries(T)).contains(&followed.listing.id));
+}
+
+#[test]
+fn a_room_followed_enters_a_full_book_of_beaconed_entries_however_old() {
+    fast_request_work_for_tests();
+    let mut directory = Directory::new();
+    flood(&mut directory, beaconed(MAX_ENTRIES as u16, T, T), T);
+    let before = ids(&directory.entries(T));
+    let old = listed(&lina(), 1, Timestamp(T.0 - 24 * 3600 * 1000));
+    assert_eq!(directory.offer_listing(old.clone(), T), Offer::Old);
+    assert_eq!(directory.offer_followed(old.clone(), T), Offer::New);
+    assert_eq!(directory.len(), MAX_ENTRIES);
+    let held = ids(&directory.entries(T));
+    assert!(held.contains(&old.listing.id));
+    assert_eq!(before.difference(&held).count(), 1);
+}
+
+#[test]
+fn a_book_of_followed_entries_refuses_every_other_one() {
+    fast_request_work_for_tests();
+    let mut directory = Directory::new();
+    let mut followed = many(MAX_ENTRIES as u16 + 1, |n| {
+        after(T, s(u64::from(n.min(200))))
+    })
+    .into_iter();
+    let now = after(T, s(600));
+    for listing in followed.by_ref().take(MAX_ENTRIES) {
+        assert_eq!(directory.offer_followed(listing, now), Offer::New);
+    }
+    let newer = listed(&sam(), 1, now);
+    assert_eq!(directory.offer_listing(newer, now), Offer::Old);
+    // Between followed ones, the oldest signature leaves first.
+    let last = followed.next().unwrap();
+    assert_eq!(directory.offer_followed(last, now), Offer::New);
+    assert_eq!(directory.len(), MAX_ENTRIES);
+    // A held one is marked without being offered again.
+    assert!(!directory.follow(&listed(&noor(), 9, T).listing.id));
 }
 
 #[test]
@@ -906,6 +980,55 @@ async fn a_directory_link_never_carries_a_private_room_id() {
     for frame in &frames {
         let seen = secrets::found(&needles, frame);
         assert_eq!(seen, None, "of a private room, on a directory link");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_room_joined_during_the_session_stays_through_a_flood_until_left() {
+    let net = MemNetwork::new();
+    let clock = TokioClock(Instant::now());
+    let kenji = Node::start(net.transport(), "kenji", clock.clone()).await;
+    let lina = Node::start(net.transport(), "lina", clock.clone()).await;
+    kenji.command(tea_room()).await;
+    lina.command(paste(kenji.public.to_string())).await;
+    let mut nodes = [kenji, lina];
+    assert!(wait_all(&mut nodes[1..], s(60), |n| n.sees_online("tea")).await);
+    let [kenji, mut lina] = nodes;
+    let tea = lina.directory[0].listing.id;
+    lina.command(Command::JoinListing(tea)).await;
+    let joined = |e: &Event| matches!(e, Event::PublicRooms(r) if !r.is_empty()).then_some(());
+    assert!(lina.wait_for(s(30), joined).await.is_some(), "not joined");
+    kenji.quit().await;
+    tokio::time::sleep(PRESENCE_TIMEOUT).await;
+
+    // A stranger fills lina's book with newer entries, each with its beacon.
+    let now = clock.wall();
+    let mut feeder = directory_link(&net, &lina.public).await;
+    let (listings, beacons): (Vec<SignedListing>, Vec<SignedBeacon>) =
+        beaconed(MAX_ENTRIES as u16, now, now).into_iter().unzip();
+    for chunk in listings.chunks(7) {
+        send(&mut feeder, &PublicBody::Listings(chunk.to_vec())).await;
+    }
+    tokio::time::sleep(s(11)).await;
+    for chunk in beacons.chunks(11) {
+        send(&mut feeder, &PublicBody::Beacons(chunk.to_vec())).await;
+    }
+    let online = |n: &Node| n.directory.iter().filter(|e| e.online).count();
+    let holds_tea = |n: &Node| n.directory.iter().any(|e| e.listing.id == tea);
+    let mut nodes = [lina];
+    let full = |n: &Node| online(n) >= MAX_ENTRIES - 1;
+    assert!(wait_all(&mut nodes, s(30), full).await);
+    assert!(holds_tea(&nodes[0]), "the room joined left");
+
+    // Left: its entry is an ordinary one again.
+    nodes[0]
+        .command(Command::LeaveRoom(RoomId::public(&tea)))
+        .await;
+    let next = listed(&sam(), 1, clock.wall());
+    send(&mut feeder, &PublicBody::Listings(vec![next])).await;
+    assert!(wait_all(&mut nodes, s(30), |n| !holds_tea(n)).await);
+    for node in nodes {
+        node.quit().await;
     }
 }
 

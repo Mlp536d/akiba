@@ -353,7 +353,8 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         }
         self.public_rooms
             .book
-            .follow(&self.local.store, listing, chain)?;
+            .follow(&self.local.store, listing.clone(), chain)?;
+        self.follow_listing(listing);
         let run = PublicRun::new(id, self.now());
         self.public_rooms.runs.insert(id, run);
         debug!("public room entered");
@@ -381,6 +382,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         self.public_rooms.runs.remove(&id);
         self.public_rooms.calls.retain(|(room, _), _| *room != id);
         self.public_rooms.book.unfollow(&self.local.store, &id)?;
+        self.unfollow_listing(&id);
         self.show_public_rooms();
         Ok(())
     }
@@ -651,6 +653,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
             if PublicRoomBook::save(&self.local.store, room).is_err() {
                 warn!("public room listing not saved");
             }
+            self.follow_listing(listing.clone());
             return;
         }
         let genesis = RoomState::public(l.name.clone(), me);
@@ -660,6 +663,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         let followed = (self.public_rooms.book).follow(&self.local.store, listing.clone(), chain);
         match followed {
             Ok(()) => {
+                self.follow_listing(listing.clone());
                 let run = PublicRun::new(id, self.now());
                 self.public_rooms.runs.insert(id, run);
                 debug!("public room created");
@@ -680,6 +684,10 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
             let Some(listing) = self.directory.book().listing(id).cloned() else {
                 continue;
             };
+            // Learnt again after its 30 days, it is marked again.
+            if self.public_rooms.book.get(id).is_some() {
+                self.follow_listing(listing.clone());
+            }
             if let Err(e) = (self.public_rooms.book).renew_listing(&self.local.store, &listing) {
                 warn!(error = ?e, "public room listing not saved");
             }

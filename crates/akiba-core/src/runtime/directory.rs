@@ -466,8 +466,21 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         self.send_beacons();
     }
 
+    /// The room of `listing` is followed from now on: its entry is marked so,
+    /// offered if none is held.
+    pub(super) fn follow_listing(&mut self, listing: SignedListing) {
+        if !self.directory.book.follow(&listing.listing.id) {
+            self.offer_kept_listing(listing);
+        }
+    }
+
+    /// The room of `id` is followed no more.
+    pub(super) fn unfollow_listing(&mut self, id: &ListingId) {
+        self.directory.book.unfollow(id);
+    }
+
     /// A listing kept with a room followed, offered to this node's own
-    /// directory at start, as one received: checked again, dropped past its
+    /// directory, as one received: checked again, dropped past its
     /// 30 days. So a moderator that restarts while the owner is away still
     /// announces the room.
     pub(super) fn offer_kept_listing(&mut self, listing: SignedListing) {
