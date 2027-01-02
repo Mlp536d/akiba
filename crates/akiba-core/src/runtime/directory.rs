@@ -380,6 +380,8 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
             beacon: None,
         };
         self.directory.announced.entry(id).or_insert(announced);
+        // Held like its own: no flood keeps this node from announcing it.
+        self.directory.book.follow(&id);
     }
 
     /// Whether a listing of this node is still being solved.
@@ -399,15 +401,9 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
     /// No longer announces this room: what others hold of it ends with time.
     pub(super) fn unlist_room(&mut self, id: &ListingId) {
         let removed = self.directory.announced.remove(id);
-        // Its own listing is followed no more, unless the room still is.
-        if matches!(
-            removed,
-            Some(Announced {
-                role: Role::Owner { .. },
-                ..
-            })
-        ) && !self.public_rooms.follows(id)
-        {
+        // Neither its own nor moderated any more: followed no more, unless
+        // it is a public room still followed.
+        if removed.is_some() && !self.public_rooms.follows(id) {
             self.directory.book.unfollow(id);
         }
     }
@@ -758,16 +754,10 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
             PublicBody::Listings(received) => {
                 for listing in received {
                     let key = listing.listing.id;
-                    // Of a room followed or listed here: on the followed
-                    // path, so no flood keeps it from coming back.
+                    // Of a room followed, owned or moderated here: on the
+                    // followed path, so no flood keeps it from coming back.
                     let followed = self.public_rooms.follows(&key)
-                        || matches!(
-                            self.directory.announced.get(&key),
-                            Some(Announced {
-                                role: Role::Owner { .. },
-                                ..
-                            })
-                        );
+                        || self.directory.announced.contains_key(&key);
                     let offer = if followed {
                         book.offer_followed(listing, wall)
                     } else {

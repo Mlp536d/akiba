@@ -6,7 +6,7 @@ use std::time::Duration;
 
 mod secrets;
 
-use akiba_core::directory::Entry;
+use akiba_core::directory::{Entry, MAX_ENTRIES};
 use akiba_core::events::{
     Command, ContactView, Event, ExchangeOutcome, KnockView, PastedAddress, PhraseText,
     RequestView, RoomView, UserError,
@@ -21,18 +21,20 @@ use akiba_core::runtime::{Runtime, RuntimeHandle};
 use akiba_messages::clock::Clock;
 use akiba_mls::hpke::{SessionKey, seal_request};
 use akiba_proto::identity::{Identity, Nick, PublicIdentity};
-use akiba_proto::listing::ListingId;
+use akiba_proto::listing::{Beacon, Listing, ListingId, ListingKind, SignedBeacon, SignedListing};
 use akiba_proto::message::{RoomId, Timestamp};
 use akiba_proto::pow::{self, ProfileWork, Work};
 use akiba_proto::presence::PRESENCE_TIMEOUT;
-use akiba_proto::public::{OnionKey, SealedRequest, XWING_PUBLIC_LEN, XWingPublic};
+use akiba_proto::public::{
+    OnionKey, PublicBody, Purpose, SealedRequest, XWING_PUBLIC_LEN, XWingPublic,
+};
 use akiba_proto::request::{Knock, SignedKnock};
 use akiba_proto::room::{Role, RoomName, RoomOp, RoomState, Topic};
 use akiba_store::kdf::KdfParams;
 use akiba_store::profile::Profile;
 use akiba_store::record::Table;
-use akiba_tor::OnionAddress;
 use akiba_tor::mem::{MemNetwork, MemTransport};
+use akiba_tor::{IsolationToken, OnionAddress, Transport};
 use proptest::collection::vec;
 use proptest::prelude::*;
 use tempfile::TempDir;
@@ -993,4 +995,143 @@ async fn a_knock_by_listing_reaches_the_room_pointed_at_among_namesakes() {
     }
     kenji.quit().await;
     sam.quit().await;
+}
+
+// A moderated room under a flood.
+
+/// The entry `n` of a flood, of a free identity, signed `at`.
+fn noise(n: u16, at: Timestamp) -> (Identity, SignedListing) {
+    let mut seed = [0u8; 32];
+    seed[..2].copy_from_slice(&n.to_le_bytes());
+    seed[2] = 1;
+    let owner = Identity::from_secret_bytes(&seed);
+    let salt = [1; 32];
+    let listing = Listing {
+        id: ListingId::derive(&owner.public(), &salt),
+        salt,
+        kind: ListingKind::Listed,
+        name: RoomName::parse("#noise").unwrap(),
+        topic: Topic::parse("noise").unwrap(),
+        owner: owner.public(),
+        owner_nick: Nick::parse("orin").unwrap(),
+        moderators: Vec::new(),
+        signed_at: at,
+        work: Work::from_bytes(&[0; pow::WORK_BYTES]),
+    };
+    let signed = SignedListing::solve_and_sign(&owner, listing);
+    (owner, signed)
+}
+
+fn noise_beacon(by: &Identity, listing: &SignedListing, at: Timestamp) -> SignedBeacon {
+    let beacon = Beacon {
+        id: listing.listing.id,
+        by: by.public(),
+        at,
+        address: OnionKey::from_bytes(&by.public().to_bytes()).unwrap(),
+        contact_key: XWingPublic([5; XWING_PUBLIC_LEN]),
+        present: None,
+    };
+    SignedBeacon::sign(by, beacon)
+}
+
+async fn send(stream: &mut tokio::io::DuplexStream, body: &PublicBody) {
+    let frame = akiba_proto::public::encode_body(body).unwrap();
+    akiba_core::framing::write_frame(stream, &frame)
+        .await
+        .unwrap();
+}
+
+/// A full book of entries newer than any held, each with its beacon, sent to
+/// `node` on a stranger's directory link; then one more, newer still, waited
+/// for. Returns the link.
+async fn flood(net: &MemNetwork, node: &mut Node, at: Timestamp) -> tokio::io::DuplexStream {
+    let transport = net.transport();
+    let mut stream = transport
+        .connect_once(&node.public, IsolationToken::fresh(), s(30))
+        .await
+        .unwrap();
+    let opening = akiba_proto::public::encode_opening(Purpose::Directory);
+    akiba_core::framing::write_frame(&mut stream, &opening)
+        .await
+        .unwrap();
+    let (listings, beacons): (Vec<_>, Vec<_>) = (1..=MAX_ENTRIES as u16)
+        .map(|n| {
+            let (owner, listing) = noise(n, at);
+            let beacon = noise_beacon(&owner, &listing, at);
+            (listing, beacon)
+        })
+        .unzip();
+    for chunk in listings.chunks(7) {
+        send(&mut stream, &PublicBody::Listings(chunk.to_vec())).await;
+    }
+    tokio::time::sleep(s(11)).await;
+    for chunk in beacons.chunks(11) {
+        send(&mut stream, &PublicBody::Beacons(chunk.to_vec())).await;
+    }
+    let full = |n: &Node| {
+        let noise = n.directory.iter().filter(|e| e.online);
+        noise.count() >= MAX_ENTRIES - 1
+    };
+    assert!(wait_all(&mut [node], s(30), full).await, "no flood");
+    let (_, late) = noise(MAX_ENTRIES as u16 + 1, at);
+    let id = late.listing.id;
+    send(&mut stream, &PublicBody::Listings(vec![late])).await;
+    let held = move |n: &Node| n.directory.iter().any(|e| e.listing.id == id);
+    assert!(wait_all(&mut [node], s(30), held).await, "no late entry");
+    stream
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_moderated_room_stays_through_a_flood_and_is_still_announced() {
+    let net = MemNetwork::new();
+    let clock = TokioClock(Instant::now());
+    let mut kenji = Node::start(net.transport(), "kenji", clock.clone()).await;
+    let mut lina = Node::start(net.transport(), "lina", clock.clone()).await;
+    let mut sam = Node::start(net.transport(), "sam", clock.clone()).await;
+    tea_with_lina(&mut kenji, &mut lina, &mut sam).await;
+    kenji.quit().await;
+    sam.quit().await;
+    tokio::time::sleep(s(1)).await;
+
+    let _stream = flood(&net, &mut lina, clock.wall()).await;
+    assert!(lina.entry("#tea").is_some(), "the moderated room left");
+    // Past the beacons of the owner and of the flood: lina's alone keep it
+    // online.
+    tokio::time::sleep(PRESENCE_TIMEOUT + s(60)).await;
+    let lina_me = lina.me;
+    let announced = move |n: &Node| {
+        n.entry("#tea")
+            .is_some_and(|e| e.online && e.announcers.iter().any(|b| b.by == lina_me))
+    };
+    assert!(wait_all(&mut [&mut lina], s(120), announced).await);
+    lina.quit().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_room_no_longer_moderated_is_an_entry_as_any_other() {
+    let net = MemNetwork::new();
+    let clock = TokioClock(Instant::now());
+    let mut kenji = Node::start(net.transport(), "kenji", clock.clone()).await;
+    let mut lina = Node::start(net.transport(), "lina", clock.clone()).await;
+    let mut sam = Node::start(net.transport(), "sam", clock.clone()).await;
+    let room = tea_with_lina(&mut kenji, &mut lina, &mut sam).await;
+    sam.quit().await;
+    let op = RoomOp::Deop(lina.me);
+    kenji.command(Command::ChangeRoom { room, op }).await;
+    let lina_me = lina.me;
+    let member = move |n: &Node| {
+        n.room_in().is_some_and(|r| r.my_role == Some(Role::Member))
+            && n.entry("#tea")
+                .is_some_and(|e| !e.listing.moderators.contains(&lina_me))
+    };
+    assert!(
+        wait_all(&mut [&mut lina], s(300), member).await,
+        "still a moderator"
+    );
+    tokio::time::sleep(s(5)).await;
+
+    let _stream = flood(&net, &mut lina, clock.wall()).await;
+    assert!(lina.entry("#tea").is_none(), "still held as its own");
+    kenji.quit().await;
+    lina.quit().await;
 }
