@@ -1,4 +1,4 @@
-# 0018 - Preuve de travail Equi-X
+# 0019 - Preuve de travail Equi-X
 
 - **Date** : 26/12/2026 (plan 5, tâche 8)
 - **Statut** : acceptée. Calibrage provisoire, fait sur le PC de développement : à refaire sur la machine la plus modeste du porteur, avec la même commande.

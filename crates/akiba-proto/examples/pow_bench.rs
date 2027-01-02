@@ -1,4 +1,4 @@
-//! Measures the proof of work on this machine (ADR 0018):
+//! Measures the proof of work on this machine (ADR 0019):
 //!
 //! ```text
 //! cargo run -q --release -p akiba-proto --example pow_bench [--trials N] [--profile-trials N]

@@ -38,7 +38,7 @@ private = { ignore = true }
 # option-ext (MPL-2.0), async_executors (Unlicense, public domain) and xxhash-rust (BSL-1.0,
 # permissive) are pulled in by arti, unmodified as well.
 # clipboard-win and error-code (BSL-1.0) are pulled in by Slint for the Windows clipboard.
-# equix and hashx (Tor Project, Equi-X proof of work, ADR 0018) are LGPL-3.0-only, and
+# equix and hashx (Tor Project, Equi-X proof of work, ADR 0019) are LGPL-3.0-only, and
 # dynasm and dynasmrt (HashX's run-time assembler) MPL-2.0. All unmodified; Akiba's
 # source is public, so a user can rebuild it with a modified library.
 exceptions = [

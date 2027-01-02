@@ -1,6 +1,6 @@
 //! Proof of work: Equi-X (Tor Project, `equix` crate) with the effort test of
 //! Tor's onion service proof of work, hs-pow v1, SHA-256 in place of Blake2b
-//! (ADR 0018).
+//! (ADR 0019).
 //!
 //! A work is bound to a 32-byte [`challenge`], the SHA-256 of a domain and of
 //! the signed content it is for. For each nonce, the Equi-X challenge string is
@@ -21,7 +21,7 @@ use crate::identity::PublicIdentity;
 const PROFILE_DOMAIN: &[u8] = b"akiba/pow/profile/v1";
 
 /// Efforts, calibrated with `cargo run --release -p akiba-proto --example
-/// pow_bench` for about 0.2 s, 3 s and 1 min on average (ADR 0018).
+/// pow_bench` for about 0.2 s, 3 s and 1 min on average (ADR 0019).
 pub const MESSAGE_EFFORT: u32 = 62;
 pub const REQUEST_EFFORT: u32 = 930;
 pub const PROFILE_EFFORT: u32 = 18_600;
@@ -207,7 +207,7 @@ fn meets(input: &[u8; INPUT_BYTES], effort: u32, solution: &[u8; 16]) -> bool {
 
 fn solve_at(challenge: &[u8; 32], effort: u32) -> Work {
     // HashX compiled to machine code, interpreted if the system refuses: the
-    // default of Tor's onion services (ADR 0018).
+    // default of Tor's onion services (ADR 0019).
     let builder = EquiXBuilder::new();
     let mut memory = SolverMemory::new();
     let mut nonce = 0u64;
@@ -230,7 +230,7 @@ fn verify_at(challenge: &[u8; 32], effort: u32, work: &Work) -> bool {
     let input = input(challenge, work.nonce, effort);
     // The effort test first: one SHA-256 before any HashX program is made.
     // Then HashX interpreted: no machine code made from a challenge string
-    // whose nonce the sender chose (ADR 0018).
+    // whose nonce the sender chose (ADR 0019).
     meets(&input, effort, &work.solution)
         && EquiXBuilder::new()
             .runtime(RuntimeOption::InterpretOnly)

@@ -50,7 +50,7 @@ Les décisions 1 à 6 sont celles du porteur (26/12/2026), reprises dans l'ADR 0
 9. **Plus de file d'attente des messages** vers un contact hors ligne (ADR 0016, section 1). Les suppressions pour tous et les invitations de salon restent en file : ce sont des actes, pas des messages, et sans elles un contact garderait un message supprimé.
 10. **`/mute` dans tous les salons** : `RoomOp::Mute { who, until }`, 12 h, owner et modérateurs, jamais contre le owner. Dans un salon privé, les messages d'un membre réduit au silence ne sont ni affichés ni relayés ; ses messages MLS le sont toujours.
 11. **Places d'appel d'une phrase** (reporté du plan 2) : un appelant qui n'envoie pas sa première trame dans les 15 s est coupé. Au troisième appelant coupé, la phrase est annulée et son auteur averti : « Someone else is using this passphrase. It was cancelled. » Quelqu'un qui a la phrase pouvait déjà la consommer : l'annuler ne lui donne rien de plus.
-12. **Preuve de travail Equi-X** (`equix`, du projet arti) : vérification en quelques microsecondes, ce qui compte pour des relais qui vérifient chaque message. Défi = SHA-256 (domaine, contenu signé) ; effort par sorte, calibré à la tâche 8 sur la machine du porteur pour tenir 0,2 s, 3 s et 1 min en moyenne. Si `cargo deny` ou `cargo audit` refusent `equix`, repli sur Argon2id (déjà là) à petite mémoire, noté dans l'ADR 0018.
+12. **Preuve de travail Equi-X** (`equix`, du projet arti) : vérification en quelques microsecondes, ce qui compte pour des relais qui vérifient chaque message. Défi = SHA-256 (domaine, contenu signé) ; effort par sorte, calibré à la tâche 8 sur la machine du porteur pour tenir 0,2 s, 3 s et 1 min en moyenne. Si `cargo deny` ou `cargo audit` refusent `equix`, repli sur Argon2id (déjà là) à petite mémoire, noté dans l'ADR 0019.
 13. **Preuve de travail du profil** : calculée sur la clé publique d'identité, à la création, rangée dans le profil. Un profil existant la calcule une fois, en tâche de fond, à sa prochaine ouverture ; tant qu'elle manque, il ne peut ni écrire dans un salon public, ni frapper, ni demander un contact. Chaque nœud la vérifie une fois par identité (cache en mémoire).
 14. **Liste** : deux objets signés.
     - `Listing` (signé par le owner, preuve de travail de 3 s) : identifiant, sorte, nom, sujet, owner, pseudo du owner, modérateurs, date de signature. Re-signé par le owner à chaque session et à chaque changement (sujet, modérateurs). Gardé 30 jours après sa date de signature. 3 entrées au plus par owner, 2 000 au plus par nœud.
@@ -109,7 +109,7 @@ Les décisions 1 à 6 sont celles du porteur (26/12/2026), reprises dans l'ADR 0
 | `crates/akiba-ui-generated/ui/lobby.slint` | Nouveau. Écran du lobby |
 | `crates/akiba-ui/src/{lobby,commands,conversations,room_panel}.rs` | Écran du lobby, nouvelles commandes, saisie grisée, menus |
 | `fuzz/fuzz_targets/{public_body,listing,request}.rs` | Nouvelles cibles |
-| `docs/decisions/0018-preuve-de-travail.md`, `0019-salons-publics-et-liste.md` | ADR des tâches 8 et 18 |
+| `docs/decisions/0019-preuve-de-travail.md`, `0020-salons-publics-et-liste.md` | ADR des tâches 8 et 18 |
 
 Nouveaux enregistrements scellés : preuve de travail du profil (tâche 8), salons publics suivis et leur suite d'opérations (tâche 12), messages permanents des salons publics dans `PermanentLog` comme les autres (tâche 13). Rien de la liste, des présences ni des demandes n'est écrit sur disque.
 
@@ -312,7 +312,7 @@ Nouveaux enregistrements scellés : preuve de travail du profil (tâche 8), salo
 **Revue sécurité.**
 
 **Fichiers :**
-- Créer : `crates/akiba-proto/src/pow.rs`, `docs/decisions/0018-preuve-de-travail.md`
+- Créer : `crates/akiba-proto/src/pow.rs`, `docs/decisions/0019-preuve-de-travail.md`
 - Modifier : `crates/akiba-proto/Cargo.toml`, `Cargo.toml`, `docs/dependances.md`, `crates/akiba-core/src/runtime/mod.rs` (preuve du profil), `crates/akiba-store` (enregistrement scellé)
 - Test : `crates/akiba-proto/src/pow.rs`, `crates/akiba-core/tests/profile.rs`
 
@@ -337,7 +337,7 @@ proptest! { fn verify_never_panics(bytes in any::<[u8; 24]>()) }
 ```
 
 - [ ] **Étape 2 : lancer** `cargo test -q --locked -p akiba-proto pow`. Attendu : échec de compilation.
-- [ ] **Étape 3 : implémenter.** Ajouter `equix` (version alignée sur arti), `cargo deny check`, `cargo audit`, ligne dans `docs/dependances.md` ; sinon repli (décision 12). Calibrer les trois efforts avec `pow_bench` (action du porteur sur sa machine la plus modeste, sinon le PC de développement) pour 0,2 s, 3 s et 1 min en moyenne. ADR 0018 : algorithme, seuil d'effort, mesures, ce qu'un GPU change.
+- [ ] **Étape 3 : implémenter.** Ajouter `equix` (version alignée sur arti), `cargo deny check`, `cargo audit`, ligne dans `docs/dependances.md` ; sinon repli (décision 12). Calibrer les trois efforts avec `pow_bench` (action du porteur sur sa machine la plus modeste, sinon le PC de développement) pour 0,2 s, 3 s et 1 min en moyenne. ADR 0019 : algorithme, seuil d'effort, mesures, ce qu'un GPU change.
 - [ ] **Étape 4 : vérifier** `akiba-proto` et `akiba-core`, clippy, fmt.
 - [ ] **Étape 5 : commit** `git commit -m "feat(proto): Equi-X proof of work, profile work"`
 
@@ -643,17 +643,19 @@ proptest! { fn sealed_request_decode_never_panics(bytes in vec(any::<u8>(), 0..2
 ```
 
 - [ ] **Étape 2 : lancer** `cargo test -q --locked -p akiba-core --test public_bench -- --nocapture`. Attendu : échec de compilation, puis des valeurs à comparer aux bornes.
-- [ ] **Étape 3 : implémenter.** Si une borne n'est pas tenue, changer un paramètre (décisions 14, 15, 19) et le dire dans l'ADR 0019, jamais la borne.
+- [ ] **Étape 3 : implémenter.** Si une borne n'est pas tenue, changer un paramètre (décisions 14, 15, 19) et le dire dans l'ADR 0020, jamais la borne.
 - [ ] **Étape 4 : vérifier** ; durée du banc sous 60 s en debug sur la CI, sinon `#[ignore]` pour 2 000 et une étape `--ignored --release` dans `ci.yml`.
 - [ ] **Étape 5 : commit** `git commit -m "test(core): bench of public rooms and the directory at 2000 nodes"`
 
 ### Task 18: Documents, revues, PR B
 
+Écart : les numéros d'ADR de cette partie ont glissé d'un cran (preuve de travail : 0019 ; salons publics et liste : 0020), 0018 ayant été pris par la version en ligne de commande (branche `ui-logo`).
+
 **Fichiers :**
-- Créer : `docs/decisions/0019-salons-publics-et-liste.md`
+- Créer : `docs/decisions/0020-salons-publics-et-liste.md`
 - Modifier : `docs/{securite,plan-realisation}.md`, feuille de route, ADR 0010 et 0011 (renvois), `CLAUDE.md` (« État », « Code » : `directory.rs`, `public_room.rs`, `spam.rs`)
 
-- [ ] **Étape 1 : ADR 0019** : décisions 14 à 20, formats, limites, mesures du banc, limites acceptées (silence automatique non identique partout ; un modérateur se voit en ligne ; un usurpateur de pseudo se distingue par l'empreinte seulement).
+- [ ] **Étape 1 : ADR 0020** : décisions 14 à 20, formats, limites, mesures du banc, limites acceptées (silence automatique non identique partout ; un modérateur se voit en ligne ; un usurpateur de pseudo se distingue par l'empreinte seulement).
 - [ ] **Étape 2 : sécurité** : sections « Salons publics et lobby » réécrites d'après l'ADR 0017, service public, liaisons anonymes de la liste, preuve de travail.
 - [ ] **Étape 3 : plan de réalisation et feuille de route** à jour.
 - [ ] **Étape 4 : vérifier** le workspace entier, clippy, fmt, `cargo deny check`, `cargo audit`, chaque cible de fuzzing 5 min ; nettoyer `target`.

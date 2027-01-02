@@ -1,6 +1,6 @@
 # Sécurité d'Akiba - modèle de menaces et mesures
 
-Date : 18/12/2026, mise à jour le 23/12/2026 à la fin du plan 2, le 24/12/2026 à la fin du plan 3 et le 26/12/2026 à la partie A du plan 5 (version 4, alignée sur la [conception validée](superpowers/specs/2026-12-18-akiba-conception.md)). Complète la section 4 de [cadrage.md](cadrage.md).
+Date : 18/12/2026, mise à jour le 23/12/2026 à la fin du plan 2, le 24/12/2026 à la fin du plan 3 le 26/12/2026 à la partie A du plan 5 et le 02/01/2027 à la partie B (version 4, alignée sur la [conception validée](superpowers/specs/2026-12-18-akiba-conception.md)). Complète la section 4 de [cadrage.md](cadrage.md).
 
 ## Actifs à protéger
 
@@ -9,9 +9,9 @@ Date : 18/12/2026, mise à jour le 23/12/2026 à la fin du plan 2, le 24/12/2026
 3. **Adresse IP** et localisation des membres.
 4. **Phrases code** (contact et salon) pendant leur validité.
 5. **Profil local** : clés d'identité, contacts, état des groupes, messages permanents.
-6. **Clés** : secrets MLS, clés des services onion, clé du owner du lobby (gardée hors ligne par le créateur du projet).
+6. **Clés** : secrets MLS, clés des services onion (plus de clé du owner du lobby depuis l'ADR 0017).
 
-Le lobby et les salons publics ne sont pas des actifs confidentiels : tout ce qui y est écrit est public. Seule leur intégrité compte (messages signés).
+La liste des salons (le lobby) et les salons publics ne sont pas des actifs confidentiels : tout ce qui y est écrit est public. Seule leur intégrité compte (messages signés).
 
 ## Attaquants et réponses
 
@@ -20,21 +20,20 @@ Le lobby et les salons publics ne sont pas des actifs confidentiels : tout ce qu
 | Observateur réseau (FAI, État) | Voir le trafic de la machine | Tout passe par Tor. Ponts si Tor est bloqué | Le fait d'utiliser Tor (atténué par les ponts). Avec Snowflake ou WebTunnel, du trafic vers le pont sort hors de Tor, par conception |
 | « Enregistrer maintenant, déchiffrer plus tard » (futur ordinateur quantique) | Stocker le trafic chiffré pour le casser dans des années | MLS et HPKE hybrides X25519 + ML-KEM-768 | Circuits Tor classiques : on pourrait plus tard retrouver qui parlait à quelle adresse onion, mais pas le contenu des salons privés |
 | Relais Tor malveillants | Observer ou modifier le trafic qui passe par eux | Connexions onion chiffrées de bout en bout, plus MLS. Vanguards contre la découverte des gardes | Corrélation temporelle (limite de Tor) |
-| Inconnu dans le lobby ou un salon public | Spam, harcèlement, demandes de contact en masse, suivi des heures de présence | Preuve de travail, texte seul de 300 caractères, quatre paliers (mode lent, avertissement, silence de 12 h, ban décidé par un humain, ADR 0016), bannissements appliqués par les relais, `/ignore` qui ne relaie plus, consentement obligatoire pour devenir contact. Adresse publique renouvelée à chaque session | Pseudo et heures de présence visibles par les présents (compromis assumé) |
+| Inconnu, par la liste ou un salon public | Spam, harcèlement, fausses entrées, demandes d'entrée en masse, suivi des heures de présence | Preuve de travail, texte seul de 300 caractères, paliers contre le spam (mode lent, silence de 12 h, ban décidé par un humain), bannissements appliqués par les relais, `/ignore` qui ne relaie plus, entrées signées et bornées, consentement obligatoire pour devenir contact. Adresse publique renouvelée à chaque session | Pseudo et heures de présence visibles par les présents (compromis assumé). Des identités multiples peuvent remplir les files de demandes |
 | Usurpateur de pseudo | Se faire passer pour quelqu'un | Empreinte courte de la clé, nom local pour les contacts, empreinte affichée en cas de doublon ou de pseudo qui ressemble à un autre (même squelette UTS 39, `сор` cyrillique et `cop`), pseudos refusés s'ils contiennent un caractère invisible ou déconseillé ou s'ils mêlent des alphabets, rôles liés à la clé | Une personne qui ne regarde pas l'empreinte |
 | Personne ayant intercepté une phrase code | Devenir contact, ou entrer dans un salon à la place de la personne prévue | Usage unique, expiration, annulation, code de vérification de 8 chiffres comparé par un autre canal, confirmation par les deux personnes | La personne légitime doit signaler si elle n'a pas pu entrer |
 | Membre malveillant d'un salon | Copier, faire des captures, inonder le salon, garder les éphémères avec un client modifié, falsifier l'historique qu'il retransmet, suivre la présence des autres, faire revenir les autres par commit externe | Limites de débit sur chaque liaison, exclusion et bannissement MLS, signature interne de l'auteur sur chaque message, chaque changement rejoué selon les règles | **Limites assumées** : on ne peut pas empêcher un membre de garder ce qu'il a lu ; il voit le pseudo, la présence et l'adresse du service du salon de chacun ; il peut provoquer des retours en série (voir « Vie d'un salon privé ») |
 | Modérateur malveillant | Exclure ou bannir à tort | Le owner retire le modérateur et peut débannir. Personne ne peut exclure le owner | Les dégâts commis avant que le owner réagisse |
-| Vol de la clé du owner du lobby | Nommer de faux modérateurs du lobby, annoncer une fausse mise à jour | Clé gardée hors ligne. Empreintes SHA-256 des binaires publiées par un autre canal et à comparer | Les utilisateurs qui installent sans comparer l'empreinte |
 | Vol ou saisie de l'ordinateur | Analyser le disque | Éphémère jamais sur disque. Tout le reste chiffré avec la clé dérivée du mot de passe (Argon2id), clés d'enregistrement opaques | Un mot de passe faible. La taille de la base. Les gardes Tor et les ponts utilisés, qu'arti écrit en clair. Le swap, l'hibernation et les vidages mémoire (le mot de passe tapé y passe : Slint n'efface pas le texte de ses champs) : recommander le chiffrement du disque |
 | Logiciel malveillant sur le poste | Tout lire en direct | Hors périmètre | Tout |
 | Adversaire global (voit une grande partie d'Internet) | Corréler les horaires d'entrée et de sortie de Tor | Hors périmètre | Limite connue de Tor |
 
 ## Surfaces d'attaque
 
-1. **Parseurs réseau** (enveloppes du mesh, messages MLS, demandes de contact, annonces de salon) : format binaire strict, tailles bornées, fuzzing.
-2. **Lobby et salons publics** : ouverts à tous, donc cibles de spam et de déni de service. Preuve de travail, limites de débit, bannissements vérifiés avant tout relais.
-3. **Nœuds d'amorçage** : connus de tous. S'ils tombent ou sont inondés, les nouveaux venus ne trouvent plus le lobby. Saisie manuelle d'un pair en secours.
+1. **Parseurs réseau** (enveloppes du mesh, messages MLS, demandes d'entrée et de contact, entrées et présences de la liste) : format binaire strict, tailles bornées, fuzzing.
+2. **Liste des salons et salons publics** : ouverts à tous, donc cibles de spam et de déni de service. Preuve de travail, limites de débit, bannissements vérifiés avant tout relais.
+3. **Premier accès à la liste** : par un contact déjà ajouté ou une adresse collée (il n'y a plus de nœud d'amorçage, ADR 0017). Une adresse collée malveillante peut montrer une liste tronquée, mais pas fabriquer d'entrées au nom d'autrui ; chaque source ne donne que 2 des 6 voisins.
 4. **Décodeurs d'images** : décodage en Rust (sûr en mémoire), limites d'octets et de pixels.
 5. **Base locale chiffrée** : force du mot de passe, paramètres d'Argon2id, montage de chiffrement par enregistrement (ADR 0009).
 6. **Pile Tor** (arti, et lyrebird si les ponts sont actifs) : mises à jour suivies de près.
@@ -58,11 +57,11 @@ L'interface native (Slint, ADR 0007) supprime la surface « webview » de la ver
 
 ### Services onion (ADR 0011)
 
-- **Public**, renouvelé à chaque session : lobby, salons publics, demandes de contact.
+- **Public**, renouvelé à chaque session : liste des salons, salons publics, demandes d'entrée et de contact.
 - **Privé des contacts**, durable, avec « restricted discovery » : seuls les contacts peuvent le joindre. Un contact supprimé peut encore l'atteindre pendant quelques minutes (la nouvelle liste est publiée à nouveau pour ne pas être perdue par arti), ou plus s'il a gardé l'ancien descripteur : la session le refuse après l'avoir authentifié (ADR 0002).
 - **Un privé par salon** (plan 3), avec ses propres clés tirées au hasard : seuls les co-membres peuvent le joindre, et pendant 7 jours les personnes sorties du salon, pour l'apprendre. Quitter le salon éteint son adresse. Deux salons n'ont ni adresse ni clé communes, et aucun n'a celles des contacts : rien ne relie une personne d'un salon à l'autre par le réseau. 20 salons au plus.
 - **Temporaire**, une heure au plus, le temps d'une phrase.
-- Vanguards « lite » pour les utilisateurs, « full » pour les nœuds d'amorçage.
+- Vanguards « lite » pour les utilisateurs.
 - **Premier lancement** : avant toute connexion, l'application demande comment joindre Tor, directement ou par un pont, et garde la réponse, chiffrée, dans le profil. Rien ne part sur le réseau avant cette réponse. Un profil créé avant cette question la reçoit une fois. Une réponse illisible n'est jamais prise pour « direct ».
 
 ### Devenir contact
@@ -88,7 +87,7 @@ L'interface native (Slint, ADR 0007) supprime la surface « webview » de la ver
 
 ### Entrer dans un salon privé
 
-- Un salon privé n'est jamais annoncé, listé ni relayé hors de ses membres. Son sujet de gossip est un identifiant opaque.
+- Un salon privé invisible n'est jamais annoncé, listé ni relayé hors de ses membres. Un salon privé visible est listé par son owner, avec son nom, son sujet et ses responsables, jamais ses membres. Dans les deux cas, le sujet de gossip est un identifiant opaque, qui ne passe par aucune liaison publique.
 - **`/invite pseudo`** : le owner ou un modérateur invite un de ses contacts par leur conversation privée. Le contact accepte, puis est ajouté au groupe MLS.
 - **`/invite` seul** : phrase de salon au porteur, avec les mêmes protections qu'une phrase de contact, avec la confirmation des deux personnes après comparaison du code de vérification (plan 3). La personne entrée devient son contact.
 - **Places d'appel d'une phrase** (plan 5, contact et salon) : une phrase a 4 places. Un appelant sans première trame valide dans les 15 s est coupé. Places pleines, un nouvel appelant évince le plus ancien appelant muet. Raccrocher sans rien dire, envoyer autre chose ou être évincé compte comme une coupure. Au troisième appelant coupé, la phrase est annulée et son auteur averti : « Someone else is using this passphrase. It was cancelled. » Une phrase déjà engagée dans un échange n'est jamais annulée ensuite.
@@ -170,12 +169,26 @@ L'interface native (Slint, ADR 0007) supprime la surface « webview » de la ver
 
 ### Salons publics et lobby
 
-- Pas de chiffrement de bout en bout : n'importe qui peut entrer. Messages et opérations (sujet, rôles, bannissements) signés en Ed25519.
-- Lobby : owner = clé dédiée gardée hors ligne, clé publique intégrée à l'app. En éphémère uniquement (8 h), toujours ouvert.
-- Texte seul, 300 caractères par message, pas de fichier ni d'image (ADR 0016).
-- Un salon public n'est ouvert que si son owner ou un modérateur est en ligne (présence signée, ADR 0016).
-- Contre le spam, quatre paliers : mode lent, avertissement, silence de 12 h (automatique chez chaque nœud, ou `/mute` signé), ban à vie toujours décidé par un humain. Le silence automatique n'est pas identique partout : limite assumée.
-- Chaque relais vérifie signature, preuve de travail, limite de débit et liste des bannis avant de transmettre.
+Depuis l'[ADR 0017](decisions/0017-lobby-liste-des-salons.md), le lobby n'est plus une discussion : c'est l'écran de la liste des salons, sans clé ni modérateurs, portée par chaque Akiba lancé. Formats et bornes : [ADR 0020](decisions/0020-salons-publics-et-liste.md), preuve de travail : [ADR 0019](decisions/0019-preuve-de-travail.md).
+
+- **Pas de chiffrement de bout en bout** : n'importe qui peut entrer dans un salon public. Ses messages et ses opérations (sujet, rôles, bannissements, silences) sont signés en Ed25519. Les liaisons ne sont chiffrées que par Tor.
+- **Service public** : renouvelé à chaque session, ouvert sans autorisation. Il porte la liste, les salons publics et les demandes d'entrée. Les liaisons de la liste et des demandes ne nomment personne ; celles d'un salon public prouvent l'identité des deux côtés, liée à l'adresse appelée, et un salon où l'on n'est pas ne répond rien.
+- **Liste** : chaque entrée est signée par son owner, avec une preuve de travail de 3 s ; les présences (adresse de session, clé de contact) par le owner ou un modérateur qu'elle nomme. Fausse signature ou fausse preuve : la liaison est coupée. 30 jours, 3 entrées par owner, 2 000 en tout, une présence relayée par 30 s au plus, « offline » après 3 min. Tout reste en mémoire.
+- **Preuve de travail** : 0,2 s par message public, 3 s par entrée et par demande, 1 min par identité (une fois). Vérifiée avant tout relais, sans code machine fait d'une graine choisie par l'expéditeur.
+- **Avant de relayer** : signature, preuve de travail, limite de débit et liste des bannis.
+- **Messages d'un salon public** : texte seul, 300 caractères, ni fichier ni image au plan 5. Le salon n'est ouvert que si son owner ou un modérateur est en ligne (présence signée).
+- **Contre le spam** : mode lent (5 messages par 10 s, un même texte refusé pendant 1 min), silence de 12 h chez chaque nœud au second dépassement en une heure, `/mute` signé du owner ou d'un modérateur, ban toujours décidé par un humain. L'app de l'auteur retient ce qui dépasserait et l'avertit.
+- **Salon privé visible** : son identifiant de liste n'a aucun lien avec son groupe MLS. On y demande l'entrée par `/knock` : la demande est scellée (X25519 + ML-KEM) pour un responsable en ligne, avec preuve de travail ; un refus ne dit rien ; elle expire en 1 h. Entrer ne fait pas devenir contact.
+- **Ce que voient les autres** : l'entrée montre le nom, le sujet, le owner et les modérateurs, et la présence leurs heures en ligne ; dans un salon public, chaque participant montre son pseudo, son adresse de session et sa présence.
+- **Limites assumées** :
+  - le silence automatique n'est pas identique partout : il dépend de ce que chaque nœud a reçu ;
+  - un usurpateur de pseudo se distingue par l'empreinte seulement ;
+  - des identités multiples peuvent remplir les 50 demandes d'un salon ou les 200 d'un nœud, ou les 64 places de liaisons publiques ;
+  - `state.owner` n'est pas prouvé à un nouveau venu : un modérateur au client modifié qui garde un ancien KeyPackage du owner pourrait fabriquer un autre salon au nom de ce owner ;
+  - un auteur qui signe deux opérations à la même place est départagé par l'empreinte, et un ancien owner peut défaire son propre `/owner` ou son abandon ;
+  - un modérateur retiré reste nommé dans l'entrée jusqu'à sa republication, et un salon retiré de la liste y reste chez les autres jusqu'à 30 jours, « offline » ;
+  - les services public et privés d'un client montent et tombent ensemble : un contact pourrait rapprocher les deux adresses par leurs heures ;
+  - la liste des autres limites est dans l'ADR 0020.
 
 ### Messages éphémères et permanents
 
@@ -207,7 +220,7 @@ L'interface native (Slint, ADR 0007) supprime la surface « webview » de la ver
 ### Médias
 
 - **Envoi** : l'image est décodée puis ré-encodée, ce qui supprime les données EXIF, XMP, IPTC, les profils ICC, les vignettes et le GPS. Elle reçoit un nom aléatoire.
-- **Diffusion** : l'image est annoncée dans le salon, puis chacun la télécharge à la demande (ADR 0006). Chiffrée, et seulement dans les salons privés et les conversations privées : le lobby et les salons publics n'acceptent que du texte (ADR 0016).
+- **Diffusion** : l'image est annoncée dans le salon, puis chacun la télécharge à la demande (ADR 0006). Chiffrée, et seulement dans les salons privés et les conversations privées : les salons publics n'acceptent que du texte (ADR 0016 ; les images y sont prévues au plan 6, ADR 0017).
 - **Réception** : nouveau décodage en Rust, avec limites d'octets et de pixels.
 - **Limites assumées**, à afficher à l'utilisateur : le contenu de l'image elle-même (visages, lieux, reflets, écrans visibles) et l'empreinte du capteur de l'appareil restent.
 - **MVP** : JPEG, PNG et WebP uniquement. Les autres types sont refusés.
@@ -232,7 +245,7 @@ L'interface native (Slint, ADR 0007) supprime la surface « webview » de la ver
 ### Diffusion (ADR 0012)
 
 - Binaires transmis à la main au porteur et à ses proches, sans signature payante.
-- Annonce de nouvelle version signée par la clé du owner du lobby, avec l'empreinte SHA-256 de chaque binaire. Pas de mise à jour automatique.
+- Empreintes SHA-256 des binaires transmises à la main (plus d'annonce de version signée, ADR 0017). Pas de mise à jour automatique.
 
 ## Hors périmètre
 
