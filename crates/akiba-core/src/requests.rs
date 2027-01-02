@@ -263,6 +263,15 @@ pub fn may_knock<'a>(waiting: impl IntoIterator<Item = &'a ListingId>, room: &Li
     all < MAX_KNOCKS && here < MAX_KNOCKS_PER_ROOM
 }
 
+/// Whether a room joined on a knock is the room knocked at: listed under
+/// `listing`, and owned by `owner`, the listing's owner when the knock was
+/// made, as the room's own state records it. Otherwise a moderator named in
+/// the listing could bring the knocker into a room of its own, listed under
+/// the same identifier.
+pub fn is_room_knocked_at(state: &RoomState, listing: &ListingId, owner: &PublicIdentity) -> bool {
+    state.settings.listed == Some(*listing) && state.owner == Some(*owner)
+}
+
 /// Who the listing of a listed room names besides its lister, `lister`: those
 /// whose beacons keep it open, the owner of its state if it is someone else,
 /// then its moderators. Never its members, nor how many they are.

@@ -12,7 +12,7 @@ use akiba_core::events::{
 use akiba_core::public_room::ProfileWorks;
 use akiba_core::requests::{
     MAX_KNOCKS_PER_ROOM, MAX_PENDING_PER_ROOM, Offer, REQUEST_TTL, Requests, check_knock,
-    read_knock,
+    is_room_knocked_at, read_knock,
 };
 use akiba_core::rooms::RoomKind;
 use akiba_core::runtime::{Runtime, RuntimeHandle};
@@ -25,7 +25,7 @@ use akiba_proto::pow::{self, ProfileWork, Work};
 use akiba_proto::presence::PRESENCE_TIMEOUT;
 use akiba_proto::public::{OnionKey, SealedRequest, XWING_PUBLIC_LEN, XWingPublic};
 use akiba_proto::request::{Knock, SignedKnock};
-use akiba_proto::room::{Role, RoomName, RoomOp, Topic};
+use akiba_proto::room::{Role, RoomName, RoomOp, RoomState, Topic};
 use akiba_store::kdf::KdfParams;
 use akiba_store::profile::Profile;
 use akiba_store::record::Table;
@@ -209,6 +209,29 @@ fn at_most_50_pending_knocks_per_room() {
     let later = Timestamp(T.0 + ms(REQUEST_TTL));
     assert!(requests.expire(later));
     assert!(requests.is_empty());
+}
+
+#[test]
+fn a_knocker_enters_only_a_room_of_the_listings_owner() {
+    let (kenji, mika) = (Identity::generate().public(), Identity::generate().public());
+    // kenji's room A, listed as ROOM; mika moderates it.
+    let mut a = RoomState::create(tea(), kenji, T);
+    a.settings.listed = Some(ROOM);
+    a.moderators.push(mika);
+    assert!(is_room_knocked_at(&a, &ROOM, &kenji));
+    // mika's own room B, under the listing of A: refused.
+    let mut b = RoomState::create(tea(), mika, T);
+    b.settings.listed = Some(ROOM);
+    b.moderators.push(kenji);
+    assert!(!is_room_knocked_at(&b, &ROOM, &kenji));
+    // Neither A under another listing, nor A unlisted, nor A without owner.
+    assert!(!is_room_knocked_at(&a, &ListingId([8; 32]), &kenji));
+    let mut unlisted = a.clone();
+    unlisted.settings.listed = None;
+    assert!(!is_room_knocked_at(&unlisted, &ROOM, &kenji));
+    let mut ownerless = a.clone();
+    ownerless.owner = None;
+    assert!(!is_room_knocked_at(&ownerless, &ROOM, &kenji));
 }
 
 proptest! {

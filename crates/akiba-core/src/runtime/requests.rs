@@ -83,6 +83,8 @@ struct OwnKnock {
     number: u64,
     listing: ListingId,
     name: RoomName,
+    /// The listing's owner: the only owner of a room entered on this knock.
+    owner: PublicIdentity,
     sent_at: Timestamp,
     until: Timestamp,
     /// What the admission is sealed to: wiped on drop.
@@ -275,6 +277,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
             number,
             listing: id,
             name: entry.listing.name,
+            owner: entry.listing.owner,
             sent_at: wall,
             until: pure::expiry(wall, wall),
             reply,
@@ -437,8 +440,11 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         let info = JoinInfo::decode(bytes).map_err(|_| UserError::Internal)?;
         let identity = &self.local.profile.identity;
         let group = own.join.finish(identity, &info.welcome, inviter)?;
-        if group.state().settings.listed != Some(own.listing) {
-            return Err(UserError::Internal);
+        // Another room under this listing, or one not of its owner: refused
+        // without a word, nothing sent, the join dropped.
+        if !pure::is_room_knocked_at(group.state(), &own.listing, &own.owner) {
+            debug!("admission not into the room knocked at");
+            return Ok(());
         }
         let chain = Chain::from_join(group.room(), info.certs, info.authorities)
             .map_err(|_| UserError::Internal)?;
