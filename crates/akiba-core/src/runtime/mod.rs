@@ -857,8 +857,8 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
             } => self.create_room(name, Some(*crate::random::<32>()))?,
             Command::CreateRoom { name, .. } => self.create_room(name, None)?,
             Command::Knock { name, owner } => self.knock(name, owner)?,
-            Command::Admit(who) => self.admit(who)?,
-            Command::Deny(who) => self.deny(who)?,
+            Command::Admit { room, who } => self.admit(room, who)?,
+            Command::Deny { room, who } => self.deny(room, who)?,
             Command::Join { name, owner } => self.join_public(name, owner)?,
             Command::Invite { room, who } => self.invite(room, who)?,
             Command::AnswerInvite { id, accept } => self.answer_invite(id, accept)?,
@@ -867,6 +867,9 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
                 // A listed room goes under a fresh identifier of its owner.
                 None if matches!(op, akiba_proto::room::RoomOp::Listed(Some(_))) => {
                     self.list_private(room)?
+                }
+                None if matches!(op, akiba_proto::room::RoomOp::Listed(None)) => {
+                    self.unlist_private(room)?
                 }
                 None => self.change_room(room, op)?,
             },

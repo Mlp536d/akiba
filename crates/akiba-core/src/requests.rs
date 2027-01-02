@@ -2,9 +2,12 @@
 //!
 //! - At the owner or a moderator: [`read_knock`] opens and checks what came
 //!   (seal, form, signature, both works, date) before anything is kept, then
-//!   [`Requests`] keeps one request per person, 50 per room and
-//!   [`MAX_PENDING`] in all, each for an hour at most. A refusal drops the
-//!   request: nothing goes back.
+//!   [`Requests`] keeps one request per person and room, the most recent,
+//!   50 per room and [`MAX_PENDING`] in all, each for an hour at most. It
+//!   also counts the knocks of each person at each room over that hour,
+//!   refusals included, and drops any past [`MAX_KNOCKS_PER_ROOM`]: the cap
+//!   holds whatever the knocker's app does. A refusal drops the request:
+//!   nothing goes back.
 //! - At the knocker: [`may_knock`] holds it to [`MAX_KNOCKS_PER_ROOM`] per room
 //!   and [`MAX_KNOCKS`] in all; an [`Assembly`] puts the admission back
 //!   together from its pieces.
@@ -33,8 +36,12 @@ pub const REQUEST_TTL: Duration = Duration::from_secs(60 * 60);
 pub const MAX_PENDING_PER_ROOM: usize = 50;
 /// Requests waiting in all at an owner or a moderator.
 pub const MAX_PENDING: usize = 200;
-/// Own knocks waiting per room.
+/// Own knocks waiting per room, and knocks taken from one person at one
+/// room within [`REQUEST_TTL`] at an owner or a moderator.
 pub const MAX_KNOCKS_PER_ROOM: usize = 3;
+/// (person, room) pairs whose knocks are counted at once: past it, the one
+/// seen least recently is forgotten.
+pub const MAX_TALLIED: usize = 1024;
 /// Own knocks waiting in all: each one is a reply key every request body
 /// received may be tried against.
 pub const MAX_KNOCKS: usize = 8;
@@ -81,8 +88,17 @@ pub fn check_knock(bytes: &[u8], works: &mut ProfileWorks, now: Timestamp) -> Op
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Offer {
     New,
-    /// The same person's earlier request is gone: one per person is shown.
+    /// The same person's earlier request for this room is gone: one per
+    /// person and room is shown.
     Replaced,
+    /// The same person's request for this room is as recent or more: this
+    /// one came late.
+    Stale,
+    /// This very knock came already, kept or refused since.
+    Seen,
+    /// [`MAX_KNOCKS_PER_ROOM`] knocks of this person at this room came within
+    /// the hour already.
+    TooMany,
     /// 50 requests wait for this room already.
     RoomFull,
     /// [`MAX_PENDING`] requests wait already.
@@ -103,12 +119,22 @@ impl fmt::Debug for Pending {
     }
 }
 
+/// The knocks taken from one person at one room: their signed times, each
+/// until its knock cannot be read any more.
+struct Tally {
+    who: PublicIdentity,
+    room: ListingId,
+    knocks: Vec<(Timestamp, Timestamp)>,
+}
+
 /// The requests waiting at an owner or a moderator, in memory only. One per
-/// person, whatever the room: the newest replaces the older, so that
-/// `/admit` and `/deny` name a person alone.
+/// person and room: the most recent by its signed time replaces the older.
+/// What came from whom is counted apart, refusals included.
 #[derive(Default)]
 pub struct Requests {
     pending: Vec<Pending>,
+    /// Least recently seen first.
+    tallies: Vec<Tally>,
 }
 
 impl fmt::Debug for Requests {
@@ -130,11 +156,18 @@ impl Requests {
         if until.0 <= now.0 {
             return Offer::Expired;
         }
+        if let Some(refused) = self.count(&knock, now) {
+            return refused;
+        }
+        let same = |p: &Pending| p.knock.room == knock.room && p.knock.from == knock.from;
         let in_room = |p: &&Pending| p.knock.room == knock.room && p.knock.from != knock.from;
         if self.pending.iter().filter(in_room).count() >= MAX_PENDING_PER_ROOM {
             return Offer::RoomFull;
         }
-        if let Some(p) = self.pending.iter_mut().find(|p| p.knock.from == knock.from) {
+        if let Some(p) = self.pending.iter_mut().find(|p| same(p)) {
+            if p.knock.at.0 >= knock.at.0 {
+                return Offer::Stale;
+            }
             *p = Pending { knock, until };
             return Offer::Replaced;
         }
@@ -145,14 +178,53 @@ impl Requests {
         Offer::New
     }
 
-    /// The request of `who`, taken out: admitted or denied.
-    pub fn take(&mut self, who: &PublicIdentity) -> Option<Knock> {
-        let at = self.pending.iter().position(|p| p.knock.from == *who)?;
+    /// Counts `knock` against the knocks of its author at its room: `None`
+    /// if it stays within [`MAX_KNOCKS_PER_ROOM`] and is new, the refusal
+    /// otherwise. A knock is counted until it cannot be read any more, so
+    /// that the same one coming again is known.
+    fn count(&mut self, knock: &Knock, now: Timestamp) -> Option<Offer> {
+        let at = self
+            .tallies
+            .iter()
+            .position(|t| t.who == knock.from && t.room == knock.room);
+        let mut tally = match at {
+            Some(at) => self.tallies.remove(at),
+            None => Tally {
+                who: knock.from,
+                room: knock.room,
+                knocks: Vec::new(),
+            },
+        };
+        let refused = if tally.knocks.iter().any(|(at, _)| *at == knock.at) {
+            Some(Offer::Seen)
+        } else if tally.knocks.len() >= MAX_KNOCKS_PER_ROOM {
+            Some(Offer::TooMany)
+        } else {
+            let readable = Timestamp(knock.at.0.max(now.0).saturating_add(millis(REQUEST_TTL)));
+            tally.knocks.push((knock.at, readable));
+            None
+        };
+        if self.tallies.len() >= MAX_TALLIED {
+            self.tallies.remove(0);
+        }
+        self.tallies.push(tally);
+        refused
+    }
+
+    /// The request of `who` for `room`, taken out: admitted or denied. It
+    /// stays counted.
+    pub fn take(&mut self, room: &ListingId, who: &PublicIdentity) -> Option<Knock> {
+        let at =
+            (self.pending.iter()).position(|p| p.knock.from == *who && p.knock.room == *room)?;
         Some(self.pending.remove(at).knock)
     }
 
-    /// Drops what is over; `true` if anything was.
+    /// Drops what is over, requests and counts; `true` if a request was.
     pub fn expire(&mut self, now: Timestamp) -> bool {
+        for tally in &mut self.tallies {
+            tally.knocks.retain(|(_, readable)| readable.0 > now.0);
+        }
+        self.tallies.retain(|t| !t.knocks.is_empty());
         let before = self.pending.len();
         self.pending.retain(|p| p.until.0 > now.0);
         self.pending.len() != before

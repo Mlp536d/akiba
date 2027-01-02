@@ -11,7 +11,8 @@ use akiba_core::events::{
 };
 use akiba_core::public_room::ProfileWorks;
 use akiba_core::requests::{
-    MAX_PENDING_PER_ROOM, Offer, REQUEST_TTL, Requests, check_knock, read_knock,
+    MAX_KNOCKS_PER_ROOM, MAX_PENDING_PER_ROOM, Offer, REQUEST_TTL, Requests, check_knock,
+    read_knock,
 };
 use akiba_core::rooms::RoomKind;
 use akiba_core::runtime::{Runtime, RuntimeHandle};
@@ -24,9 +25,10 @@ use akiba_proto::pow::{self, ProfileWork, Work};
 use akiba_proto::presence::PRESENCE_TIMEOUT;
 use akiba_proto::public::{OnionKey, SealedRequest, XWING_PUBLIC_LEN, XWingPublic};
 use akiba_proto::request::{Knock, SignedKnock};
-use akiba_proto::room::{Role, RoomName, RoomOp};
+use akiba_proto::room::{Role, RoomName, RoomOp, Topic};
 use akiba_store::kdf::KdfParams;
 use akiba_store::profile::Profile;
+use akiba_store::record::Table;
 use akiba_tor::OnionAddress;
 use akiba_tor::mem::{MemNetwork, MemTransport};
 use proptest::collection::vec;
@@ -112,27 +114,82 @@ fn a_knock_sealed_for_another_key_is_dropped() {
     assert!(read_knock(&key, &sealed, &mut works, T).is_none());
 }
 
+fn ms(d: Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap()
+}
+
 #[test]
-fn knocking_again_shows_one_request() {
+fn one_request_per_person_and_room() {
     let sam = Identity::generate();
     let mut requests = Requests::new();
+    let later = Timestamp(T.0 + 2000);
     assert_eq!(requests.offer(knock_by(&sam, ROOM, T), T), Offer::New);
-    for i in 1..10 {
-        let at = Timestamp(T.0 + i * 1000);
-        assert_eq!(
-            requests.offer(knock_by(&sam, ROOM, at), at),
-            Offer::Replaced
-        );
-    }
-    // At another room of the same staff, still one.
-    let other = ListingId([8; 32]);
-    assert_eq!(requests.offer(knock_by(&sam, other, T), T), Offer::Replaced);
+    assert_eq!(
+        requests.offer(knock_by(&sam, ROOM, later), later),
+        Offer::Replaced
+    );
+    // An older knock come late replaces nothing, nor does the same one.
+    let older = Timestamp(T.0 + 1000);
+    assert_eq!(
+        requests.offer(knock_by(&sam, ROOM, older), later),
+        Offer::Stale
+    );
+    assert_eq!(
+        requests.offer(knock_by(&sam, ROOM, later), later),
+        Offer::Seen
+    );
     assert_eq!(requests.len(), 1);
+    assert_eq!(requests.iter().next().unwrap().knock.at, later);
+    // At another room of the same staff, a request of its own.
+    let other = ListingId([8; 32]);
+    assert_eq!(requests.offer(knock_by(&sam, other, T), later), Offer::New);
+    assert_eq!(requests.len(), 2);
+    // Each taken once, at its room.
+    assert!(requests.take(&ROOM, &sam.public()).is_some());
+    assert!(requests.take(&ROOM, &sam.public()).is_none());
     assert_eq!(requests.iter().next().unwrap().knock.room, other);
-    // Taken once.
-    assert!(requests.take(&sam.public()).is_some());
-    assert!(requests.take(&sam.public()).is_none());
+    assert!(requests.take(&other, &sam.public()).is_some());
     assert!(requests.is_empty());
+}
+
+#[test]
+fn past_three_knocks_in_an_hour_at_a_room_the_next_are_dropped() {
+    let sam = Identity::generate();
+    let mut requests = Requests::new();
+    let minute = |i: u64| Timestamp(T.0 + i * 60_000);
+    let cap = u64::try_from(MAX_KNOCKS_PER_ROOM).unwrap();
+    // Knock, denied, knock again: refusals count.
+    for i in 0..cap {
+        let knock = knock_by(&sam, ROOM, minute(i));
+        assert_eq!(requests.offer(knock, minute(i)), Offer::New);
+        assert!(requests.take(&ROOM, &sam.public()).is_some(), "denied");
+    }
+    for i in cap..cap + 5 {
+        let knock = knock_by(&sam, ROOM, minute(i));
+        assert_eq!(requests.offer(knock, minute(i)), Offer::TooMany);
+    }
+    assert!(requests.is_empty());
+    // A denied knock sent again is known.
+    let again = knock_by(&sam, ROOM, minute(0));
+    assert_eq!(requests.offer(again, minute(cap + 5)), Offer::Seen);
+    // Another room still takes sam, and another knocker this room.
+    let other = ListingId([8; 32]);
+    let there = knock_by(&sam, other, minute(cap));
+    assert_eq!(requests.offer(there, minute(cap)), Offer::New);
+    let yuki = Identity::generate();
+    let hers = knock_by(&yuki, ROOM, minute(cap));
+    assert_eq!(requests.offer(hers, minute(cap)), Offer::New);
+    // An hour after the first knock, it no longer counts: one more is taken,
+    // not two, and the first cannot come back.
+    let hour = Timestamp(minute(0).0 + ms(REQUEST_TTL));
+    let first = knock_by(&sam, ROOM, minute(0));
+    assert_eq!(requests.offer(first, hour), Offer::Expired);
+    assert_eq!(requests.offer(knock_by(&sam, ROOM, hour), hour), Offer::New);
+    let next = Timestamp(hour.0 + 1000);
+    assert_eq!(
+        requests.offer(knock_by(&sam, ROOM, next), next),
+        Offer::TooMany
+    );
 }
 
 #[test]
@@ -149,7 +206,7 @@ fn at_most_50_pending_knocks_per_room() {
     assert_eq!(requests.offer(knock_by(&late, other, T), T), Offer::New);
     assert_eq!(requests.len(), MAX_PENDING_PER_ROOM + 1);
     // An hour on, every one is gone.
-    let later = Timestamp(T.0 + u64::try_from(REQUEST_TTL.as_millis()).unwrap());
+    let later = Timestamp(T.0 + ms(REQUEST_TTL));
     assert!(requests.expire(later));
     assert!(requests.is_empty());
 }
@@ -304,10 +361,23 @@ impl Node {
     }
 
     async fn quit(self) {
+        self.stop().await;
+    }
+
+    /// Quits, and gives back the profile's folder.
+    async fn stop(self) -> TempDir {
         self.handle.commands.send(Command::Quit).await.unwrap();
         let mut handle = self.handle;
         while handle.events.recv().await.is_some() {}
+        self._dir
     }
+}
+
+/// Whether the profile in `dir` keeps a listing salt for `room`.
+fn keeps_salt(dir: &TempDir, room: &RoomId) -> bool {
+    let (store, _) = Profile::unlock(dir.path(), PASSWORD).unwrap();
+    let key = [b"listed-salt/".as_slice(), &room.0].concat();
+    store.get(Table::Rooms, &key).unwrap().is_some()
 }
 
 /// Paused time goes on, a second at a time, until `done` holds for every node
@@ -487,7 +557,7 @@ async fn a_knock_admitted_by_a_moderator_lets_sam_in() {
     assert_eq!(lina.requests.len(), 1);
     assert_eq!(lina.requests[0].nick.as_str(), "sam");
     assert!(!sam.knocks.is_empty(), "sam sees his knock");
-    lina.command(Command::Admit(sam.me)).await;
+    lina.command(Command::Admit { room, who: sam.me }).await;
     let inside = move |n: &Node| {
         n.room_in()
             .is_some_and(|r| r.room == room && r.members.iter().any(|m| m.identity == sam_me))
@@ -513,7 +583,7 @@ async fn a_denied_knock_tells_nothing_to_the_knocker() {
     let mut kenji = Node::start(net.transport(), "kenji", clock.clone()).await;
     let mut yuki = Node::start(net.transport(), "yuki", clock).await;
     yuki.command(paste(&kenji.public)).await;
-    listed_tea(&mut kenji).await;
+    let room = listed_tea(&mut kenji).await;
     let online = |n: &Node| n.entry("#tea").is_some_and(|e| e.online);
     assert!(
         wait_all(&mut [&mut yuki], s(300), online).await,
@@ -523,7 +593,7 @@ async fn a_denied_knock_tells_nothing_to_the_knocker() {
     let yuki_me = yuki.me;
     let asked = move |n: &Node| n.requests.iter().any(|r| r.who == yuki_me);
     assert!(wait_first(&mut [&mut kenji, &mut yuki], s(120), asked).await);
-    kenji.command(Command::Deny(yuki.me)).await;
+    kenji.command(Command::Deny { room, who: yuki.me }).await;
     let knocks_before = yuki.knocks.len();
     assert_eq!(knocks_before, 1);
     // Nothing comes: no room, no error, the knock still waiting.
@@ -539,7 +609,7 @@ async fn a_denied_knock_tells_nothing_to_the_knocker() {
     assert!(wait_all(&mut [&mut yuki], REQUEST_TTL, over).await);
     assert!(yuki.room_in().is_none());
     // Denied twice is no request.
-    kenji.command(Command::Deny(yuki.me)).await;
+    kenji.command(Command::Deny { room, who: yuki.me }).await;
     assert_eq!(kenji.error().await, Some(UserError::NoSuchRequest));
     kenji.quit().await;
     yuki.quit().await;
@@ -556,16 +626,29 @@ async fn a_listed_room_listing_shows_no_member_nor_count_nor_group_id() {
     befriend(&mut kenji, &mut noor).await;
     let room = listed_tea(&mut kenji).await;
     bring_in(&mut kenji, &mut noor, room).await;
-    let online = |n: &Node| n.entry("#tea").is_some_and(|e| e.online);
+    let topic = Topic::parse("green and black").unwrap();
+    kenji
+        .command(Command::ChangeRoom {
+            room,
+            op: RoomOp::Topic(topic.clone()),
+        })
+        .await;
+    let shown = topic.clone();
+    let online = move |n: &Node| {
+        n.entry("#tea")
+            .is_some_and(|e| e.online && e.listing.topic == shown)
+    };
     assert!(
         wait_all(&mut [&mut yuki], s(300), online).await,
-        "not listed"
+        "not listed with its topic"
     );
     // Through a beacon or two more.
     tokio::time::sleep(s(130)).await;
     yuki.drain();
     let entry = yuki.entry("#tea").unwrap().clone();
     assert_eq!(entry.listing.owner, kenji.me);
+    assert_eq!(entry.listing.name, tea());
+    assert_eq!(entry.listing.topic, topic);
     assert!(entry.listing.moderators.is_empty());
     assert!(entry.announcers.iter().all(|b| b.present.is_none()));
     assert!(entry.announcers.iter().all(|b| b.by == kenji.me));
@@ -600,7 +683,7 @@ async fn an_admitted_knocker_is_not_made_a_contact() {
     let orin_me = orin.me;
     let asked = move |n: &Node| n.requests.iter().any(|r| r.who == orin_me);
     assert!(wait_first(&mut [&mut kenji, &mut orin], s(120), asked).await);
-    kenji.command(Command::Admit(orin.me)).await;
+    kenji.command(Command::Admit { room, who: orin.me }).await;
     let inside = move |n: &Node| {
         n.room_in()
             .is_some_and(|r| r.room == room && r.members.iter().any(|m| m.identity == orin_me))
@@ -642,4 +725,75 @@ async fn a_listed_room_is_offline_without_owner_nor_moderator() {
     assert!(yuki.knocks.is_empty());
     lina.quit().await;
     yuki.quit().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_member_listing_a_room_writes_no_salt() {
+    let net = MemNetwork::new();
+    let clock = TokioClock(Instant::now());
+    let mut kenji = Node::start(net.transport(), "kenji", clock.clone()).await;
+    let mut noor = Node::start(net.transport(), "noor", clock).await;
+    befriend(&mut kenji, &mut noor).await;
+    let room = listed_tea(&mut kenji).await;
+    bring_in(&mut kenji, &mut noor, room).await;
+    // Only the owner lists: noor is refused, with nothing written.
+    let id = ListingId([3; 32]);
+    noor.command(Command::ChangeRoom {
+        room,
+        op: RoomOp::Listed(Some(id)),
+    })
+    .await;
+    assert_eq!(noor.error().await, Some(UserError::RoomRight));
+    let noor_dir = noor.stop().await;
+    assert!(!keeps_salt(&noor_dir, &room), "a salt for a refused change");
+    let kenji_dir = kenji.stop().await;
+    assert!(keeps_salt(&kenji_dir, &room), "the owner keeps his");
+}
+
+#[tokio::test(start_paused = true)]
+async fn unlisting_a_room_erases_its_salt() {
+    let net = MemNetwork::new();
+    let clock = TokioClock(Instant::now());
+    let mut kenji = Node::start(net.transport(), "kenji", clock).await;
+    let room = listed_tea(&mut kenji).await;
+    kenji
+        .command(Command::ChangeRoom {
+            room,
+            op: RoomOp::Listed(None),
+        })
+        .await;
+    let unlisted = move |n: &Node| {
+        n.rooms
+            .iter()
+            .any(|r| r.room == room && r.settings.listed.is_none())
+    };
+    assert!(wait_all(&mut [&mut kenji], s(60), unlisted).await);
+    assert!(kenji.errors.is_empty(), "{:?}", kenji.errors);
+    let dir = kenji.stop().await;
+    assert!(!keeps_salt(&dir, &room));
+}
+
+#[tokio::test(start_paused = true)]
+async fn forgetting_a_listed_room_erases_its_salt() {
+    let net = MemNetwork::new();
+    let clock = TokioClock(Instant::now());
+    let mut kenji = Node::start(net.transport(), "kenji", clock).await;
+    let room = listed_tea(&mut kenji).await;
+    kenji.command(Command::LeaveRoom(room)).await;
+    let left = move |n: &Node| {
+        n.rooms
+            .iter()
+            .all(|r| r.room != room || r.my_role.is_none())
+    };
+    assert!(wait_all(&mut [&mut kenji], s(60), left).await, "not left");
+    kenji.command(Command::ForgetRoom(room)).await;
+    let erased = kenji
+        .wait_for(s(60), |e| {
+            matches!(e, Event::Erased(r) if *r == room).then_some(())
+        })
+        .await;
+    assert!(erased.is_some(), "not forgotten");
+    assert!(kenji.errors.is_empty(), "{:?}", kenji.errors);
+    let dir = kenji.stop().await;
+    assert!(!keeps_salt(&dir, &room));
 }

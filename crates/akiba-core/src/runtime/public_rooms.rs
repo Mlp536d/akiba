@@ -161,12 +161,12 @@ impl PublicRooms {
         })
     }
 
-    /// The room of `id`, if it is one of this node's public rooms.
     /// The profile works checked, shared with the knocks (decision 13).
     pub(super) fn profiles(&mut self) -> &mut ProfileWorks {
         &mut self.profiles
     }
 
+    /// The room of `id`, if it is one of this node's public rooms.
     pub(super) fn listing_of(&self, id: &RoomId) -> Option<ListingId> {
         (self.book.iter())
             .map(|room| room.id())

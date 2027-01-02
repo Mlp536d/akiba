@@ -1403,6 +1403,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         RoomBook::load(store)?.forget_unreadable(store, &room)?;
         store.request_compaction()?;
         settings::forget_mode(store, &room)?;
+        self.forget_salt(&room)?;
         self.unreadable.retain(|u| *u != room);
         self.local.oldest.remove(&room);
         self.forget_ephemeral(&room, false);
@@ -1414,6 +1415,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
 
     /// The messages of a room being forgotten, then the room itself.
     fn finish_forgetting(&mut self, room: &RoomId) -> Result<(), UserError> {
+        self.forget_salt(room)?;
         let (store, now) = (&self.local.store, self.local.clock.wall());
         PermanentLog::new(store).forget(room, now)?;
         RoomBook::load(store)?.drop_former(store, room)?;

@@ -146,11 +146,18 @@ pub enum Command {
         name: RoomName,
         owner: Option<Fingerprint>,
     },
-    /// Lets in the person of an [`Event::Requests`] line, as owner or
-    /// moderator of its room: added as by an invitation, not made a contact.
-    Admit(PublicIdentity),
-    /// Drops the request of this person: nothing is sent.
-    Deny(PublicIdentity),
+    /// Lets in the person `who` of an [`Event::Requests`] line for `room`, as
+    /// owner or moderator of it: added as by an invitation, not made a
+    /// contact.
+    Admit {
+        room: RoomId,
+        who: PublicIdentity,
+    },
+    /// Drops the request of `who` for `room`: nothing is sent.
+    Deny {
+        room: RoomId,
+        who: PublicIdentity,
+    },
     /// Invites a contact into a room; as owner or moderator only.
     Invite {
         room: RoomId,
@@ -655,9 +662,13 @@ pub enum UserError {
     /// Three knocks at this room, or eight in all, wait already.
     #[error("Your requests to enter wait already: try again later")]
     TooManyKnocks,
-    /// Nobody of this identity asks to enter a room this profile runs.
+    /// Nobody of this identity asks to enter this room.
     #[error("No such request")]
     NoSuchRequest,
+    /// As many admissions as can be sent at once wait already for their
+    /// commit or their delivery.
+    #[error("Too many admissions are on their way: try again in a minute")]
+    TooManyAdmissions,
     /// Muted in this room by its owner or a moderator: nothing was sent. The
     /// interface says until when, by its own clock.
     #[error("You are muted in this room")]

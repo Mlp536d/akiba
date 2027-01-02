@@ -60,6 +60,12 @@ pub(super) fn save_salt(
     Ok(store.put(Table::Rooms, &salt_key(room), salt)?)
 }
 
+/// The salt of `room`, no longer needed: unlisted or forgotten.
+pub(super) fn erase_salt(store: &EncryptedStore, room: &RoomId) -> Result<(), UserError> {
+    store.delete(Table::Rooms, &salt_key(room))?;
+    Ok(())
+}
+
 fn load_salt(store: &EncryptedStore, room: &RoomId) -> Option<[u8; 32]> {
     let bytes = store.get(Table::Rooms, &salt_key(room)).ok()??;
     <[u8; 32]>::try_from(bytes.as_slice()).ok()
@@ -132,13 +138,29 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
     // Listing.
 
     /// Lists again the private room `room` under a fresh identifier of this
-    /// owner: whatever the interface gave is not taken.
+    /// owner: whatever the interface gave is not taken. The salt is kept only
+    /// once the change is taken: someone else is refused with nothing
+    /// written.
     pub(super) fn list_private(&mut self, room: RoomId) -> Result<(), UserError> {
         let salt = *crate::random::<32>();
         let id = ListingId::derive(&self.local.me(), &salt);
+        self.change_room(room, RoomOp::Listed(Some(id)))?;
         save_salt(&self.local.store, &room, &salt)?;
         self.requests.salts.insert(room, Some(salt));
-        self.change_room(room, RoomOp::Listed(Some(id)))
+        Ok(())
+    }
+
+    /// Withdraws the listing of `room`: its salt is erased once the change
+    /// is taken, and a later listing draws a fresh one.
+    pub(super) fn unlist_private(&mut self, room: RoomId) -> Result<(), UserError> {
+        self.change_room(room, RoomOp::Listed(None))?;
+        self.forget_salt(&room)
+    }
+
+    /// Erases the salt of `room`, on disk and in memory.
+    pub(super) fn forget_salt(&mut self, room: &RoomId) -> Result<(), UserError> {
+        self.requests.salts.remove(room);
+        erase_salt(&self.local.store, room)
     }
 
     /// Lists the listed rooms owned here, announces those moderated here, and
@@ -486,19 +508,23 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         }
     }
 
-    /// Lets in the author of the request of `who`.
-    pub(super) fn admit(&mut self, who: PublicIdentity) -> Result<(), UserError> {
-        let knock = self.requests.pending.take(&who);
+    /// The listing of `room`, if this node runs it: owner or moderator.
+    fn runs_listed(&self, room: &RoomId) -> Option<ListingId> {
+        let me = self.local.me();
+        (self.active_states())
+            .find(|(id, s)| id == room && is_staff(s, &me))
+            .and_then(|(_, s)| s.settings.listed)
+    }
+
+    /// Lets in the author of the request of `who` for `room`.
+    pub(super) fn admit(&mut self, room: RoomId, who: PublicIdentity) -> Result<(), UserError> {
+        let listing = self.runs_listed(&room).ok_or(UserError::NoSuchRequest)?;
+        if self.requests.admitted.len() >= MAX_CALLS {
+            return Err(UserError::TooManyAdmissions);
+        }
+        let knock = self.requests.pending.take(&listing, &who);
         self.show_requests();
         let knock = knock.ok_or(UserError::NoSuchRequest)?;
-        let me = self.local.me();
-        let room = (self.active_states())
-            .find(|(_, s)| s.settings.listed == Some(knock.room) && is_staff(s, &me))
-            .map(|(room, _)| room)
-            .ok_or(UserError::NoSuchRequest)?;
-        if self.requests.admitted.len() >= MAX_CALLS {
-            return Err(UserError::TooManyInvites);
-        }
         let admitted = Admitted {
             reply_to: knock.reply_to,
             reply_key: knock.reply_key,
@@ -513,9 +539,11 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         added
     }
 
-    /// Drops the request of `who`: nothing is sent.
-    pub(super) fn deny(&mut self, who: PublicIdentity) -> Result<(), UserError> {
-        let knock = self.requests.pending.take(&who);
+    /// Drops the request of `who` for `room`: nothing is sent, and it stays
+    /// counted against the knocks of `who` at this room for the hour.
+    pub(super) fn deny(&mut self, room: RoomId, who: PublicIdentity) -> Result<(), UserError> {
+        let listing = self.runs_listed(&room).ok_or(UserError::NoSuchRequest)?;
+        let knock = self.requests.pending.take(&listing, &who);
         self.show_requests();
         knock.map(|_| ()).ok_or(UserError::NoSuchRequest)
     }
