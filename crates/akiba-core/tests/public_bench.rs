@@ -1,23 +1,39 @@
 //! The simulated bench of public rooms and the directory: the real `mesh`,
 //! `Directory`, `PublicLive` and `PublicChain`, real signatures (the work at
 //! the low effort of `test-hooks`), over a model of the network, without Tor
-//! or MLS. Every frame is the one the core encodes, and every frame a node
-//! receives is searched for the ids of the private rooms.
+//! or MLS.
 //!
 //! Each node has one mesh per overlay it is in: the directory, its public
 //! rooms, its private rooms. The frames of a private room travel on the links
 //! of its members only; they stand for the MLS ciphertext, and carry the ids
-//! in clear so that the search is seen to find them.
+//! in clear so that the search is seen to find them. Every frame a node
+//! receives is searched for those ids: the group id, the room id, the subject
+//! of an invisible room, the identities of its plain members and the key of
+//! each member's onion service for the room.
+//!
+//! What a count of zero proves: the public objects built here, in the core's
+//! wire encoding, and the overlays as this model separates them, carry no id
+//! of a private room. It does not prove what the runtime puts on a public
+//! link, nor how it builds a listing: the bench builds both itself. For that,
+//! see `a_directory_link_never_carries_a_private_room_id` in
+//! `tests/directory.rs`, which searches the bytes of a directory link, and
+//! `a_listed_room_listing_shows_no_member_nor_count_nor_group_id` in
+//! `tests/requests.rs`.
+//! `the_search_counts_what_leaks_on_a_public_path` shows that a leak on a
+//! public path is counted.
 //!
 //! Left out: members offline (`mesh_bench` covers it), the limits per link,
 //! the catch-up, the pauses of the runtime but one of [`RETRY`] after a
-//! refused call, the rotation of the incoming links of the directory.
+//! refused call, the rotation of the incoming links of the directory. The
+//! meshes are not planned again once the traffic starts. A node knows a fixed
+//! random pool of [`DIRECTORY_POOL`] directory peers, and the `Peers` it is
+//! sent are ignored.
 //!
 //! An identity that a member itself showed (its attendance or message in a
 //! public room, a listing it owns or moderates, its beacon, its message in
 //! another private room it shares with the node) is not counted as seen
-//! through the private room it is a needle of: it is counted apart. The ids
-//! of a room itself are never excused.
+//! through the private room it is a needle of: it is counted apart. The ids,
+//! the subject and the service keys of a room are never excused.
 //!
 //! `cargo test -q --locked -p akiba-core --release --test public_bench --
 //! --include-ignored --nocapture` runs the tests at 2 000 nodes too and
@@ -43,6 +59,7 @@ use akiba_proto::public::{
     MAX_PEERS, OnionKey, PublicBody, PublicMessage, XWING_PUBLIC_LEN, XWingPublic, encode_body,
 };
 use akiba_proto::room::{RoomName, RoomState, Topic};
+use akiba_tor::OnionIdentity;
 use bench_model::{HopModel, Model, Report, pick, print, secs};
 
 /// The wall clock at the start of a run.
@@ -57,6 +74,8 @@ const END: Duration = secs(150);
 const DIRECTORY_POOL: usize = 32;
 /// Attendances sent when a link comes up (`runtime/public_rooms.rs`).
 const LINK_ATTENDANCES: usize = 48;
+/// The subject of the listings built here.
+const SUBJECT: &str = "leaves of the morning";
 const NICKS: [&str; 8] = [
     "kenji", "lina", "noor", "sam", "yuki", "orin", "mika", "tao",
 ];
@@ -127,18 +146,36 @@ enum Content {
     Private(usize),
 }
 
+/// What of a private room no outsider must receive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Needle {
+    /// The MLS group id, as drawn.
+    GroupId,
+    RoomId,
+    /// The subject of an invisible room.
+    Subject,
+    /// The identity of a plain member.
+    Member,
+    /// The key of a member's onion service for this room.
+    Service,
+}
+
 /// A needle found in the bytes of a frame.
 #[derive(Clone, Copy)]
 struct Hit {
     room: usize,
-    /// The identity found; `None` for an id of the room itself.
+    what: Needle,
+    /// The identity found, which its owner may show by its own act.
     member: Option<[u8; 32]>,
 }
 
 struct Frame {
     content: Content,
-    len: usize,
-    hits: Vec<Hit>,
+    /// What the node receives.
+    bytes: Vec<u8>,
+    /// The needles in `bytes`, searched at the first receipt: every needle
+    /// is registered by then.
+    hits: Option<Vec<Hit>>,
     /// Identities this frame shows by their own act.
     own: Vec<[u8; 32]>,
 }
@@ -148,10 +185,14 @@ struct Public {
     state: RoomState,
 }
 
-/// A private room: its group, who is in it, and its listing if it has one.
+/// A private room: its group and who is in it.
 struct Private {
     group: [u8; 32],
+    subject: String,
     members: BTreeSet<usize>,
+    /// The key of each member's onion service for this room, drawn for it
+    /// alone, as the core does.
+    services: BTreeMap<usize, [u8; 32]>,
 }
 
 struct Overlay {
@@ -224,7 +265,8 @@ struct Sim {
     relayed: HashSet<(usize, usize)>,
     /// When each node took each listing.
     listed_at: HashMap<(usize, ListingId), Duration>,
-    seen_outside: HashSet<(usize, usize)>,
+    /// What each non-member received: node, private room, needle.
+    seen_outside: BTreeSet<(usize, usize, Needle)>,
     material: Material,
     /// When the last frame of each link, each way, arrives: a link is a
     /// stream, which keeps its order.
@@ -260,7 +302,7 @@ impl Sim {
             copies: HashMap::new(),
             relayed: HashSet::new(),
             listed_at: HashMap::new(),
-            seen_outside: HashSet::new(),
+            seen_outside: BTreeSet::new(),
             material: Material::default(),
             arrivals: HashMap::new(),
             in_private: vec![false; nodes],
@@ -327,31 +369,47 @@ impl Sim {
     }
 
     /// A private room of `members`, its owner the first and its moderator the
-    /// second. Before any overlay that could carry its ids.
+    /// second.
     fn private_room(&mut self, members: Vec<usize>, listed: bool) -> usize {
         let room = self.privates.len();
         let group = self.model.draw();
-        let of_room = Hit { room, member: None };
-        for needle in [group, RoomId::private(&group).0] {
-            self.needles.entry(needle).or_default().push(of_room);
+        // 32 characters, the width of a needle.
+        let subject = format!("private-room-subject-number-{room:04}");
+        let services: BTreeMap<usize, [u8; 32]> = (members.iter())
+            .map(|&node| {
+                let service = OnionIdentity::from_seed(&self.model.draw());
+                (node, service.address().to_bytes())
+            })
+            .collect();
+        self.needle(group, room, Needle::GroupId, None);
+        self.needle(RoomId::private(&group).0, room, Needle::RoomId, None);
+        // A listed room's listing shows its subject.
+        if !listed {
+            let word = subject.as_bytes().try_into().expect("32 characters");
+            self.needle(word, room, Needle::Subject, None);
+        }
+        for &service in services.values() {
+            self.needle(service, room, Needle::Service, None);
         }
         // What a listing names is public: its owner and moderators.
         let named = if listed { 2 } else { 0 };
         for &node in members.iter().skip(named) {
-            let member = Some(self.bytes[node]);
-            let hit = Hit { room, member };
-            self.needles.entry(self.bytes[node]).or_default().push(hit);
+            let member = self.bytes[node];
+            self.needle(member, room, Needle::Member, Some(member));
         }
         for &node in &members {
             self.in_private[node] = true;
         }
         self.privates.push(Private {
             group,
+            subject,
             members: members.iter().copied().collect(),
+            services,
         });
         let overlay = self.overlay(Kind::Private, members.clone(), room, false);
         if listed {
-            self.list(ListingKind::Listed, room, members[0], members[1]);
+            let word = word(ListingKind::Listed, room);
+            self.list(ListingKind::Listed, word, SUBJECT, members[0], members[1]);
         }
         overlay
     }
@@ -360,12 +418,8 @@ impl Sim {
     fn public_room(&mut self, members: Vec<usize>, attendance: bool) -> usize {
         let room = self.publics.len();
         let (owner, moderator) = (members[0], members[1]);
-        let listing = self.list(
-            ListingKind::Public,
-            self.privates.len() + room,
-            owner,
-            moderator,
-        );
+        let word = word(ListingKind::Public, self.privates.len() + room);
+        let listing = self.list(ListingKind::Public, word, SUBJECT, owner, moderator);
         let id = self.listings[listing].0.listing.id;
         let name = RoomName::parse(&format!("tea-house-{room}")).expect("a name");
         let genesis = RoomState::public(name, self.ids[owner].public());
@@ -384,22 +438,27 @@ impl Sim {
     }
 
     /// A signed listing and its owner's beacon, to publish with [`TRAFFIC`].
-    fn list(&mut self, kind: ListingKind, salt: usize, owner: usize, moderator: usize) -> usize {
-        let mut word = [0u8; 32];
-        word[..8].copy_from_slice(&(salt as u64).to_le_bytes());
-        word[8] = u8::from(kind == ListingKind::Listed);
+    fn list(
+        &mut self,
+        kind: ListingKind,
+        salt: [u8; 32],
+        topic: &str,
+        owner: usize,
+        moderator: usize,
+    ) -> usize {
+        let number = self.listings.len();
         let by = &self.ids[owner];
-        let id = ListingId::derive(&by.public(), &word);
+        let id = ListingId::derive(&by.public(), &salt);
         let listing = SignedListing::solve_and_sign(
             by,
             Listing {
                 id,
-                salt: word,
+                salt,
                 kind,
-                name: RoomName::parse(&format!("room-{salt}")).expect("a name"),
-                topic: Topic::parse("leaves of the morning").expect("a topic"),
+                name: RoomName::parse(&format!("room-{number}")).expect("a name"),
+                topic: Topic::parse(topic).expect("a topic"),
                 owner: by.public(),
-                owner_nick: Nick::parse(NICKS[salt % NICKS.len()]).expect("a nick"),
+                owner_nick: Nick::parse(NICKS[number % NICKS.len()]).expect("a nick"),
                 moderators: vec![self.ids[moderator].public()],
                 signed_at: wall(TRAFFIC),
                 work: Work::from_bytes(&[0; 24]),
@@ -502,9 +561,11 @@ impl Sim {
                 (Sent::Public(Box::new(message)), frame)
             }
             _ => {
-                let group = self.privates[room].group;
-                let mut bytes = group.to_vec();
-                bytes.extend(RoomId::private(&group).0);
+                let private = &self.privates[room];
+                let mut bytes = private.group.to_vec();
+                bytes.extend(RoomId::private(&private.group).0);
+                bytes.extend(private.subject.as_bytes());
+                bytes.extend(private.services[&author]);
                 bytes.extend(self.bytes[author]);
                 // Its author shows itself to those it shares this room with, who
                 // may not share its other rooms. The ids of this room stay
@@ -540,17 +601,16 @@ impl Sim {
 
     // Frames.
 
-    /// Searches `bytes` once for every needle.
+    fn needle(&mut self, word: [u8; 32], room: usize, what: Needle, member: Option<[u8; 32]>) {
+        let hit = Hit { room, what, member };
+        self.needles.entry(word).or_default().push(hit);
+    }
+
     fn frame(&mut self, content: Content, bytes: Vec<u8>, own: Vec<[u8; 32]>) -> usize {
-        let hits = (bytes.windows(32))
-            .filter_map(|w| self.needles.get(w))
-            .flatten()
-            .copied()
-            .collect();
         self.frames.push(Frame {
             content,
-            len: bytes.len(),
-            hits,
+            bytes,
+            hits: None,
             own,
         });
         self.frames.len() - 1
@@ -582,18 +642,25 @@ impl Sim {
 
     /// What a node sees of the private rooms in a frame it receives.
     fn observe(&mut self, node: usize, frame: usize) {
-        let frame = &self.frames[frame];
+        let frame = &mut self.frames[frame];
         if !self.in_private[node] {
             self.material.frames += 1;
-            self.material.bytes += frame.len;
+            self.material.bytes += frame.bytes.len();
         }
-        for hit in &frame.hits {
+        let hits = frame.hits.get_or_insert_with(|| {
+            (frame.bytes.windows(32))
+                .filter_map(|w| self.needles.get(w))
+                .flatten()
+                .copied()
+                .collect()
+        });
+        for hit in hits.iter() {
             if self.privates[hit.room].members.contains(&node) {
                 self.material.member_hits += 1;
             } else if hit.member.is_some_and(|m| frame.own.contains(&m)) {
                 self.material.own_public += 1;
             } else {
-                self.seen_outside.insert((node, hit.room));
+                self.seen_outside.insert((node, hit.room, hit.what));
             }
         }
     }
@@ -919,7 +986,10 @@ impl Sim {
                     .contains(node)
             })
             .count();
-        report.outsider_ids_seen = self.seen_outside.len();
+        let pairs: BTreeSet<(usize, usize)> = (self.seen_outside.iter())
+            .map(|&(node, room, _)| (node, room))
+            .collect();
+        report.outsider_ids_seen = pairs.len();
         report.directory_converged = self.converged();
         report
     }
@@ -964,6 +1034,14 @@ fn msg_key(message: usize, author: [u8; 32]) -> akiba_proto::message::MessageKey
     }
 }
 
+/// The salt of the `n`th listing of its kind.
+fn word(kind: ListingKind, n: usize) -> [u8; 32] {
+    let mut word = [0u8; 32];
+    word[..8].copy_from_slice(&(n as u64).to_le_bytes());
+    word[8] = u8::from(kind == ListingKind::Listed);
+    word
+}
+
 /// `count` of `nodes` for room `room` of a run.
 fn some(sim: &Sim, count: usize, room: usize) -> Vec<usize> {
     pick(sim.ids.len(), count, &[9; 32], room)
@@ -989,7 +1067,13 @@ fn a_public_room_of_2000_p95_under_10s() {
 fn a_listing_reaches_2000_nodes_in_under_60s() {
     let mut sim = Sim::new(2_000, 2);
     sim.directory();
-    sim.list(ListingKind::Public, 0, 7, 11);
+    sim.list(
+        ListingKind::Public,
+        word(ListingKind::Public, 0),
+        SUBJECT,
+        7,
+        11,
+    );
     sim.run(TRAFFIC + secs(60));
     let mut report = sim.report(&[]);
     // No message here: the share of nodes the listing reached.
@@ -1026,6 +1110,55 @@ fn private_among_public(listed: bool, seed: u8) -> (Sim, Vec<usize>) {
     (sim, messages)
 }
 
+/// The control of the two tests below: what they count at zero is counted
+/// when it is there. Forbidden bytes are put, on purpose, into real listings
+/// that the directory carries to everyone, and a private frame on the
+/// directory links.
+#[test]
+fn the_search_counts_what_leaks_on_a_public_path() {
+    let mut sim = Sim::new(60, 7);
+    sim.directory();
+    let o = sim.private_room((0..20).collect(), false);
+    let private = &sim.privates[0];
+    let group = private.group;
+    let subject = private.subject.clone();
+    let service = private.services[&9];
+    // The first is published by a plain member: its own identity is excused,
+    // the group id it carries is not.
+    let leaks = [
+        (group, SUBJECT, 5),
+        (RoomId::private(&group).0, SUBJECT, 40),
+        (sim.bytes[8], SUBJECT, 41),
+        (service, SUBJECT, 42),
+        (word(ListingKind::Public, 99), subject.as_str(), 43),
+    ];
+    for (salt, topic, owner) in leaks {
+        sim.list(ListingKind::Public, salt, topic, owner, 44);
+    }
+    let message = sim.message(o, 2, TRAFFIC + secs(20));
+    let frame = sim.messages[message].frame;
+    sim.run(TRAFFIC + secs(10));
+    for needle in [
+        Needle::GroupId,
+        Needle::RoomId,
+        Needle::Subject,
+        Needle::Member,
+        Needle::Service,
+    ] {
+        // Every node outside the room, but the one publishing, received it.
+        let counted = (45..60).all(|n| sim.seen_outside.contains(&(n, 0, needle)));
+        assert!(counted, "{needle:?} not counted");
+    }
+    assert!(sim.material.own_public > 0);
+    let before = sim.report(&[message]);
+    assert!(before.outsider_ids_seen > 0);
+    assert_eq!(before.outsiders_reached, 0);
+    // A private frame that leaves its room is counted as reaching outsiders.
+    sim.relay(2, 0, frame, None);
+    sim.run(END);
+    assert!(sim.report(&[message]).outsiders_reached > 0);
+}
+
 #[test]
 fn an_invisible_private_room_is_never_seen_by_outsiders() {
     let (sim, messages) = private_among_public(false, 3);
@@ -1051,13 +1184,21 @@ fn a_listed_private_room_shows_only_its_listing() {
     assert_eq!(listing.kind, ListingKind::Listed);
     assert!((20..300).all(|n| sim.listed_at.contains_key(&(n, listing.id))));
     let shown = &sim.frames[sim.listing_frames[&listing.id].0];
-    assert!(shown.hits.is_empty(), "a group id or a plain member listed");
+    let found = shown.hits.as_ref().expect("received");
+    assert!(found.is_empty(), "an id or a plain member listed");
     assert!(sim.material.frames > 10_000 && sim.material.member_hits > 0);
-    // No group id, no identity of a plain member.
+    // No group id, room id or service key, no identity of a plain member, in
+    // what this bench builds and routes (see the module doc).
     assert_eq!(report.outsider_ids_seen, 0);
     assert_eq!(report.outsiders_reached, 0);
 }
 
+/// Decision 19 bounds what a node *relays*: 5 per author per 10 s. The bound
+/// on what is *taken* two hops away holds here only because links are FIFO and
+/// the flooder cooperates, sending the same set to every neighbour. One that
+/// sends a different set to each neighbour can show up to 5 times the number
+/// of links per 10 s two hops away, until it is silenced for 12 h, while each
+/// node still relays 5.
 #[test]
 fn a_public_flooder_is_held_to_5_per_10s_two_hops_away() {
     let mut sim = Sim::new(200, 5);
@@ -1093,7 +1234,7 @@ fn a_public_flooder_is_held_to_5_per_10s_two_hops_away() {
          and {most_relayed} relayed per 10 s (bound 5)",
         near.len()
     );
-    assert!(!near.is_empty() && most_taken > 0);
+    assert!(!near.is_empty() && most_taken > 0 && most_relayed > 0);
     assert!(most_taken <= 5, "{most_taken}");
     assert!(most_relayed <= 5, "{most_relayed}");
 }
