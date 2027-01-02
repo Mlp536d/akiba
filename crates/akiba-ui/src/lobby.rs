@@ -309,11 +309,11 @@ impl Lobby {
         if self.knocked(entry) {
             return None;
         }
-        let name = entry.listing.name.clone();
-        let owner = Some(entry.listing.owner.fingerprint());
+        // The listing of this row: a name and a fingerprint may be another's too.
+        let id = entry.listing.id;
         Some(Pressed::Ask(Box::new(match entry.listing.kind {
-            ListingKind::Public => Command::Join { name, owner },
-            ListingKind::Listed => Command::Knock { name, owner },
+            ListingKind::Public => Command::JoinListing(id),
+            ListingKind::Listed => Command::KnockListing(id),
         })))
     }
 
@@ -497,6 +497,18 @@ impl Lobby {
         self.knocks.iter().any(|k| k.listing == entry.listing.id)
     }
 
+    /// Whether another room shown bears the same name and owner fingerprint: a
+    /// fingerprint is short enough to be ground to that.
+    fn has_twin(&self, entry: &Entry) -> bool {
+        let (name, mark) = (&entry.listing.name, entry.listing.owner.fingerprint());
+        self.entries.iter().any(|other| {
+            other.listing.id != entry.listing.id
+                && !self.hidden.contains(&other.listing.id)
+                && other.listing.name == *name
+                && other.listing.owner.fingerprint() == mark
+        })
+    }
+
     fn row(&self, talk: &Conversations, entry: &Entry) -> LobbyRow {
         let listing = &entry.listing;
         let public = listing.kind == ListingKind::Public;
@@ -516,7 +528,12 @@ impl Lobby {
             "Ask to join"
         };
         let name = &listing.name;
-        let owner = owner_key(entry);
+        let mut owner = owner_key(entry);
+        if self.has_twin(entry) {
+            let key = listing.owner.to_bytes();
+            let key: String = key[..8].iter().map(|byte| format!("{byte:02x}")).collect();
+            owner = format!("{owner}, same fingerprint as another room, key {key}");
+        }
         LobbyRow {
             name: name.to_string().into(),
             kind: if public { "Public" } else { "Private" }.into(),

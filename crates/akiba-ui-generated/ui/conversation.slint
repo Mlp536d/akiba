@@ -112,6 +112,8 @@ export global TalkView {
     in property <bool> forgettable;
     in property <string> forget-question;
     in property <string> leave-question;
+    // False when leaving is refused: the question then says what to do instead.
+    in property <bool> may-leave: true;
     // The room takes ephemeral messages only: permanent is not a choice.
     in property <bool> mode-locked;
     // What the next message goes as: "Ephemeral 4 h", "Permanent".
@@ -921,7 +923,7 @@ export component ConversationScreen inherits VerticalLayout {
         HorizontalLayout {
             alignment: start;
             spacing: 8px;
-            Btn {
+            if TalkView.may-leave: Btn {
                 text: "Leave " + TalkView.name;
                 framed: true;
                 pad-y: 4px;

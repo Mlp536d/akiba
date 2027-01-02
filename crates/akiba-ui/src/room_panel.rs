@@ -9,6 +9,7 @@ use std::rc::Rc;
 use akiba_core::events::Command;
 use akiba_core::rooms::RoomStatus;
 use akiba_proto::identity::PublicIdentity;
+use akiba_proto::listing::ListingId;
 use akiba_proto::message::{RoomId, Timestamp};
 use akiba_proto::room::{Role, RoomName, RoomOp, Topic};
 use akiba_proto::session::RoomInviteId;
@@ -268,6 +269,15 @@ impl RoomPanel {
         self.owner_change(talk, |_, on| RoomOp::History(!on))
     }
 
+    /// Lists a private room in the lobby, or takes it off. The identifier of
+    /// the listing is drawn by the core, whatever is given here.
+    pub fn toggle_listed(&self, talk: &Conversations) -> Option<Command> {
+        let room = self.settings.filter(|room| talk.owns(room))?;
+        let on = talk.room_view(&room)?.settings.listed.is_some();
+        let op = RoomOp::Listed((!on).then_some(ListingId([0; 32])));
+        Some(Command::ChangeRoom { room, op })
+    }
+
     pub fn toggle_moderator_required(&self, talk: &Conversations) -> Option<Command> {
         let room = self.settings.filter(|room| talk.owns(room))?;
         let on = talk.room_view(&room)?.settings.moderator_required;
@@ -444,6 +454,7 @@ impl RoomPanel {
             view.set_ephemeral_only(shown.settings.ephemeral_since.is_some());
             view.set_history(shown.settings.history);
             view.set_moderator_required(shown.settings.moderator_required);
+            view.set_listed(shown.settings.listed.is_some());
             let max = shown.settings.max_lifetime;
             view.set_max_lifetime(spell_lifetime(max).into());
             view.set_topic(shown.topic.as_str().into());

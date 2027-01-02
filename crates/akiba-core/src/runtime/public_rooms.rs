@@ -296,17 +296,18 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         name: RoomName,
         owner: Option<Fingerprint>,
     ) -> Result<(), UserError> {
+        let entry = self.entry_named(ListingKind::Public, &name, owner)?;
+        self.enter_public(entry.listing.id)
+    }
+
+    /// Enters the public room of the listing `id` of the directory.
+    pub(super) fn join_listing(&mut self, id: ListingId) -> Result<(), UserError> {
+        let entry = self.entry_of(ListingKind::Public, id)?;
+        self.enter_public(entry.listing.id)
+    }
+
+    fn enter_public(&mut self, id: ListingId) -> Result<(), UserError> {
         let wall = self.local.clock.wall();
-        let mut entries: Vec<_> = (self.directory.book().entries(wall).into_iter())
-            .filter(|e| e.listing.kind == ListingKind::Public && e.listing.name == name)
-            .filter(|e| owner.is_none_or(|f| e.listing.owner.fingerprint() == f))
-            .collect();
-        let entry = match entries.len() {
-            0 => return Err(UserError::NoSuchRoom),
-            1 => entries.remove(0),
-            _ => return Err(UserError::AmbiguousRoom(entries)),
-        };
-        let id = entry.listing.id;
         let me = self.local.me();
         if let Some(room) = self.public_rooms.book.get(&id) {
             if banned(room.chain.state(), &me) {
@@ -350,6 +351,13 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
     /// Leaves a public room: its links close and its record goes; its
     /// messages stay until they expire or are erased.
     pub(super) fn leave_public(&mut self, id: ListingId) -> Result<(), UserError> {
+        let me = self.local.me();
+        let owner_now = (self.public_rooms.book.get(&id))
+            .map(|room| (room.chain.state().owner).unwrap_or(room.listing.listing.owner));
+        if owner_now == Some(me) {
+            return Err(UserError::OwnerCannotLeave);
+        }
+        // Whoever listed it keeps its listing, which only that key can sign.
         let owned = (self.public_rooms.book.get(&id))
             .is_some_and(|room| room.listing.listing.owner == self.local.me());
         if !owned {

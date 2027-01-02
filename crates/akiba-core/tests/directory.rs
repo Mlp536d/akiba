@@ -6,6 +6,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+mod secrets;
+
 use akiba_core::directory::peers::{
     Candidates, LobbyStep, MAX_CANDIDATES, MAX_PER_SOURCE, Pooled, Source, addresses, choose,
     lobby_peers_due, relayed,
@@ -720,9 +722,15 @@ impl Node {
     }
 
     async fn quit(self) {
+        drop(self.stop().await);
+    }
+
+    /// Quits, and gives back the profile's folder.
+    async fn stop(self) -> TempDir {
         self.handle.commands.send(Command::Quit).await.unwrap();
         let mut handle = self.handle;
         while handle.events.recv().await.is_some() {}
+        self._dir
     }
 }
 
@@ -839,16 +847,14 @@ async fn a_directory_link_never_carries_a_private_room_id() {
     .await
     .unwrap();
     let mut kinds = Vec::new();
+    let mut frames = Vec::new();
     while let Ok(Ok(frame)) = timeout(s(70), read_frame(&mut stream)).await {
-        assert!(
-            !frame.windows(32).any(|w| w == private.0),
-            "a private room id on a directory link"
-        );
         match akiba_proto::public::decode_body(&frame).unwrap() {
             PublicBody::Listings(l) => kinds.push(("listings", l.len())),
             PublicBody::Beacons(b) => kinds.push(("beacons", b.len())),
             other => panic!("{other:?} on a directory link"),
         }
+        frames.push(frame);
         if kinds.len() >= 3 {
             break;
         }
@@ -857,7 +863,13 @@ async fn a_directory_link_never_carries_a_private_room_id() {
     assert_eq!(kinds[1], ("beacons", 1));
     // The next beacon, a minute later.
     assert_eq!(kinds[2], ("beacons", 1));
-    kenji.quit().await;
+    let dir = kenji.stop().await;
+    let needles = secrets::private_room_needles(dir.path(), PASSWORD, private);
+    assert_eq!(needles.len(), 3, "alone in his room");
+    for frame in &frames {
+        let seen = secrets::found(&needles, frame);
+        assert_eq!(seen, None, "of a private room, on a directory link");
+    }
 }
 
 /// A stranger's directory link to `address`.

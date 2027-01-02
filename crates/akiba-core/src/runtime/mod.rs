@@ -857,9 +857,11 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
             } => self.create_room(name, Some(*crate::random::<32>()))?,
             Command::CreateRoom { name, .. } => self.create_room(name, None)?,
             Command::Knock { name, owner } => self.knock(name, owner)?,
+            Command::KnockListing(id) => self.knock_listing(id)?,
             Command::Admit { room, who } => self.admit(room, who)?,
             Command::Deny { room, who } => self.deny(room, who)?,
             Command::Join { name, owner } => self.join_public(name, owner)?,
+            Command::JoinListing(id) => self.join_listing(id)?,
             Command::Invite { room, who } => self.invite(room, who)?,
             Command::AnswerInvite { id, accept } => self.answer_invite(id, accept)?,
             Command::ChangeRoom { room, op } => match self.public_rooms.listing_of(&room) {

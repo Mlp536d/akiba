@@ -738,6 +738,11 @@ impl MainScreen {
         self.command(command);
     }
 
+    pub fn toggle_listed(&mut self) {
+        let command = self.panel.toggle_listed(&self.talk);
+        self.command(command);
+    }
+
     pub fn toggle_moderator_required(&mut self) {
         let command = self.panel.toggle_moderator_required(&self.talk);
         self.command(command);
@@ -952,6 +957,7 @@ impl MainScreen {
                 view.set_forget_question(self.talk.forget_question(&room).into());
                 let leave = self.talk.leave_question(&room).unwrap_or_default();
                 view.set_leave_question(leave.into());
+                view.set_may_leave(self.talk.cannot_leave(&room).is_none());
                 let count = self.talk.member_count(&room);
                 view.set_member_count(i32::try_from(count).unwrap_or(i32::MAX));
                 members = self.talk.member_rows(&room);

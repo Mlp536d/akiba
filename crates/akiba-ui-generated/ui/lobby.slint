@@ -97,7 +97,8 @@ component LobbyEntry inherits VerticalLayout {
             color: Theme.muted;
             vertical-alignment: center;
             horizontal-stretch: 1;
-            overflow: elide;
+            // A mark against a namesake is read whole.
+            wrap: word-wrap;
         }
         Btn {
             text: root.entry.action;

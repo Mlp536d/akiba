@@ -139,6 +139,9 @@ pub enum Command {
         name: RoomName,
         owner: Option<Fingerprint>,
     },
+    /// Enters the public room of this listing of the directory: the one the
+    /// interface shows, whatever other rooms bear its name and fingerprint.
+    JoinListing(ListingId),
     /// Asks to enter the listed private room `name` of the directory, at its
     /// owner or a moderator online; `owner` as for [`Command::Join`]. Shown
     /// there as an [`Event::Requests`] line; nothing comes back on a refusal.
@@ -146,6 +149,9 @@ pub enum Command {
         name: RoomName,
         owner: Option<Fingerprint>,
     },
+    /// [`Command::Knock`] at the room of this listing, as
+    /// [`Command::JoinListing`] aims a join.
+    KnockListing(ListingId),
     /// Lets in the person `who` of an [`Event::Requests`] line for `room`, as
     /// owner or moderator of it: added as by an invitation, not made a
     /// contact.
@@ -661,6 +667,9 @@ pub enum UserError {
     /// No public room of the directory has this name, or none can be reached.
     #[error("No such room in the lobby")]
     NoSuchRoom,
+    /// The owner of a public room hands it over before leaving it.
+    #[error("You own this room: hand it over with /owner before leaving it")]
+    OwnerCannotLeave,
     /// Three knocks at this room, or eight in all, wait already.
     #[error("Your requests to enter wait already: try again later")]
     TooManyKnocks,

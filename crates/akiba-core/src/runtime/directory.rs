@@ -23,6 +23,7 @@
 
 use std::collections::VecDeque;
 
+use akiba_proto::identity::Fingerprint;
 use akiba_proto::listing::{Beacon, Listing, ListingId, ListingKind, SignedBeacon, SignedListing};
 use akiba_proto::pow::{self, Effort, Work};
 use akiba_proto::presence::PRESENCE_PERIOD;
@@ -33,7 +34,7 @@ use akiba_proto::room::{RoomName, Topic};
 
 use super::*;
 use crate::directory::peers::{Candidates, Pooled, Source, choose};
-use crate::directory::{Directory, Offer};
+use crate::directory::{Directory, Entry, Offer};
 use crate::mesh::{LinkInfo, Neighbours, ROTATE_PERIOD, Rules};
 use crate::public_link::PUBLIC_FRAME_LIMIT;
 use crate::session::Rate;
@@ -336,6 +337,37 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
             .insert(id, Announced { role, beacon });
         self.solve_listing(id);
         id
+    }
+
+    /// The one room of this kind the directory shows by this name; `owner`:
+    /// the fingerprint of its owner, when several bear it.
+    pub(super) fn entry_named(
+        &self,
+        kind: ListingKind,
+        name: &RoomName,
+        owner: Option<Fingerprint>,
+    ) -> Result<Entry, UserError> {
+        let mut entries: Vec<_> = (self.directory.book().entries(self.local.clock.wall()))
+            .into_iter()
+            .filter(|e| e.listing.kind == kind && e.listing.name == *name)
+            .filter(|e| owner.is_none_or(|f| e.listing.owner.fingerprint() == f))
+            .collect();
+        match entries.len() {
+            0 => Err(UserError::NoSuchRoom),
+            1 => Ok(entries.remove(0)),
+            _ => Err(UserError::AmbiguousRoom(entries)),
+        }
+    }
+
+    /// The room of this kind the directory shows under the listing `id`.
+    pub(super) fn entry_of(&self, kind: ListingKind, id: ListingId) -> Result<Entry, UserError> {
+        (self
+            .directory
+            .book()
+            .entries(self.local.clock.wall())
+            .into_iter())
+        .find(|e| e.listing.kind == kind && e.listing.id == id)
+        .ok_or(UserError::NoSuchRoom)
     }
 
     /// Announces a room this node moderates, once its owner's listing names

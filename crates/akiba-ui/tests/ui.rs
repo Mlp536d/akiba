@@ -97,6 +97,14 @@ impl App {
             .unwrap_or_else(|| panic!("no {label:?} in:\n{}", self.text()))
     }
 
+    /// Clicks the element of this label at this place among those that bear it.
+    fn click_at(&self, label: &str, at: usize) {
+        let found = ElementHandle::find_by_accessible_label(&self.windows.app, label).nth(at);
+        let element = found.unwrap_or_else(|| panic!("no {label:?} {at} in:\n{}", self.text()));
+        element.mock_single_click(PointerEventButton::Left);
+        wait(0);
+    }
+
     fn click(&self, label: &str) {
         self.find(label).mock_single_click(PointerEventButton::Left);
         wait(0);
@@ -3699,6 +3707,21 @@ fn a_dangerous_action_is_never_the_focused_button() {
 }
 
 #[test]
+fn the_listed_switch_takes_a_room_off_the_lobby() {
+    let main = Main::with(&["lina"]);
+    let family = room_id(1);
+    let members = vec![member(main.me, "kenji", Role::Owner, true)];
+    let mut view = room(family, "#family", &main.me, members);
+    view.settings.listed = Some(ListingId([7; 32]));
+    main.event(Event::Rooms(vec![view]));
+    main.app.click("#family, private room");
+    main.app.click("Room settings");
+    main.shows(&["name, topic and owner, never members"]);
+    main.app.click("Listed in the lobby, on");
+    assert_eq!(main.change_in(family), RoomOp::Listed(None));
+}
+
+#[test]
 fn settings_are_read_only_for_a_moderator() {
     let main = Main::with(&["lina"]);
     let family = room_id(1);
@@ -3736,6 +3759,9 @@ fn settings_are_read_only_for_a_moderator() {
     );
     main.app.click("History for new members, off");
     assert_eq!(main.change_in(family), RoomOp::History(true));
+    // The core draws the listing's identifier: any one asks for it.
+    main.app.click("Listed in the lobby, off");
+    assert!(matches!(main.change_in(family), RoomOp::Listed(Some(_))));
     main.app
         .find("Topic of #family")
         .set_accessible_value("plans for june");
@@ -3757,6 +3783,7 @@ fn settings_are_read_only_for_a_moderator() {
     set(Role::Moderator, Role::Owner);
     main.shows(&[
         "Settings of #family",
+        "Listed in the lobby: off",
         "Ephemeral only: off",
         "History for new members: off",
         "Only the owner changes these settings.",
@@ -4121,11 +4148,47 @@ fn a_listed_private_room_offers_ask_to_join_not_join() {
     main.hides(&format!("Join #club, owner {}", key_of(&club)));
     main.app
         .click(&format!("Ask to join #club, owner {}", key_of(&club)));
-    let key = club.listing.owner.fingerprint();
+    let listing = club.listing.id;
     assert!(matches!(
         main.commands().as_slice(),
-        [Command::Knock { name, owner }] if *name == club.listing.name && *owner == Some(key)
+        [Command::KnockListing(id)] if *id == listing
     ));
+}
+
+#[test]
+fn rows_with_one_name_and_one_fingerprint_are_marked_and_aim_at_their_own_room() {
+    let main = Main::with(&["lina"]);
+    let first = entry("#garden", ListingKind::Public, "sam", 1, true);
+    // The same owner again: a fingerprint ground to collide reads the same.
+    let mut second = first.clone();
+    second.listing.salt = [2; 32];
+    second.listing.id = ListingId::derive(&second.listing.owner, &second.listing.salt);
+    let alone = entry("#kitchen", ListingKind::Public, "noor", 3, true);
+    let entries = vec![first.clone(), second.clone(), alone.clone()];
+    main.event(Event::Directory(entries));
+    main.app.click("Lobby");
+    let key: String = (first.listing.owner.to_bytes()[..8].iter())
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let marked = format!(
+        "{}, same fingerprint as another room, key {key}",
+        key_of(&first)
+    );
+    main.shows(&[&marked]);
+    main.hides(&format!("{}, same fingerprint", key_of(&alone)));
+    let label = format!("Join #garden, owner {marked}");
+    for (at, entry) in [&first, &second].into_iter().enumerate() {
+        main.app.click_at(&label, at);
+        let listing = entry.listing.id;
+        assert!(matches!(
+            main.commands().as_slice(),
+            [Command::JoinListing(id)] if *id == listing
+        ));
+    }
+    // One of the two hidden, the other is no longer marked.
+    main.app
+        .click_at(&format!("Hide #garden, owner {marked}"), 1);
+    main.hides("same fingerprint");
 }
 
 #[test]
@@ -4489,10 +4552,11 @@ fn the_owner_of_a_public_room_cannot_just_leave_it() {
     assert!(main.notice().contains("/owner"), "{}", main.notice());
 
     main.app.click("Leave the room");
-    main.shows(&["You own #garden"]);
-    main.app.click("Leave #garden");
+    main.shows(&["You own #garden", "/owner", "Stay in #garden"]);
+    // No button that could only fail.
+    main.hides("Leave #garden");
+    main.app.click("Stay in #garden");
     assert!(main.commands().is_empty());
-    assert!(main.notice().contains("/owner"), "{}", main.notice());
 }
 
 /// Tabs until a button that starts out below its list is brought inside it.

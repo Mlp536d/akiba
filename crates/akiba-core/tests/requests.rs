@@ -4,6 +4,8 @@
 
 use std::time::Duration;
 
+mod secrets;
+
 use akiba_core::directory::Entry;
 use akiba_core::events::{
     Command, ContactView, Event, ExchangeOutcome, KnockView, PastedAddress, PhraseText,
@@ -675,16 +677,21 @@ async fn a_listed_room_listing_shows_no_member_nor_count_nor_group_id() {
     assert!(entry.listing.moderators.is_empty());
     assert!(entry.announcers.iter().all(|b| b.present.is_none()));
     assert!(entry.announcers.iter().all(|b| b.by == kenji.me));
-    let bytes = postcard::to_allocvec(&entry.listing).unwrap();
-    let has = |needle: &[u8]| bytes.windows(needle.len()).any(|w| w == needle);
-    assert!(!has(&room.0), "the group id is listed");
-    assert!(!has(&noor.me.to_bytes()), "a member is listed");
+    let mut shown = vec![postcard::to_allocvec(&entry.listing).unwrap()];
+    let beacons = entry.announcers.iter();
+    shown.extend(beacons.map(|b| postcard::to_allocvec(b).unwrap()));
     assert_ne!(entry.listing.id.0, room.0);
-    for beacon in &entry.announcers {
-        let bytes = postcard::to_allocvec(beacon).unwrap();
-        assert!(!bytes.windows(32).any(|w| w == room.0), "in a beacon");
+    let noor_me = noor.me.to_bytes();
+    let dir = kenji.stop().await;
+    let needles = secrets::private_room_needles(dir.path(), PASSWORD, room);
+    assert_eq!(needles.len(), 4, "kenji's and noor's services");
+    for bytes in &shown {
+        assert_eq!(secrets::found(&needles, bytes), None, "listed");
+        assert!(
+            !bytes.windows(32).any(|w| w == noor_me),
+            "a member is listed"
+        );
     }
-    kenji.quit().await;
     noor.quit().await;
     yuki.quit().await;
 }
@@ -924,5 +931,54 @@ async fn after_a_transfer_a_knock_is_not_admitted() {
     assert!(sam.errors.is_empty(), "{:?}", sam.errors);
     kenji.quit().await;
     lina.quit().await;
+    sam.quit().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_knock_by_listing_reaches_the_room_pointed_at_among_namesakes() {
+    let net = MemNetwork::new();
+    let clock = TokioClock(Instant::now());
+    let mut kenji = Node::start(net.transport(), "kenji", clock.clone()).await;
+    let mut sam = Node::start(net.transport(), "sam", clock).await;
+    sam.command(paste(&kenji.public)).await;
+    // Two listed rooms of one owner: the name and the fingerprint tell nothing.
+    for _ in 0..2 {
+        kenji
+            .command(Command::CreateRoom {
+                name: tea(),
+                kind: RoomKind::Listed,
+            })
+            .await;
+    }
+    let listed = |n: &Node| n.directory.iter().filter(|e| e.online).count() == 2;
+    assert!(
+        wait_all(&mut [&mut sam], s(300), listed).await,
+        "two rooms are not listed: {:?}",
+        sam.directory
+    );
+    let ids: Vec<_> = sam.directory.iter().map(|e| e.listing.id).collect();
+    sam.command(knock_tea(Some(&kenji))).await;
+    let told = sam.error().await;
+    assert!(
+        matches!(told, Some(UserError::AmbiguousRoom(_))),
+        "{told:?}"
+    );
+    // Each of the two is reached by its own listing.
+    for (count, id) in [(1, ids[1]), (2, ids[0])] {
+        sam.command(Command::KnockListing(id)).await;
+        let asked = move |n: &Node| n.requests.len() == count;
+        assert!(
+            wait_first(&mut [&mut kenji, &mut sam], s(180), asked).await,
+            "no request: {:?}",
+            sam.errors
+        );
+        let last = kenji.requests.iter().map(|r| r.room);
+        let listed = (kenji.rooms.iter())
+            .find(|r| r.settings.listed == Some(id))
+            .map(|r| r.room)
+            .unwrap();
+        assert!(last.into_iter().any(|room| room == listed));
+    }
+    kenji.quit().await;
     sam.quit().await;
 }

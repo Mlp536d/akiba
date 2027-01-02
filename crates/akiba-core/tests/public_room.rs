@@ -2515,3 +2515,92 @@ async fn an_ignored_author_is_not_relayed_in_a_public_room() {
         node.quit().await;
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn the_owner_of_a_public_room_cannot_leave_it_until_it_is_handed_over() {
+    let net = MemNetwork::new();
+    let clock = TokioClock(Instant::now());
+    let (mut nodes, tea) = kenji_and_lina_in_tea(&net, &clock).await;
+    let refused = |n: &Node| (n.errors.iter()).any(|e| matches!(e, UserError::OwnerCannotLeave));
+    nodes[0].command(Command::LeaveRoom(tea)).await;
+    assert!(
+        wait_all(&mut nodes[..1], s(30), refused).await,
+        "the owner was let go: {:?}",
+        nodes[0].errors
+    );
+    assert!(nodes[0].room("tea").is_some());
+
+    let op = RoomOp::Transfer(nodes[1].me);
+    nodes[0]
+        .command(Command::ChangeRoom { room: tea, op })
+        .await;
+    let lina_id = nodes[1].me;
+    assert!(
+        wait_all(&mut nodes, s(60), |n| n
+            .room("tea")
+            .is_some_and(|r| r.owned == (n.me == lina_id)))
+        .await
+    );
+    // lina, the owner now, is the one held.
+    nodes[1].command(Command::LeaveRoom(tea)).await;
+    assert!(
+        wait_all(&mut nodes[1..], s(30), refused).await,
+        "the new owner was let go: {:?}",
+        nodes[1].errors
+    );
+    assert!(nodes[1].room("tea").is_some());
+    // kenji, who listed the room, may leave now.
+    nodes[0].errors.clear();
+    nodes[0].command(Command::LeaveRoom(tea)).await;
+    assert!(
+        wait_all(&mut nodes[..1], s(30), |n| n.room("tea").is_none()).await,
+        "the former owner cannot leave: {:?}",
+        nodes[0].errors
+    );
+    for node in nodes {
+        node.quit().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_public_room_is_entered_by_its_listing_among_namesakes() {
+    let net = MemNetwork::new();
+    let clock = TokioClock(Instant::now());
+    let kenji = Node::start(net.transport(), "kenji", clock.clone()).await;
+    let lina = Node::start(net.transport(), "lina", clock).await;
+    lina.command(paste(kenji.public)).await;
+    // Two rooms of one owner: the name and the fingerprint tell nothing.
+    kenji.command(create_tea()).await;
+    kenji.command(create_tea()).await;
+    let mut nodes = vec![kenji, lina];
+    assert!(
+        wait_all(&mut nodes[1..], s(180), |n| {
+            let teas = n.directory.iter().filter(|e| e.online);
+            teas.filter(|e| e.listing.name.as_str() == "tea").count() == 2
+        })
+        .await,
+        "two rooms are not listed: {:?}",
+        nodes[1].directory
+    );
+    let ids: Vec<_> = (nodes[1].directory.iter()).map(|e| e.listing.id).collect();
+    let owner = Some(nodes[0].me.fingerprint());
+    let name = RoomName::parse("#tea").unwrap();
+    nodes[1].command(Command::Join { name, owner }).await;
+    assert!(
+        wait_all(&mut nodes[1..], s(30), |n| (n.errors.iter())
+            .any(|e| matches!(e, UserError::AmbiguousRoom(_))))
+        .await
+    );
+    // Whichever of the two is pointed at is the one entered.
+    nodes[1].command(Command::JoinListing(ids[1])).await;
+    assert!(
+        wait_all(&mut nodes[1..], s(180), |n| n.room("tea").is_some()).await,
+        "not entered: {:?}",
+        nodes[1].errors
+    );
+    let entered: Vec<_> = nodes[1].rooms.iter().map(|r| r.listing).collect();
+    assert_eq!(entered, [ids[1]]);
+    for node in nodes {
+        node.quit().await;
+    }
+}

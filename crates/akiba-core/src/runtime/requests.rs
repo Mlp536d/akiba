@@ -25,6 +25,7 @@ use akiba_proto::room::{Role, RoomName, RoomOp, RoomState};
 use akiba_store::record::Table;
 
 use super::*;
+use crate::directory::Entry;
 use crate::events::{KnockView, RequestView};
 use crate::link::Task;
 use crate::public_link::PublicLink;
@@ -234,17 +235,19 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         name: RoomName,
         owner: Option<Fingerprint>,
     ) -> Result<(), UserError> {
+        let entry = self.entry_named(ListingKind::Listed, &name, owner)?;
+        self.knock_at(entry)
+    }
+
+    /// Knocks at the listed room of the listing `id` of the directory.
+    pub(super) fn knock_listing(&mut self, id: ListingId) -> Result<(), UserError> {
+        let entry = self.entry_of(ListingKind::Listed, id)?;
+        self.knock_at(entry)
+    }
+
+    fn knock_at(&mut self, entry: Entry) -> Result<(), UserError> {
         let profile_work = self.work.get().ok_or(UserError::ProfileWorkPending)?;
         let wall = self.local.clock.wall();
-        let mut entries: Vec<_> = (self.directory.book().entries(wall).into_iter())
-            .filter(|e| e.listing.kind == ListingKind::Listed && e.listing.name == name)
-            .filter(|e| owner.is_none_or(|f| e.listing.owner.fingerprint() == f))
-            .collect();
-        let entry = match entries.len() {
-            0 => return Err(UserError::NoSuchRoom),
-            1 => entries.remove(0),
-            _ => return Err(UserError::AmbiguousRoom(entries)),
-        };
         let id = entry.listing.id;
         let me = self.local.me();
         if (self.active_states()).any(|(_, s)| s.settings.listed == Some(id)) {
