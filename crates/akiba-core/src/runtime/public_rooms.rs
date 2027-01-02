@@ -97,6 +97,18 @@ pub(super) struct PublicRooms {
     shown: Vec<PublicRoomView>,
 }
 
+impl PublicRooms {
+    /// Whether `me` owns or moderates this room followed, as its chain says,
+    /// and is not put out of it.
+    pub(super) fn staffs(&self, id: &ListingId, me: &PublicIdentity) -> bool {
+        let staff = (self.book.get(id)).is_some_and(|room| {
+            let state = room.chain.state();
+            state.owner == Some(*me) || state.moderators.contains(me)
+        });
+        staff && self.runs.get(id).is_some_and(|run| !run.out)
+    }
+}
+
 /// A room followed, in memory.
 struct PublicRun {
     live: PublicLive,
@@ -105,6 +117,8 @@ struct PublicRun {
     attended: Option<Duration>,
     /// Kicked or banned: out of the session until entered again.
     out: bool,
+    /// The longest part of the chain a peer said it holds, this session.
+    seen: u64,
     /// Own messages planned and sent, to keep within the rate of the room.
     outgoing: Outgoing,
     /// Own messages done, waiting for the time they were signed at, in order.
@@ -216,6 +230,7 @@ impl PublicRun {
             mesh: Neighbours::new(*crate::random::<32>(), now),
             attended: None,
             out: false,
+            seen: 0,
             outgoing: Outgoing::new(),
             held: VecDeque::new(),
             solving: 0,
@@ -357,18 +372,44 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         if owner_now == Some(me) {
             return Err(UserError::OwnerCannotLeave);
         }
-        // Whoever listed it keeps its listing, which only that key can sign.
-        let owned = (self.public_rooms.book.get(&id))
-            .is_some_and(|room| room.listing.listing.owner == self.local.me());
-        if !owned {
-            self.unlist_room(&id);
+        if self.handover_pending(id) {
+            return Err(UserError::HandoverPending);
         }
+        // Whoever is gone announces nothing: the listing it signed last stays.
+        self.unlist_room(&id);
         self.cut_room_links(id, |_| true);
         self.public_rooms.runs.remove(&id);
         self.public_rooms.calls.retain(|(room, _), _| *room != id);
         self.public_rooms.book.unfollow(&self.local.store, &id)?;
         self.show_public_rooms();
         Ok(())
+    }
+
+    /// Whether this profile handed the room over and leaving would lose it:
+    /// no peer is known to hold the transfer, or the listing that names the
+    /// new owner is still being solved.
+    fn handover_pending(&self, id: ListingId) -> bool {
+        let me = self.local.me();
+        let Some(room) = self.public_rooms.book.get(&id) else {
+            return false;
+        };
+        let handover = (room.chain.held())
+            .map(|(op, _)| &op.op)
+            .filter(|op| op.author == me && matches!(op.op, RoomOp::Transfer(_)))
+            .map(|op| op.seq)
+            .last();
+        let Some(at) = handover else {
+            return false;
+        };
+        let seen = (self.public_rooms.runs.get(&id)).map_or(0, |run| run.seen);
+        // An operation of someone else after it shows it went out too.
+        let after = usize::try_from(at).unwrap_or(usize::MAX);
+        let built_on = room
+            .chain
+            .held()
+            .skip(after)
+            .any(|(op, _)| op.op.author != me);
+        !(seen >= at || built_on) || self.listing_pending(&id)
     }
 
     /// Signs `body`, solves its work beside the runtime, then sends it: shown
@@ -1514,9 +1555,20 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
             return true;
         };
         let head = r.chain.head();
+        let agreed = usize::try_from(seq)
+            .ok()
+            .and_then(|seq| seq.checked_sub(1))
+            .and_then(|n| r.chain.held().nth(n))
+            .is_some_and(|(_, held)| *held == hash);
+        if agreed && let Some(run) = self.public_rooms.runs.get_mut(&room) {
+            run.seen = run.seen.max(seq);
+        }
         if head == (seq, hash) || head.0 < seq {
             return true;
         }
+        let Some(r) = self.public_rooms.book.get(&room) else {
+            return true;
+        };
         let Some(link) = self.public_rooms.links.get_mut(&link_id) else {
             return true;
         };
@@ -1524,11 +1576,6 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
             return true;
         }
         link.head_answered = Some(now);
-        let agreed = usize::try_from(seq)
-            .ok()
-            .and_then(|seq| seq.checked_sub(1))
-            .and_then(|n| r.chain.held().nth(n))
-            .is_some_and(|(_, held)| *held == hash);
         let ops = r.chain.since(if agreed { seq } else { 0 });
         self.send_ops(link_id, &ops);
         true

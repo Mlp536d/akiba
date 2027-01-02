@@ -150,6 +150,8 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         self.change_room(room, RoomOp::Listed(Some(id)))?;
         save_salt(&self.local.store, &room, &salt)?;
         self.requests.salts.insert(room, Some(salt));
+        // Shown listed only once the salt is there.
+        self.show_rooms();
         Ok(())
     }
 
@@ -172,6 +174,20 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         let own = self.requests.salts.get(room).copied().flatten();
         let held = (self.directory.book().listing(id)).map(|s| s.listing.salt);
         (own.into_iter().chain(held)).any(|salt| pure::is_listed_by_owner(state, id, &salt))
+    }
+
+    /// [`crate::events::RoomView::on_lobby`].
+    pub(super) fn shows_listed(&self, room: &RoomId, state: &RoomState) -> bool {
+        let Some(id) = state.settings.listed else {
+            return false;
+        };
+        let me = self.local.me();
+        if state.owner != Some(me) {
+            return true;
+        }
+        let salt = (self.requests.salts.get(room).copied())
+            .unwrap_or_else(|| load_salt(&self.local.store, room));
+        salt.is_some_and(|salt| ListingId::derive(&me, &salt) == id)
     }
 
     /// Lists the listed rooms owned here, announces those moderated here

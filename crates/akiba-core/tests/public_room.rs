@@ -2549,7 +2549,8 @@ async fn the_owner_of_a_public_room_cannot_leave_it_until_it_is_handed_over() {
         nodes[1].errors
     );
     assert!(nodes[1].room("tea").is_some());
-    // kenji, who listed the room, may leave now.
+    // kenji, who listed the room, may leave once lina is seen to have it.
+    wait_all(&mut nodes, s(3 * 60), |_| false).await;
     nodes[0].errors.clear();
     nodes[0].command(Command::LeaveRoom(tea)).await;
     assert!(
@@ -2560,6 +2561,139 @@ async fn the_owner_of_a_public_room_cannot_leave_it_until_it_is_handed_over() {
     for node in nodes {
         node.quit().await;
     }
+}
+
+fn handover_pending(n: &Node) -> bool {
+    (n.errors.iter()).any(|e| matches!(e, UserError::HandoverPending))
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_former_owner_cannot_leave_before_the_handover_has_gone_out() {
+    let net = MemNetwork::new();
+    let clock = TokioClock(Instant::now());
+    let (mut nodes, tea) = kenji_and_lina_in_tea(&net, &clock).await;
+    let lina_id = nodes[1].me;
+    let (dir, me) = nodes.remove(1).stop().await;
+    let op = RoomOp::Transfer(lina_id);
+    nodes[0]
+        .command(Command::ChangeRoom { room: tea, op })
+        .await;
+    nodes[0].command(Command::LeaveRoom(tea)).await;
+    assert!(
+        wait_all(&mut nodes, s(30), handover_pending).await,
+        "kenji left with the handover only at home: {:?}",
+        nodes[0].errors
+    );
+    wait_all(&mut nodes, s(5 * 60), |_| false).await;
+    nodes[0].errors.clear();
+    nodes[0].command(Command::LeaveRoom(tea)).await;
+    assert!(wait_all(&mut nodes, s(30), handover_pending).await);
+    assert!(nodes[0].room("tea").is_some());
+
+    // lina is back: she gets it, and kenji may go.
+    let lina = Node::open(net.transport(), dir, me, clock, true).await;
+    lina.command(paste(nodes[0].public)).await;
+    nodes.push(lina);
+    assert!(
+        wait_all(&mut nodes[1..], s(10 * 60), |n| n
+            .room("tea")
+            .is_some_and(|r| r.owned))
+        .await,
+        "lina did not get the room"
+    );
+    wait_all(&mut nodes, s(3 * 60), |_| false).await;
+    nodes[0].command(Command::LeaveRoom(tea)).await;
+    assert!(
+        wait_all(&mut nodes[..1], s(30), |n| n.room("tea").is_none()).await,
+        "kenji cannot leave: {:?}",
+        nodes[0].errors
+    );
+    for node in nodes {
+        node.quit().await;
+    }
+}
+
+/// kenji's #tea handed to lina, both knowing it.
+async fn hand_tea_to_lina(nodes: &mut [Node], tea: RoomId) {
+    let lina_id = nodes[1].me;
+    let op = RoomOp::Transfer(lina_id);
+    nodes[0]
+        .command(Command::ChangeRoom { room: tea, op })
+        .await;
+    assert!(wait_named(nodes, lina_id).await);
+    wait_all(nodes, s(3 * 60), |_| false).await;
+}
+
+/// lina goes; yuki, who comes through kenji alone, sees #tea offline.
+async fn nothing_announced_by_kenji(mut nodes: Vec<Node>, net: &MemNetwork, clock: TokioClock) {
+    nodes.remove(1).quit().await;
+    wait_all(&mut nodes, s(5 * 60), |_| false).await;
+    let yuki = Node::start(net.transport(), "yuki", clock).await;
+    yuki.command(paste(nodes[0].public)).await;
+    nodes.push(yuki);
+    let tea = |n: &Node| {
+        (n.directory.iter())
+            .find(|e| e.listing.name.as_str() == "tea")
+            .map(|e| e.online)
+    };
+    assert!(wait_all(&mut nodes[1..], s(180), |n| tea(n).is_some()).await);
+    wait_all(&mut nodes, s(2 * 60), |_| false).await;
+    assert_eq!(tea(&nodes[1]), Some(false), "kenji still announces #tea");
+    for node in nodes {
+        node.quit().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_former_owner_who_left_announces_the_room_no_more() {
+    let net = MemNetwork::new();
+    let clock = TokioClock(Instant::now());
+    let (mut nodes, tea) = kenji_and_lina_in_tea(&net, &clock).await;
+    hand_tea_to_lina(&mut nodes, tea).await;
+    nodes[0].command(Command::LeaveRoom(tea)).await;
+    assert!(wait_all(&mut nodes[..1], s(30), |n| n.room("tea").is_none()).await);
+    nothing_announced_by_kenji(nodes, &net, clock).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_room_left_by_its_former_owner_does_not_come_back() {
+    let net = MemNetwork::new();
+    let clock = TokioClock(Instant::now());
+    let (mut nodes, tea) = kenji_and_lina_in_tea(&net, &clock).await;
+    hand_tea_to_lina(&mut nodes, tea).await;
+    nodes[0].command(Command::LeaveRoom(tea)).await;
+    assert!(wait_all(&mut nodes[..1], s(30), |n| n.room("tea").is_none()).await);
+    let signed = |n: &Node| {
+        (n.directory.iter())
+            .find(|e| e.listing.name.as_str() == "tea")
+            .map(|e| e.listing.signed_at)
+    };
+    let before = signed(&nodes[0]);
+    nodes.remove(1).quit().await;
+    // Past the time a listing is signed again.
+    for _ in 0..8 * 24 * 60 {
+        tokio::time::sleep(s(60)).await;
+        nodes.iter_mut().for_each(Node::drain);
+    }
+    assert!(nodes[0].room("tea").is_none(), "the room came back");
+    assert_eq!(signed(&nodes[0]), before, "kenji signed the listing again");
+    for node in nodes {
+        node.quit().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_former_owner_deopped_announces_the_room_no_more() {
+    let net = MemNetwork::new();
+    let clock = TokioClock(Instant::now());
+    let (mut nodes, tea) = kenji_and_lina_in_tea(&net, &clock).await;
+    hand_tea_to_lina(&mut nodes, tea).await;
+    let op = RoomOp::Deop(nodes[0].me);
+    nodes[1]
+        .command(Command::ChangeRoom { room: tea, op })
+        .await;
+    wait_all(&mut nodes, s(3 * 60), |_| false).await;
+    nothing_announced_by_kenji(nodes, &net, clock).await;
 }
 
 #[tokio::test(start_paused = true)]

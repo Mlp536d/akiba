@@ -73,7 +73,7 @@ Seul le owner du moment (`state.owner`) publie l'entrée d'un salon listé.
 
 - Après `/owner`, l'ancien owner cesse de publier et efface son sel ; les modérateurs ne publient rien à sa place.
 - `/admit` refuse avec `NotListedByOwner`, avant l'ajout MLS, tant que l'entrée n'est pas celle du owner du moment.
-- Le salon reste « offline » dans la liste jusqu'à ce que le nouveau owner le remette sur « Listed » : il obtient alors un **nouvel identifiant**. L'interrupteur peut montrer « on » chez lui tant que le salon n'est pas listé : il faut l'éteindre puis le rallumer.
+- Le salon reste « offline » dans la liste jusqu'à ce que le nouveau owner le remette sur « Listed » : il obtient alors un **nouvel identifiant**. Chez lui, l'interrupteur « Listed in the lobby » montre « off » tant qu'il ne le liste pas lui-même : un clic suffit.
 
 Courses acceptées, rares, et réparées en remettant le salon sur « Listed » sauf la première :
 
@@ -81,6 +81,14 @@ Courses acceptées, rares, et réparées en remettant le salon sur « Listed » 
 - si le transfert est ensuite perdu au choix d'une branche, le sel est effacé pour de bon ;
 - un commit « Listed(None) » perdu laisse le salon listé dans son état, sel effacé ;
 - un modérateur dont l'entrée a été chassée de son répertoire répond `NotListedByOwner` à tort.
+
+### Salons publics
+
+La clé de celui qui a créé l'entrée est la seule à pouvoir la signer : le salon garde la même entrée après `/owner`.
+
+- Tant qu'il suit le salon, le créateur signe l'entrée, qui nomme alors le nouveau owner. Il n'envoie de présence que s'il est encore owner ou modérateur du salon.
+- Un ancien owner ne peut quitter le salon (`HandoverPending`) qu'une fois le transfert détenu par un pair (tête de sa chaîne, comparée toutes les 60 s, ou opération d'un autre signée à la suite) et, pour le créateur, l'entrée à jour signée.
+- Une fois parti, il n'annonce, ne signe et ne publie plus rien pour ce salon. L'entrée, plus jamais signée, reste jusqu'à 30 jours après sa dernière signature, sans les changements de sujet ni de modérateurs faits ensuite ; le nouveau owner ne peut pas relister le salon sous cet identifiant.
 
 ## Mesures du banc
 

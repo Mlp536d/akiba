@@ -186,7 +186,8 @@ Depuis l'[ADR 0017](decisions/0017-lobby-liste-des-salons.md), le lobby n'est pl
   - des identités multiples peuvent remplir les 50 demandes d'un salon ou les 200 d'un nœud, ou les 64 places de liaisons publiques ;
   - `state.owner` n'est pas prouvé à un nouveau venu : un modérateur au client modifié qui garde un ancien KeyPackage du owner pourrait fabriquer un autre salon au nom de ce owner ;
   - un auteur qui signe deux opérations à la même place est départagé par l'empreinte, et un ancien owner peut défaire son propre `/owner` ou son abandon ;
-  - un modérateur retiré reste nommé dans l'entrée jusqu'à sa republication, et un salon retiré de la liste y reste chez les autres jusqu'à 30 jours, « offline » ;
+  - un modérateur retiré reste nommé dans l'entrée jusqu'à sa republication, et un salon retiré de la liste y reste chez les autres jusqu'à 30 jours, « offline » (l'interrupteur le dit) ;
+  - quand le créateur d'un salon public le quitte après `/owner`, son entrée n'est plus signée : le salon sort de la liste au bout de 30 jours au plus (ADR 0020) ;
   - les services public et privés d'un client montent et tombent ensemble : un contact pourrait rapprocher les deux adresses par leurs heures ;
   - la liste des autres limites est dans l'ADR 0020.
 

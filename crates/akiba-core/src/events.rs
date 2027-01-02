@@ -265,6 +265,10 @@ pub struct RoomView {
     pub name: RoomName,
     pub topic: Topic,
     pub settings: RoomSettings,
+    /// What "Listed in the lobby" shows: for the owner, whether this profile
+    /// is the one listing the room (not so after `/owner`, until it lists it
+    /// again); for the others, what the settings say.
+    pub on_lobby: bool,
     pub status: RoomStatus,
     /// `None` once out of the room.
     pub my_role: Option<Role>,
@@ -670,6 +674,10 @@ pub enum UserError {
     /// The owner of a public room hands it over before leaving it.
     #[error("You own this room: hand it over with /owner before leaving it")]
     OwnerCannotLeave,
+    /// Leaving now would lose the handover, or the listing that names the new
+    /// owner.
+    #[error("Nobody has the handover yet: try leaving again in a minute")]
+    HandoverPending,
     /// Three knocks at this room, or eight in all, wait already.
     #[error("Your requests to enter wait already: try again later")]
     TooManyKnocks,

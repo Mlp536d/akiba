@@ -2561,6 +2561,7 @@ fn room(id: RoomId, name: &str, me: &PublicIdentity, members: Vec<RoomMember>) -
         name: RoomName::parse(name).unwrap(),
         topic: Topic::parse("").unwrap(),
         settings: RoomSettings::default(),
+        on_lobby: false,
         status: RoomStatus::Active,
         my_role: members.iter().find(|m| m.identity == *me).map(|m| m.role),
         me: *me,
@@ -3063,6 +3064,7 @@ fn a_removed_room_is_read_only_and_says_by_whom() {
         name: RoomName::parse("#family").unwrap(),
         topic: Topic::parse("").unwrap(),
         settings: RoomSettings::default(),
+        on_lobby: false,
         status,
         my_role: None,
         me: main.me,
@@ -3713,12 +3715,18 @@ fn the_listed_switch_takes_a_room_off_the_lobby() {
     let members = vec![member(main.me, "kenji", Role::Owner, true)];
     let mut view = room(family, "#family", &main.me, members);
     view.settings.listed = Some(ListingId([7; 32]));
-    main.event(Event::Rooms(vec![view]));
+    view.on_lobby = true;
+    main.event(Event::Rooms(vec![view.clone()]));
     main.app.click("#family, private room");
     main.app.click("Room settings");
-    main.shows(&["name, topic and owner, never members"]);
+    main.shows(&["owner, moderators; no members", "Off: stays up to 30 days."]);
     main.app.click("Listed in the lobby, on");
     assert_eq!(main.change_in(family), RoomOp::Listed(None));
+    // Handed over: listed in the state, by nobody. A click lists it.
+    view.on_lobby = false;
+    main.event(Event::Rooms(vec![view]));
+    main.app.click("Listed in the lobby, off");
+    assert!(matches!(main.change_in(family), RoomOp::Listed(Some(_))));
 }
 
 #[test]

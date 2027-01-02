@@ -879,7 +879,11 @@ async fn after_a_transfer_the_former_owner_lists_no_more() {
         wait_all(&mut [&mut yuki], s(300), online).await,
         "not listed"
     );
+    assert!(kenji.room_in().is_some_and(|r| r.on_lobby), "not shown on");
     tea_handed_to_lina(&mut kenji, &mut lina, room).await;
+    // The new owner does not list it: shown off, whatever the state holds.
+    let view = lina.room_in().expect("lina is in");
+    assert!(view.settings.listed.is_some() && !view.on_lobby);
     // Nobody announces the room any more: offline until lina lists it.
     let offline = |n: &Node| n.directory.iter().all(|e| !e.online);
     let limit = PRESENCE_TIMEOUT + s(120);
@@ -890,6 +894,14 @@ async fn after_a_transfer_the_former_owner_lists_no_more() {
     tokio::time::sleep(s(120)).await;
     yuki.drain();
     assert!(yuki.directory.iter().all(|e| !e.online), "online again");
+    // lina lists it: a click on "off".
+    let op = RoomOp::Listed(Some(ListingId([0; 32])));
+    lina.command(Command::ChangeRoom { room, op }).await;
+    let on = |n: &Node| n.room_in().is_some_and(|r| r.on_lobby);
+    assert!(
+        wait_first(&mut [&mut lina, &mut kenji], s(60), on).await,
+        "not shown on"
+    );
     let dir = kenji.stop().await;
     assert!(!keeps_salt(&dir, &room), "the former owner keeps his salt");
     lina.quit().await;

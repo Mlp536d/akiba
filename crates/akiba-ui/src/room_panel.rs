@@ -273,7 +273,7 @@ impl RoomPanel {
     /// the listing is drawn by the core, whatever is given here.
     pub fn toggle_listed(&self, talk: &Conversations) -> Option<Command> {
         let room = self.settings.filter(|room| talk.owns(room))?;
-        let on = talk.room_view(&room)?.settings.listed.is_some();
+        let on = talk.room_view(&room)?.on_lobby;
         let op = RoomOp::Listed((!on).then_some(ListingId([0; 32])));
         Some(Command::ChangeRoom { room, op })
     }
@@ -454,7 +454,7 @@ impl RoomPanel {
             view.set_ephemeral_only(shown.settings.ephemeral_since.is_some());
             view.set_history(shown.settings.history);
             view.set_moderator_required(shown.settings.moderator_required);
-            view.set_listed(shown.settings.listed.is_some());
+            view.set_listed(shown.on_lobby);
             let max = shown.settings.max_lifetime;
             view.set_max_lifetime(spell_lifetime(max).into());
             view.set_topic(shown.topic.as_str().into());

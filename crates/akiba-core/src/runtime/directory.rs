@@ -380,6 +380,20 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         self.directory.announced.entry(id).or_insert(announced);
     }
 
+    /// Whether a listing of this node is still being solved.
+    pub(super) fn listing_pending(&self, id: &ListingId) -> bool {
+        matches!(
+            self.directory.announced.get(id),
+            Some(Announced {
+                role: Role::Owner {
+                    solving: Some(_),
+                    ..
+                },
+                ..
+            })
+        )
+    }
+
     /// No longer announces this room: what others hold of it ends with time.
     pub(super) fn unlist_room(&mut self, id: &ListingId) {
         self.directory.announced.remove(id);
@@ -489,6 +503,14 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
             };
             let listing = &listing.listing;
             if listing.owner != me && !listing.moderators.contains(&me) {
+                continue;
+            }
+            // Who listed a public room and holds no role in it any more
+            // still signs its listing, and is not present for it.
+            if listing.kind == ListingKind::Public
+                && listing.owner == me
+                && !self.public_rooms.staffs(id, &me)
+            {
                 continue;
             }
             let present = match listing.kind {
