@@ -127,6 +127,8 @@ struct Held {
     /// pushed out of them by others is still held to [`BEACON_INTERVAL`].
     /// The owner and its moderators at most, dropped with the entry.
     rates: HashMap<PublicIdentity, Rated>,
+    /// Of a room followed here: see [`Directory::offer_followed`].
+    followed: bool,
 }
 
 impl Held {
@@ -206,8 +208,32 @@ impl Directory {
             .min()
     }
 
+    /// Which entry leaves first when the book is full: those with no recent
+    /// beacon, then the oldest signature, a date ahead counting as `now`.
+    /// `true`: one neither followed nor with a recent beacon.
+    fn weakest(&self, now: Timestamp) -> Option<(bool, Timestamp, ListingId)> {
+        (self.entries.iter())
+            .map(|(id, held)| {
+                let kept = held.followed || !held.current(now).is_empty();
+                (kept, held.listing.listing.signed_at.min(now), *id)
+            })
+            .min()
+            .map(|(kept, at, id)| (!kept, at, id))
+    }
+
+    /// [`Directory::offer_listing`], for the listing kept with a room followed
+    /// here: it is the last to leave a full book, and enters one however old
+    /// where an entry has neither a recent beacon nor this.
+    pub fn offer_followed(&mut self, signed: SignedListing, now: Timestamp) -> Offer {
+        self.offer(signed, now, true)
+    }
+
     /// Checks `signed` and keeps it if it is new: see [`Offer`].
     pub fn offer_listing(&mut self, signed: SignedListing, now: Timestamp) -> Offer {
+        self.offer(signed, now, false)
+    }
+
+    fn offer(&mut self, signed: SignedListing, now: Timestamp, followed: bool) -> Offer {
         let listing = &signed.listing;
         let (id, owner, signed_at) = (listing.id, listing.owner, listing.signed_at);
         if is_ahead(signed_at, now) {
@@ -226,6 +252,9 @@ impl Directory {
         if replaces
             .is_some_and(|held| held.key == key || signed_at <= held.listing.listing.signed_at)
         {
+            if followed && let Some(held) = self.entries.get_mut(&id) {
+                held.followed = true;
+            }
             return Offer::Old;
         }
         // Which one leaves for it, if one must: decided before the checks,
@@ -234,18 +263,20 @@ impl Directory {
         if replaces.is_none() {
             let owned = |held: &Held| held.listing.listing.owner == owner;
             let count = self.entries.values().filter(|h| owned(h)).count();
-            let oldest = if count >= MAX_PER_OWNER {
-                self.oldest(owned)
-            } else if self.entries.len() >= MAX_ENTRIES {
-                self.oldest(|_| true)
-            } else {
-                None
-            };
-            if let Some((at, oldest)) = oldest {
-                if (signed_at, id) <= (at, oldest) {
+            if count >= MAX_PER_OWNER {
+                if let Some((at, oldest)) = self.oldest(owned) {
+                    if (signed_at, id) <= (at, oldest) {
+                        return Offer::Old;
+                    }
+                    leaves = Some(oldest);
+                }
+            } else if self.entries.len() >= MAX_ENTRIES
+                && let Some((weak, at, weakest)) = self.weakest(now)
+            {
+                if !(followed && weak) && (signed_at.min(now), id) <= (at, weakest) {
                     return Offer::Old;
                 }
-                leaves = Some(oldest);
+                leaves = Some(weakest);
             }
         }
         if let Err(e) = signed.verify() {
@@ -255,9 +286,10 @@ impl Directory {
             self.entries.remove(&oldest);
         }
         // The beacons and the pace of those still named stay.
-        let (mut announcers, mut rates) = (self.entries.remove(&id))
-            .map(|held| (held.announcers, held.rates))
-            .unwrap_or_default();
+        let (mut announcers, mut rates, followed) = match self.entries.remove(&id) {
+            Some(held) => (held.announcers, held.rates, followed || held.followed),
+            None => (HashMap::new(), HashMap::new(), followed),
+        };
         let named = |who: &PublicIdentity| *who == owner || signed.listing.moderators.contains(who);
         announcers.retain(|who, _| named(who));
         rates.retain(|who, _| named(who));
@@ -268,6 +300,7 @@ impl Directory {
                 key,
                 announcers,
                 rates,
+                followed,
             },
         );
         self.changed = true;

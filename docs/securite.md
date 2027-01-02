@@ -173,7 +173,7 @@ Depuis l'[ADR 0017](decisions/0017-lobby-liste-des-salons.md), le lobby n'est pl
 
 - **Pas de chiffrement de bout en bout** : n'importe qui peut entrer dans un salon public. Ses messages et ses opérations (sujet, rôles, bannissements, silences) sont signés en Ed25519. Les liaisons ne sont chiffrées que par Tor.
 - **Service public** : renouvelé à chaque session, ouvert sans autorisation. Il porte la liste, les salons publics et les demandes d'entrée. Les liaisons de la liste et des demandes ne nomment personne ; celles d'un salon public prouvent l'identité des deux côtés, liée à l'adresse appelée, et un salon où l'on n'est pas ne répond rien.
-- **Liste** : chaque entrée est signée par son owner, avec une preuve de travail de 3 s ; les présences (adresse de session, clé de contact) par le owner ou un modérateur qu'elle nomme. Fausse signature ou fausse preuve : la liaison est coupée. 30 jours, 3 entrées par owner, 2 000 en tout, une présence relayée par 30 s au plus, « offline » après 3 min. Tout reste en mémoire.
+- **Liste** : chaque entrée est signée par son owner, avec une preuve de travail de 3 s ; les présences (adresse de session, clé de contact) par le owner ou un modérateur qu'elle nomme. Fausse signature ou fausse preuve : la liaison est coupée. 30 jours, 3 entrées par owner, 2 000 en tout (au plafond, les entrées sans présence récente partent d'abord), une présence relayée par 30 s au plus, « offline » après 3 min. Tout reste en mémoire.
 - **Preuve de travail** : 0,2 s par message public, 3 s par entrée et par demande, 1 min par identité (une fois). Vérifiée avant tout relais, sans code machine fait d'une graine choisie par l'expéditeur.
 - **Avant de relayer** : signature, preuve de travail, limite de débit et liste des bannis.
 - **Messages d'un salon public** : texte seul, 300 caractères, ni fichier ni image au plan 5. Le salon n'est ouvert que si son owner ou un modérateur est en ligne (présence signée).
@@ -189,6 +189,7 @@ Depuis l'[ADR 0017](decisions/0017-lobby-liste-des-salons.md), le lobby n'est pl
   - un modérateur retiré reste nommé dans l'entrée jusqu'à sa republication, et un salon retiré de la liste y reste chez les autres jusqu'à 30 jours, « offline » (l'interrupteur le dit) ;
   - quand le créateur d'un salon public le quitte après `/owner`, son entrée n'est plus signée : le salon sort de la liste au bout de 30 jours au plus (ADR 0020) ;
   - les services public et privés d'un client montent et tombent ensemble : un contact pourrait rapprocher les deux adresses par leurs heures ;
+  - une inondation d'entrées d'identités gratuites peut encore cacher à un nœud dont l'annuaire est plein un salon dont il ne connaît aucune présence ;
   - la liste des autres limites est dans l'ADR 0020.
 
 ### Messages éphémères et permanents

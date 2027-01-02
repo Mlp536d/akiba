@@ -360,33 +360,70 @@ fn a_fourth_listing_of_the_same_owner_replaces_the_oldest() {
     assert_eq!(directory.entries(now).len(), 4);
 }
 
+/// `count` listings, one owner each, the `n`th signed at `at(n)`.
+fn many(count: u16, at: impl Fn(u16) -> Timestamp + Sync) -> Vec<SignedListing> {
+    let make = |n: u16| listed(&person(100 + n), 1, at(n));
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()) as u16;
+    let mut all: Vec<(u16, SignedListing)> = std::thread::scope(|scope| {
+        let make = &make;
+        let workers: Vec<_> = (0..threads)
+            .map(|w| {
+                scope.spawn(move || {
+                    (1..=count)
+                        .filter(|n| n % threads == w)
+                        .map(|n| (n, make(n)))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        (workers.into_iter())
+            .flat_map(|w| w.join().unwrap())
+            .collect()
+    });
+    all.sort_by_key(|(n, _)| *n);
+    all.into_iter().map(|(_, l)| l).collect()
+}
+
+#[test]
+fn a_flood_pushes_out_neither_the_rooms_present_nor_those_followed() {
+    fast_request_work_for_tests();
+    let earlier = Timestamp(T.0 - 24 * 3600 * 1000);
+    // Dated ahead, as far as is taken: it counts as signed now.
+    let flood = many(MAX_ENTRIES as u16, |_| after(T, s(240)));
+    let mut directory = Directory::new();
+    let present = listed(&kenji(), 1, earlier);
+    assert_eq!(directory.offer_listing(present.clone(), T), Offer::New);
+    let by_kenji = beacon(&kenji(), &present, T);
+    assert_eq!(directory.offer_beacon(by_kenji, T), Offer::New);
+    let followed = listed(&lina(), 1, earlier);
+    assert_eq!(directory.offer_followed(followed.clone(), T), Offer::New);
+
+    for listing in flood {
+        directory.offer_listing(listing, T);
+    }
+    assert_eq!(directory.len(), MAX_ENTRIES);
+    let held = ids(&directory.entries(T));
+    assert!(held.contains(&present.listing.id), "a room present left");
+    assert!(held.contains(&followed.listing.id), "a room followed left");
+    // Dating ahead wins nothing over a listing signed now.
+    let now_one = listed(&sam(), 1, T);
+    assert_eq!(directory.offer_listing(now_one, T), Offer::New);
+    // One followed comes back into a full book, however old.
+    let back = listed(&noor(), 1, earlier);
+    assert_eq!(directory.offer_listing(back.clone(), T), Offer::Old);
+    assert_eq!(directory.offer_followed(back.clone(), T), Offer::New);
+    assert!(ids(&directory.entries(T)).contains(&back.listing.id));
+    assert_eq!(directory.len(), MAX_ENTRIES);
+}
+
 #[test]
 fn the_directory_holds_at_most_2000_entries() {
     assert_eq!(MAX_ENTRIES, 2000);
     fast_request_work_for_tests();
     let now = after(T, s(10_000));
     // One owner each, signed a second apart: the first is the oldest.
-    let make = |n: u16| listed(&person(100 + n), 1, after(T, s(u64::from(n))));
-    let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
     let count = MAX_ENTRIES as u16 + 2;
-    let mut all: Vec<(u16, SignedListing)> = std::thread::scope(|scope| {
-        let workers: Vec<_> = (0..threads as u16)
-            .map(|w| {
-                scope.spawn(move || {
-                    (1..=count)
-                        .filter(|n| n % threads as u16 == w)
-                        .map(|n| (n, make(n)))
-                        .collect::<Vec<_>>()
-                })
-            })
-            .collect();
-        workers
-            .into_iter()
-            .flat_map(|w| w.join().unwrap())
-            .collect()
-    });
-    all.sort_by_key(|(n, _)| *n);
-    let mut all = all.into_iter().map(|(_, l)| l);
+    let mut all = many(count, |n| after(T, s(u64::from(n)))).into_iter();
     let mut directory = Directory::new();
     let first: Vec<SignedListing> = all.by_ref().take(MAX_ENTRIES).collect();
     for listing in &first {

@@ -472,7 +472,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
     /// announces the room.
     pub(super) fn offer_kept_listing(&mut self, listing: SignedListing) {
         let wall = self.local.clock.wall();
-        let offer = self.directory.book.offer_listing(listing, wall);
+        let offer = self.directory.book.offer_followed(listing, wall);
         if offer != Offer::New {
             debug!(?offer, "kept listing not taken");
         }
