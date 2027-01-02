@@ -9,7 +9,7 @@ use std::collections::HashSet;
 use std::rc::Rc;
 
 use akiba_core::directory::Entry;
-use akiba_core::events::{Command, KnockView, PublicRoomView, RequestView, UserError};
+use akiba_core::events::{Command, ContactView, KnockView, PublicRoomView, RequestView, UserError};
 use akiba_proto::identity::{Fingerprint, Nick, PublicIdentity};
 use akiba_proto::listing::{ListingId, ListingKind};
 use akiba_proto::message::{RoomId, Timestamp};
@@ -115,9 +115,24 @@ impl Conversations {
 
     /// Whoever was heard in this public room as `sam`, `sam#a3f9` or `#a3f9`.
     pub(crate) fn find_author(&self, id: &RoomId, typed: &str) -> Result<PublicIdentity, String> {
-        let heard = self.authors.get(id).into_iter().flatten().copied();
-        let found = self.find_person(heard, typed)?;
+        let found = self.match_author(id, typed)?;
         found.ok_or_else(|| format!("{typed} has not written in this room."))
+    }
+
+    pub(crate) fn match_author(
+        &self,
+        id: &RoomId,
+        typed: &str,
+    ) -> Result<Option<PublicIdentity>, String> {
+        let heard = self.authors.get(id).into_iter().flatten().copied();
+        self.find_person(heard, typed)
+    }
+
+    /// A contact who is called like this and is not `who`: the name alone may
+    /// mean them, so the fingerprint must say which.
+    pub(crate) fn contact_called(&self, name: &Nick, who: &PublicIdentity) -> Option<&ContactView> {
+        let mut others = self.contacts.iter().filter(|c| c.identity != *who);
+        others.find(|c| c.local_name.looks_like(name))
     }
 
     /// Never a guess: several that match are named for the person to choose.
@@ -147,7 +162,17 @@ impl Conversations {
             .collect();
         match matching.as_slice() {
             [] => Ok(None),
-            [one] => Ok(Some(*one)),
+            [one] => {
+                let contact = nick.as_ref().filter(|_| prefix.is_none());
+                match contact.and_then(|name| self.contact_called(name, one)) {
+                    Some(contact) => Err(format!(
+                        "Which one? {} has not written in this room. To name this one, write {name}#{}.",
+                        self.label(contact),
+                        one.fingerprint()
+                    )),
+                    None => Ok(Some(*one)),
+                }
+            }
             several => {
                 let names = several.iter().map(|who| self.public_name(who, false));
                 let names: Vec<_> = names.collect();
@@ -312,6 +337,21 @@ impl Lobby {
         let key = key.trim_start_matches('#');
         let named = self.entries.iter().filter(|e| e.listing.name == name);
         let named: Vec<_> = named.collect();
+        let both = [ListingKind::Public, ListingKind::Listed]
+            .iter()
+            .all(|kind| named.iter().any(|e| e.listing.kind == *kind));
+        if both && key.is_empty() {
+            let of = |kind| {
+                let found = named.iter().filter(|e| e.listing.kind == kind);
+                let names: Vec<_> = found.map(|e| owner_key(e)).collect();
+                names.join(" or of ")
+            };
+            return Err(format!(
+                "Which one? {name} is public of {} and private of {}. Write /join {name} or /knock {name}, and the start of the fingerprint.",
+                of(ListingKind::Public),
+                of(ListingKind::Listed)
+            ));
+        }
         let candidates: Vec<&Entry> = (named.iter().copied())
             .filter(|e| e.listing.kind == wanted)
             .filter(|e| {
@@ -346,6 +386,7 @@ impl Lobby {
     /// start of the fingerprint.
     pub fn find_request(
         &self,
+        talk: &Conversations,
         room: RoomId,
         who: &str,
         key: &str,
@@ -362,7 +403,18 @@ impl Lobby {
             .collect();
         match matching.as_slice() {
             [] => Err(format!("{name} has not asked to join this room.")),
-            [one] => Ok(one.who),
+            [one] => {
+                let contact = nick.as_ref().filter(|_| prefix.is_empty());
+                match contact.and_then(|name| talk.contact_called(name, &one.who)) {
+                    Some(contact) => Err(format!(
+                        "Which one? {} has not asked to join. To answer this one, write {}#{}.",
+                        talk.label(contact),
+                        one.nick,
+                        one.who.fingerprint()
+                    )),
+                    None => Ok(one.who),
+                }
+            }
             several => {
                 let names = several
                     .iter()

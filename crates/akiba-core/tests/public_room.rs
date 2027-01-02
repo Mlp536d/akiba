@@ -2099,6 +2099,11 @@ async fn a_new_owner_keeps_a_public_room_open() {
     let net = MemNetwork::new();
     let clock = TokioClock(Instant::now());
     let (mut nodes, tea) = kenji_and_lina_in_tea(&net, &clock).await;
+    let owned = |nodes: &[Node]| {
+        let of = |n: &Node| n.room("tea").is_some_and(|r| r.owned);
+        nodes.iter().map(of).collect::<Vec<_>>()
+    };
+    assert_eq!(owned(&nodes), [true, false]);
     let op = RoomOp::Transfer(nodes[1].me);
     nodes[0]
         .command(Command::ChangeRoom { room: tea, op })
@@ -2107,6 +2112,12 @@ async fn a_new_owner_keeps_a_public_room_open() {
     assert!(
         wait_named(&mut nodes, lina_id).await,
         "the listing does not name the new owner"
+    );
+    assert!(
+        wait_all(&mut nodes, s(60), |n| n
+            .room("tea")
+            .is_some_and(|r| r.owned == (n.me == lina_id)))
+        .await
     );
     // kenji goes: lina, the owner now, keeps the room open.
     nodes.remove(0).quit().await;

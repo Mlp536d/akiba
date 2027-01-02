@@ -337,6 +337,8 @@ pub struct PublicRoomView {
     pub name: RoomName,
     pub topic: Topic,
     pub owner: PublicIdentity,
+    /// This profile is that owner: it cannot just leave.
+    pub owned: bool,
     /// It takes messages: its owner or a moderator is online.
     pub open: bool,
     /// Those present, as their attendances say, this profile included.

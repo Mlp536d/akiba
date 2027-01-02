@@ -8,6 +8,8 @@ use akiba_proto::message::{Lifetime, MessageMode};
 
 /// What `/eph` takes after it.
 pub const LIFETIME_HINT: &str = "Use 1h, 4h, 8h, 12h or 24h";
+/// For an option `/create` does not have.
+pub const CREATE_HINT: &str = "Unknown option: use -private or -listed";
 
 #[derive(Clone, PartialEq, Eq)]
 pub enum ParsedInput {
@@ -136,6 +138,8 @@ pub fn parse(input: &str) -> ParsedInput {
             let (kind, name) = match flag.to_ascii_lowercase().as_str() {
                 "-private" => (RoomKind::Unlisted, name),
                 "-listed" => (RoomKind::Listed, name),
+                // A mistyped option would otherwise list a public room.
+                _ if flag.starts_with('-') => return ParsedInput::Wrong(CREATE_HINT),
                 _ => (RoomKind::Public, rest.as_str()),
             };
             let name = name.to_owned();
@@ -306,6 +310,17 @@ mod tests {
         ] {
             let name = "#x".to_owned();
             assert_eq!(parse(input), ParsedInput::Create { kind, name });
+        }
+    }
+
+    #[test]
+    fn create_refuses_an_unknown_option() {
+        for input in ["/create -privatefamily", "/create -secret #x", "/create -"] {
+            let parsed = parse(input);
+            assert!(
+                matches!(parsed, ParsedInput::Wrong(_)),
+                "{input}: {parsed:?}"
+            );
         }
     }
 }

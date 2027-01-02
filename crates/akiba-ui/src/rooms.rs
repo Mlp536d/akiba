@@ -289,15 +289,28 @@ impl Conversations {
 
     /// The member named `sam` or `sam#a3f9`, or why there is not exactly one.
     pub fn find_member(&self, id: &RoomId, typed: &str) -> Result<PublicIdentity, String> {
+        let found = self.match_member(id, typed)?;
+        found.ok_or_else(|| match self.public_view(id) {
+            Some(_) => format!("{typed} has not written in this room."),
+            None => format!("{typed} is not in this room."),
+        })
+    }
+
+    /// As [`Self::find_member`], but nobody being called so is not an error: only
+    /// not being able to tell who is.
+    pub(crate) fn match_member(
+        &self,
+        id: &RoomId,
+        typed: &str,
+    ) -> Result<Option<PublicIdentity>, String> {
         if self.public_view(id).is_some() {
-            return self.find_author(id, typed);
+            return self.match_author(id, typed);
         }
         let room = self
             .room_view(id)
             .ok_or("You are not in this room any more.")?;
         let people = room.members.iter().map(|m| (m.identity, m.nick.clone()));
-        let found = self.find_among(room, typed, people.collect())?;
-        found.ok_or_else(|| format!("{typed} is not in this room."))
+        self.find_among(room, typed, people.collect())
     }
 
     /// The person banned here as `sam` or `sam#a3f9`.
@@ -338,21 +351,17 @@ impl Conversations {
         match matching.as_slice() {
             [] => Ok(None),
             // The name of a contact who is not this member: the key must say which.
-            [one] if prefix.is_none() => {
-                let contacts = self.contacts.iter();
-                let mut contacts = contacts.filter(|c| c.identity != *one);
-                match contacts.find(|c| c.local_name.looks_like(&name)) {
-                    Some(contact) => Err(format!(
-                        "Which one? {} is not in this room. To name the member, write {}#{}.",
-                        self.label(contact),
-                        self.base_name(room, one)
-                            .map(|n| n.to_string())
-                            .unwrap_or_default(),
-                        one.fingerprint()
-                    )),
-                    None => Ok(Some(*one)),
-                }
-            }
+            [one] if prefix.is_none() => match self.contact_called(&name, one) {
+                Some(contact) => Err(format!(
+                    "Which one? {} is not in this room. To name the member, write {}#{}.",
+                    self.label(contact),
+                    self.base_name(room, one)
+                        .map(|n| n.to_string())
+                        .unwrap_or_default(),
+                    one.fingerprint()
+                )),
+                None => Ok(Some(*one)),
+            },
             [one] => Ok(Some(*one)),
             several => {
                 let names = several.iter().map(|who| {
@@ -518,8 +527,20 @@ impl Conversations {
                 .is_some_and(|r| r.status == RoomStatus::Active)
     }
 
+    /// Leaving a public room drops its record: its owner would lose it for good.
+    pub fn cannot_leave(&self, id: &RoomId) -> Option<String> {
+        let room = self.public_view(id).filter(|room| room.owned)?;
+        let name = &room.name;
+        Some(format!(
+            "You own {name}: hand it over with /owner and a nickname before leaving."
+        ))
+    }
+
     /// What happens next if this person leaves.
     pub fn leave_question(&self, id: &RoomId) -> Option<String> {
+        if let Some(why) = self.cannot_leave(id) {
+            return Some(why);
+        }
         if let Some(room) = self.public_view(id) {
             return Some(format!(
                 "Leave {}? You can join it again from the lobby.",

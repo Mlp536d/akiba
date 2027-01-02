@@ -702,6 +702,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
                     name: state.name.clone(),
                     topic: state.topic.clone(),
                     owner: state.owner.unwrap_or(room.listing.listing.owner),
+                    owned: state.owner.unwrap_or(room.listing.listing.owner) == me,
                     open: self.public_open(&room.listing.listing, state, wall),
                     present: present_with(&run.live, wall, &me),
                 })

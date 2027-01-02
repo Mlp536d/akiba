@@ -182,7 +182,14 @@ fn wire_main(app: &AppWindow, main: &Rc<RefCell<MainScreen>>) {
     talk.on_close_create(act(weak(), MainScreen::close_create));
     talk.on_create_room(take(weak(), MainScreen::create_room));
     talk.on_forget(act(weak(), MainScreen::forget));
-    talk.on_leave(act(weak(), MainScreen::leave));
+    let (window, left) = (weak(), main.clone());
+    talk.on_leave(move || {
+        if let Some(app) = window.upgrade() {
+            let mut main = left.borrow_mut();
+            app.set_notice(main.leave().err().unwrap_or_default().into());
+            main.refresh(&app);
+        }
+    });
     talk.on_choose_mode(at(weak(), MainScreen::choose_mode));
     let (window, submitted) = (weak(), main.clone());
     talk.on_submit(move |line| {

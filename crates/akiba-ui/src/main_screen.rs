@@ -422,23 +422,30 @@ impl MainScreen {
             }
             ParsedInput::Admit { who, key } => {
                 let room = in_room("/admit")?;
-                let who = self
-                    .lobby
-                    .find_request(room, &typed("/admit", who)?, &key)?;
+                let who =
+                    self.lobby
+                        .find_request(&self.talk, room, &typed("/admit", who)?, &key)?;
                 self.command([Command::Admit { room, who }]);
             }
             ParsedInput::Deny { who, key } => {
                 let room = in_room("/deny")?;
-                let who = self.lobby.find_request(room, &typed("/deny", who)?, &key)?;
+                let who = self
+                    .lobby
+                    .find_request(&self.talk, room, &typed("/deny", who)?, &key)?;
                 self.command([Command::Deny { room, who }]);
             }
             ParsedInput::Ignore(who) => {
                 let typed = typed("/ignore", who)?;
                 // Someone of the room on screen, else one of the contacts.
-                let member = room.map(|room| self.talk.find_member(&room, &typed));
-                let who = match member {
-                    Some(Ok(who)) => who,
-                    Some(Err(why)) => self.talk.find(&typed).map_err(|_| why)?,
+                // A contact only when nobody in the room is called so.
+                let who = match room {
+                    Some(room) => match self.talk.match_member(&room, &typed)? {
+                        Some(who) => who,
+                        None => self.talk.find(&typed).or_else(|_| {
+                            // Says why nobody in the room is meant.
+                            self.talk.find_member(&room, &typed)
+                        })?,
+                    },
                     None => self.talk.find(&typed)?,
                 };
                 self.command([Command::Ignore(who)]);
@@ -453,6 +460,9 @@ impl MainScreen {
                 let room = in_room("/part")?;
                 if !self.talk.room_writable(&room) {
                     return Err("You are not in this room any more.".into());
+                }
+                if let Some(why) = self.talk.cannot_leave(&room) {
+                    return Err(why);
                 }
                 // Typed, it is meant: only the owner is asked what comes next.
                 match self.talk.owns(&room) {
@@ -567,10 +577,15 @@ impl MainScreen {
     }
 
     /// Asked first by the window.
-    pub fn leave(&mut self) {
+    /// False, with why, when the room cannot be left.
+    pub fn leave(&mut self) -> Result<(), String> {
         if let Some((Talk::Room(room), _)) = self.shown {
+            if let Some(why) = self.talk.cannot_leave(&room) {
+                return Err(why);
+            }
             self.command([Command::LeaveRoom(room)]);
         }
+        Ok(())
     }
 
     /// Asked first by the window.
