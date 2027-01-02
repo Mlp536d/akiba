@@ -335,6 +335,8 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         self.directory
             .announced
             .insert(id, Announced { role, beacon });
+        // A copy heard before this node listed it: its own from now on.
+        self.directory.book.follow(&id);
         self.solve_listing(id);
         id
     }
@@ -396,7 +398,18 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
 
     /// No longer announces this room: what others hold of it ends with time.
     pub(super) fn unlist_room(&mut self, id: &ListingId) {
-        self.directory.announced.remove(id);
+        let removed = self.directory.announced.remove(id);
+        // Its own listing is followed no more, unless the room still is.
+        if matches!(
+            removed,
+            Some(Announced {
+                role: Role::Owner { .. },
+                ..
+            })
+        ) && !self.public_rooms.follows(id)
+        {
+            self.directory.book.unfollow(id);
+        }
     }
 
     /// Solves the work of the draft of `id` beside the runtime, dated now.
@@ -455,7 +468,8 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         // Announced again at once, with the listing.
         *beacon = None;
         let wall = self.local.clock.wall();
-        match self.directory.book.offer_listing(listing.clone(), wall) {
+        // On the followed path: no flood keeps it out of this node's book.
+        match self.directory.book.offer_followed(listing.clone(), wall) {
             Offer::New => {
                 debug!("own listing signed");
                 self.relay(None, &[id], &[]);
@@ -744,7 +758,22 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
             PublicBody::Listings(received) => {
                 for listing in received {
                     let key = listing.listing.id;
-                    match book.offer_listing(listing, wall) {
+                    // Of a room followed or listed here: on the followed
+                    // path, so no flood keeps it from coming back.
+                    let followed = self.public_rooms.follows(&key)
+                        || matches!(
+                            self.directory.announced.get(&key),
+                            Some(Announced {
+                                role: Role::Owner { .. },
+                                ..
+                            })
+                        );
+                    let offer = if followed {
+                        book.offer_followed(listing, wall)
+                    } else {
+                        book.offer_listing(listing, wall)
+                    };
+                    match offer {
                         Offer::New => listings.push(key),
                         Offer::Refused(reason) => forged |= reason.is_forged(),
                         Offer::Old => {}

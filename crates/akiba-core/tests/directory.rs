@@ -32,7 +32,7 @@ use akiba_proto::presence::PRESENCE_TIMEOUT;
 use akiba_proto::public::{
     MAX_PEERS, OnionKey, PublicBody, Purpose, XWING_PUBLIC_LEN, XWingPublic,
 };
-use akiba_proto::room::{RoomName, Topic};
+use akiba_proto::room::{RoomName, RoomOp, Topic};
 use akiba_proto::session::MAX_LOBBY_PEERS;
 use akiba_store::kdf::KdfParams;
 use akiba_store::profile::Profile;
@@ -405,7 +405,8 @@ fn a_flood_pushes_out_neither_the_rooms_present_nor_those_followed() {
     let held = ids(&directory.entries(T));
     assert!(held.contains(&present.listing.id), "a room present left");
     assert!(held.contains(&followed.listing.id), "a room followed left");
-    // Dating ahead wins nothing over a listing signed now.
+    // A date ahead counts as now: a listing signed now ties with it, and this
+    // one wins the tie by its identifier.
     let now_one = listed(&sam(), 1, T);
     assert_eq!(directory.offer_listing(now_one, T), Offer::New);
     // One followed comes back into a full book, however old.
@@ -477,16 +478,23 @@ fn a_book_of_followed_entries_refuses_every_other_one() {
     })
     .into_iter();
     let now = after(T, s(600));
-    for listing in followed.by_ref().take(MAX_ENTRIES) {
-        assert_eq!(directory.offer_followed(listing, now), Offer::New);
+    let first: Vec<SignedListing> = followed.by_ref().take(MAX_ENTRIES).collect();
+    for listing in &first {
+        assert_eq!(directory.offer_followed(listing.clone(), now), Offer::New);
     }
     let newer = listed(&sam(), 1, now);
     assert_eq!(directory.offer_listing(newer, now), Offer::Old);
+    // One followed, older than every one held, is not taken either.
+    let older = listed(&sam(), 2, T);
+    assert_eq!(directory.offer_followed(older, now), Offer::Old);
     // Between followed ones, the oldest signature leaves first.
     let last = followed.next().unwrap();
     assert_eq!(directory.offer_followed(last, now), Offer::New);
     assert_eq!(directory.len(), MAX_ENTRIES);
-    // A held one is marked without being offered again.
+    let held = ids(&directory.entries(now));
+    assert!(!held.contains(&first[0].listing.id));
+    assert!(held.contains(&first[1].listing.id));
+    // No entry held, nothing to mark.
     assert!(!directory.follow(&listed(&noor(), 9, T).listing.id));
 }
 
@@ -1027,6 +1035,126 @@ async fn a_room_joined_during_the_session_stays_through_a_flood_until_left() {
     let next = listed(&sam(), 1, clock.wall());
     send(&mut feeder, &PublicBody::Listings(vec![next])).await;
     assert!(wait_all(&mut nodes, s(30), |n| !holds_tea(n)).await);
+    for node in nodes {
+        node.quit().await;
+    }
+}
+
+/// A full book of newer entries, each with its beacon, sent on `feeder`.
+async fn flood_link(feeder: &mut tokio::io::DuplexStream, now: Timestamp) {
+    let (listings, beacons): (Vec<SignedListing>, Vec<SignedBeacon>) =
+        beaconed(MAX_ENTRIES as u16, now, now).into_iter().unzip();
+    for chunk in listings.chunks(7) {
+        send(feeder, &PublicBody::Listings(chunk.to_vec())).await;
+    }
+    tokio::time::sleep(s(11)).await;
+    for chunk in beacons.chunks(11) {
+        send(feeder, &PublicBody::Beacons(chunk.to_vec())).await;
+    }
+}
+
+/// The entries online but those of `ids`.
+fn online_besides(node: &Node, ids: &[ListingId]) -> usize {
+    (node.directory.iter())
+        .filter(|e| e.online && !ids.contains(&e.listing.id))
+        .count()
+}
+
+fn holds(node: &Node, id: ListingId) -> bool {
+    node.directory.iter().any(|e| e.listing.id == id)
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_rooms_a_node_lists_stay_through_a_flood_until_unlisted() {
+    let net = MemNetwork::new();
+    let clock = TokioClock(Instant::now());
+    let kenji = Node::start(net.transport(), "kenji", clock.clone()).await;
+    kenji.command(tea_room()).await;
+    kenji
+        .command(Command::CreateRoom {
+            name: RoomName::parse("#club").unwrap(),
+            kind: RoomKind::Listed,
+        })
+        .await;
+    let mut nodes = [kenji];
+    let both = |n: &Node| n.sees_online("tea") && n.sees_online("club");
+    assert!(wait_all(&mut nodes, s(60), both).await);
+    let id_of = |n: &Node, name: &str| {
+        let mut all = n.directory.iter();
+        let found = all.find(|e| e.listing.name.as_str() == name);
+        found.unwrap().listing.id
+    };
+    let (tea, club) = (id_of(&nodes[0], "tea"), id_of(&nodes[0], "club"));
+    let room = nodes[0].private_rooms[0];
+    tokio::time::sleep(s(1)).await;
+
+    let mut feeder = directory_link(&net, &nodes[0].public).await;
+    flood_link(&mut feeder, clock.wall()).await;
+    let full = |n: &Node| online_besides(n, &[tea, club]) >= MAX_ENTRIES - 2;
+    assert!(wait_all(&mut nodes, s(30), full).await);
+    // Newer than both, once the flood has its beacons: one of it leaves.
+    let late = listed(&sam(), 1, clock.wall());
+    let late_id = late.listing.id;
+    send(&mut feeder, &PublicBody::Listings(vec![late.clone()])).await;
+    assert!(wait_all(&mut nodes, s(30), |n| holds(n, late_id)).await);
+    assert!(holds(&nodes[0], tea), "the public room listed here left");
+    assert!(holds(&nodes[0], club), "the private room listed here left");
+
+    // Unlisted: its entry is an ordinary one again.
+    let op = RoomOp::Listed(None);
+    nodes[0].command(Command::ChangeRoom { room, op }).await;
+    // Past the window of the commit that unlists it; on a link of its own,
+    // the flood's being quiet by then.
+    tokio::time::sleep(s(60)).await;
+    let mut feeder = directory_link(&net, &nodes[0].public).await;
+    // Present too, so that the room unlisted is the oldest of its rank.
+    let heard = PublicBody::Beacons(vec![beacon(&sam(), &late, clock.wall())]);
+    send(&mut feeder, &heard).await;
+    let next = listed(&sam(), 2, clock.wall());
+    send(&mut feeder, &PublicBody::Listings(vec![next])).await;
+    assert!(wait_all(&mut nodes, s(30), |n| !holds(n, club)).await);
+    assert!(holds(&nodes[0], tea));
+    for node in nodes {
+        node.quit().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_expired_entry_of_a_followed_room_comes_back_into_a_flooded_book() {
+    let net = MemNetwork::new();
+    let clock = TokioClock(Instant::now());
+    let mut lina = Node::start(net.transport(), "lina", clock.clone()).await;
+
+    // A room whose listing is a minute from its 30 days.
+    let now = clock.wall();
+    let signed_at = Timestamp(now.0 - ms(LISTING_TTL) + ms(s(60)));
+    let old = listed(&orin(), 1, signed_at);
+    let tea = old.listing.id;
+    let mut stream = directory_link(&net, &lina.public).await;
+    send(&mut stream, &PublicBody::Listings(vec![old.clone()])).await;
+    let heard = PublicBody::Beacons(vec![beacon(&orin(), &old, now)]);
+    send(&mut stream, &heard).await;
+    let mut nodes = [lina];
+    assert!(wait_all(&mut nodes, s(30), |n| n.sees_online("tea")).await);
+    [lina] = nodes;
+    lina.command(Command::JoinListing(tea)).await;
+    let joined = |e: &Event| matches!(e, Event::PublicRooms(r) if !r.is_empty()).then_some(());
+    assert!(lina.wait_for(s(30), joined).await.is_some(), "not joined");
+    let mut nodes = [lina];
+    assert!(wait_all(&mut nodes, s(120), |n| !holds(n, tea)).await);
+
+    // Its owner signs it again, then the flood comes, newer than that.
+    let renewed = listed(&orin(), 1, clock.wall());
+    tokio::time::sleep(s(1)).await;
+    let mut feeder = directory_link(&net, &nodes[0].public).await;
+    flood_link(&mut feeder, clock.wall()).await;
+    let full = |n: &Node| online_besides(n, &[tea]) >= MAX_ENTRIES;
+    assert!(wait_all(&mut nodes, s(30), full).await);
+    send(&mut feeder, &PublicBody::Listings(vec![renewed])).await;
+    assert!(
+        wait_all(&mut nodes, s(30), |n| holds(n, tea)).await,
+        "the followed room did not come back"
+    );
     for node in nodes {
         node.quit().await;
     }

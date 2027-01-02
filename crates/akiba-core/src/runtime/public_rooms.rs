@@ -98,6 +98,11 @@ pub(super) struct PublicRooms {
 }
 
 impl PublicRooms {
+    /// Whether the room of `id` is followed here.
+    pub(super) fn follows(&self, id: &ListingId) -> bool {
+        self.book.get(id).is_some()
+    }
+
     /// Whether `me` owns or moderates this room followed, as its chain says,
     /// and is not put out of it.
     pub(super) fn staffs(&self, id: &ListingId, me: &PublicIdentity) -> bool {
@@ -684,7 +689,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
             let Some(listing) = self.directory.book().listing(id).cloned() else {
                 continue;
             };
-            // Learnt again after its 30 days, it is marked again.
+            // Held before the room was followed here: marked now.
             if self.public_rooms.book.get(id).is_some() {
                 self.follow_listing(listing.clone());
             }

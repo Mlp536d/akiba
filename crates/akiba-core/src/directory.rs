@@ -236,12 +236,15 @@ impl Directory {
             .min()
     }
 
-    /// [`Directory::offer_listing`], for the listing of a room followed here.
-    /// A full book takes it, however old, in place of an entry not followed;
-    /// where all are followed, only if newer than the oldest of them. Once
-    /// held, no entry not followed takes its place in a full book. Only the
-    /// cap of [`MAX_PER_OWNER`], by its own owner's newer listings, and its
-    /// [`LISTING_TTL`] drop it.
+    /// [`Directory::offer_listing`], for the listing of a room followed or
+    /// listed here. A full book takes it, whatever its age within
+    /// [`LISTING_TTL`], in place of an entry not followed; where all are
+    /// followed, only if newer than the oldest of them.
+    ///
+    /// Once held, no entry not followed takes its place in a full book. It
+    /// leaves only by its [`LISTING_TTL`], by the cap of [`MAX_PER_OWNER`]
+    /// (its own owner's newer listings), by a newer followed one where all are
+    /// followed, or once [`Directory::unfollow`] makes it as any other.
     pub fn offer_followed(&mut self, signed: SignedListing, now: Timestamp) -> Offer {
         self.offer(signed, now, true)
     }
