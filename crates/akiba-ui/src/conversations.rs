@@ -1,9 +1,9 @@
 //! The contacts, the private rooms and what was said in each, as the core told it.
 //! Nothing here is written to the disk. The rooms' own half is in `rooms.rs`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use akiba_core::events::{ContactView, MessageState, MessageView, RoomView};
+use akiba_core::events::{ContactView, MessageState, MessageView, PublicRoomView, RoomView};
 use akiba_core::rooms::RoomStatus;
 use akiba_proto::identity::{Nick, PublicIdentity};
 use akiba_proto::message::{Body, Lifetime, MessageKey, MessageMode, RoomId, Timestamp, clamp};
@@ -104,9 +104,22 @@ pub struct Conversations {
     pub(crate) nicks: HashMap<PublicIdentity, Nick>,
     /// The last owner seen of each room.
     pub(crate) owners: HashMap<RoomId, PublicIdentity>,
+    /// The public rooms this profile is in, sorted by name.
+    pub(crate) public: Vec<PublicRoomView>,
+    /// Who was heard in each public room.
+    pub(crate) authors: HashMap<RoomId, Vec<PublicIdentity>>,
+    /// Until when this profile is muted in a public room.
+    pub(crate) muted: HashMap<RoomId, Timestamp>,
+    /// Nothing they wrote is shown.
+    pub(crate) ignored: HashSet<PublicIdentity>,
 }
 
 impl Conversations {
+    /// A nickname learnt from a listing; a card says better.
+    pub(crate) fn know(&mut self, who: PublicIdentity, nick: &Nick) {
+        self.nicks.entry(who).or_insert_with(|| nick.clone());
+    }
+
     /// The nickname comes after the history: messages are new from then on.
     pub fn set_me(&mut self, nick: Nick) {
         self.me = Some(nick);
@@ -191,6 +204,10 @@ impl Conversations {
         let key = message.key;
         let new = self.me.is_some() && message.state == MessageState::Received;
         let room = *self.places.entry(key).or_insert(message.room);
+        if message.state == MessageState::Received && self.public_view(&room).is_some() {
+            self.heard(room, message.author);
+        }
+        let new = new && !self.ignored.contains(&message.author);
         let max = self.max_lifetime(&room);
         let chat = self.chats.entry(room).or_default();
         let place = chat.messages.iter().rposition(|m| m.is(&key));
@@ -261,7 +278,8 @@ impl Conversations {
     /// can be deleted for everyone.
     pub fn deletable_at(&self, id: &RoomId, index: i32) -> Option<MessageKey> {
         let chat = self.chats.get(id)?;
-        let message = chat.messages.get(usize::try_from(index).ok()?)?.message()?;
+        let mut shown = chat.messages.iter().filter(|shown| self.shows(shown));
+        let message = shown.nth(usize::try_from(index).ok()?)?.message()?;
         self.deletable(id, message).then_some(message.key)
     }
 
@@ -276,6 +294,17 @@ impl Conversations {
             };
             if chat.messages.iter().any(permanent) {
                 chat.full_there = false;
+            }
+        }
+    }
+
+    /// What was still being sent there will not go.
+    pub(crate) fn give_up_sending(&mut self, id: RoomId) {
+        for shown in &mut self.chat(id).messages {
+            if let Some(message) = shown.message_mut()
+                && message.state == MessageState::Pending
+            {
+                message.state = MessageState::Refused;
             }
         }
     }
@@ -391,6 +420,7 @@ impl Conversations {
         else {
             return Vec::new();
         };
+        let public = self.public_view(&id).is_some();
         let mut names: HashMap<PublicIdentity, SharedString> = HashMap::new();
         let mut name = |message: &MessageView| -> SharedString {
             let author = message.author;
@@ -399,6 +429,10 @@ impl Conversations {
                     MessageState::Received => self.contact(&id).map(|c| self.label(c)),
                     _ => self.me.as_ref().map(Nick::to_string),
                 },
+                Talk::Room(_) if public => {
+                    let own = message.state != MessageState::Received;
+                    Some(self.public_name(&author, own))
+                }
                 Talk::Room(room) => self.room_view(&room).map(|r| self.who(r, &author)),
             };
             let made = || SharedString::from(made().unwrap_or_else(|| "me".into()));
@@ -406,7 +440,7 @@ impl Conversations {
         };
         let (mut day, _) = day_and_time(now);
         let mut rows = Vec::with_capacity(chat.messages.len());
-        for shown in &chat.messages {
+        for shown in chat.messages.iter().filter(|shown| self.shows(shown)) {
             let new_day = day != shown.day;
             if new_day {
                 day = shown.day.clone();
@@ -431,7 +465,9 @@ impl Conversations {
                         text,
                         action,
                         notice: false,
-                        pending: message.state == MessageState::Pending,
+                        pending: !public && message.state == MessageState::Pending,
+                        // Its proof of work is being computed, or it is held back.
+                        sending: public && message.state == MessageState::Pending,
                         refused: message.state == MessageState::Refused,
                         deletable: self.deletable(&id, message),
                         chosen: chosen == Some(message.key),
@@ -457,10 +493,16 @@ impl Conversations {
 }
 
 impl Conversations {
+    /// Not one of someone ignored.
+    fn shows(&self, shown: &Shown) -> bool {
+        let author = shown.message().map(|m| m.author);
+        !author.is_some_and(|author| self.ignored.contains(&author))
+    }
+
     /// A permanent message the core can delete for everyone: one of the own, or in a
     /// room this person is still in, anyone's as its owner or one of its moderators.
     fn deletable(&self, chat: &RoomId, message: &MessageView) -> bool {
-        if message.mode != MessageMode::Permanent {
+        if message.mode != MessageMode::Permanent || self.public_view(chat).is_some() {
             return false;
         }
         match self.room_view(chat) {

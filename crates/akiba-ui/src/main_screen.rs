@@ -3,12 +3,15 @@
 
 use std::rc::Rc;
 
-use akiba_core::events::{Command, Event, PhraseText, Target, UserError};
+use akiba_core::events::{
+    ADDRESS_BUSY, Command, Event, NO_ONE_ANSWERED, PastedAddress, PhraseText, Target, UserError,
+};
 use akiba_core::phrase::Phrase;
 use akiba_core::rooms::RoomKind;
 use akiba_messages::clock::Clock;
 use akiba_proto::identity::{Nick, PublicIdentity};
 use akiba_proto::message::{Body, MAX_TEXT_BYTES, MessageKey, MessageMode, RoomId};
+use akiba_proto::public::MAX_PUBLIC_CHARS;
 use akiba_proto::room::{RoomName, RoomOp, Topic, TopicError};
 use akiba_tor::Reachability;
 use akiba_tor::problems::TorProblems;
@@ -18,6 +21,7 @@ use crate::bridge::{self, nick_error, sentence};
 use crate::commands::{ParsedInput, parse};
 use crate::conversations::{Conversations, Talk, spell_mode};
 use crate::flow::Request;
+use crate::lobby::{Lobby, Pressed};
 use crate::phrase_panel::{PhrasePanel, Step};
 use crate::room_panel::RoomPanel;
 use crate::{
@@ -37,6 +41,8 @@ pub struct MainScreen {
     create_open: bool,
     /// Inviting into a room, its settings, its members' menus, the invitations received.
     panel: RoomPanel,
+    /// The listed rooms, and the requests to enter one.
+    lobby: Lobby,
     /// The conversation on screen, and where its messages are kept; the window holds
     /// its draft.
     shown: Option<(Talk, RoomId)>,
@@ -51,6 +57,7 @@ pub struct MainScreen {
     contacts: Rc<VecModel<ContactRow>>,
     members: Rc<VecModel<MemberRow>>,
     messages: Rc<VecModel<MessageRow>>,
+    public_rooms: Rc<VecModel<RoomRow>>,
 }
 
 impl MainScreen {
@@ -64,7 +71,9 @@ impl MainScreen {
         let contacts = Rc::<VecModel<_>>::default();
         let members = Rc::<VecModel<_>>::default();
         let messages = Rc::<VecModel<_>>::default();
+        let public_rooms = Rc::<VecModel<_>>::default();
         let view = ui.global::<TalkView>();
+        view.set_public_rooms(ModelRc::from(public_rooms.clone()));
         view.set_rooms(ModelRc::from(rooms.clone()));
         view.set_contacts(ModelRc::from(contacts.clone()));
         view.set_members(ModelRc::from(members.clone()));
@@ -79,6 +88,7 @@ impl MainScreen {
             phrase_open: false,
             create_open: false,
             panel: RoomPanel::new(ui),
+            lobby: Lobby::new(ui),
             shown: None,
             chosen: None,
             ask_erase: false,
@@ -87,6 +97,7 @@ impl MainScreen {
             contacts,
             members,
             messages,
+            public_rooms,
         }
     }
 
@@ -149,19 +160,22 @@ impl MainScreen {
             Event::Error(error) => self.phrase.failed(&error),
             // Of the Tor screen: see `bridge`.
             Event::TorProgress(_) | Event::Bridges(_) => {}
-            // For the lobby, still to come (task 16).
-            Event::PublicAddress(_)
-            | Event::Directory(_)
-            | Event::LobbyAddress(_)
-            | Event::LobbyAddressUnreachable
-            | Event::LobbyAddressBusy
-            | Event::PublicRooms(_)
-            | Event::SlowDown { .. }
-            | Event::Muted { .. }
-            | Event::SuggestBan { .. }
-            | Event::Requests(_)
-            | Event::Knocks(_)
-            | Event::Ignored(_) => {}
+            // Of the window: see `bridge`.
+            Event::PublicAddress(_) | Event::LobbyAddress(_) | Event::SlowDown { .. } => {}
+            Event::Directory(entries) => {
+                self.lobby.set_entries(entries);
+                for (owner, nick) in self.lobby.owners() {
+                    self.talk.know(owner, nick);
+                }
+            }
+            Event::LobbyAddressUnreachable => self.lobby.set_status(NO_ONE_ANSWERED),
+            Event::LobbyAddressBusy => self.lobby.set_status(ADDRESS_BUSY),
+            Event::PublicRooms(rooms) => self.talk.set_public(rooms),
+            Event::Muted { room, until } => self.talk.set_muted(room, until),
+            Event::SuggestBan { room, who } => self.lobby.flooded(room, who),
+            Event::Requests(requests) => self.lobby.set_requests(requests),
+            Event::Knocks(knocks) => self.lobby.set_knocks(knocks),
+            Event::Ignored(ignored) => self.talk.set_ignored(ignored),
             Event::Rooms(rooms) => self.talk.set_rooms(rooms),
             Event::RoomsUnreadable(rooms) => self.talk.set_unreadable(rooms),
             Event::RoomNotice { room, at, notice } => self.talk.add_notice(room, at, notice),
@@ -185,6 +199,7 @@ impl MainScreen {
 
     fn open(&mut self, id: PublicIdentity) {
         self.talk.open(id);
+        self.lobby.open = false;
         self.close_phrase();
         self.create_open = false;
         self.panel.close();
@@ -193,13 +208,104 @@ impl MainScreen {
     pub fn open_room_at(&mut self, index: i32) {
         if let Some(id) = self.talk.room_at(index) {
             self.talk.open_room(id);
+            self.lobby.open = false;
             self.close_phrase();
             self.create_open = false;
             self.panel.close();
         }
     }
 
+    pub fn open_public_at(&mut self, index: i32) {
+        if let Some(id) = self.talk.public_at(index) {
+            self.show_room(id);
+        }
+    }
+
+    // The lobby.
+
+    pub fn open_lobby(&mut self) {
+        self.close_phrase();
+        self.create_open = false;
+        self.panel.close();
+        self.lobby.set_status("");
+        self.lobby.open = true;
+    }
+
+    pub fn close_lobby(&mut self) {
+        self.lobby.open = false;
+    }
+
+    /// The button of the room at this place in the lobby.
+    pub fn enter_listed(&mut self, index: i32) {
+        match self.lobby.act(&self.talk, index) {
+            Some(Pressed::Open(room)) => self.show_room(room),
+            Some(Pressed::Ask(command)) => self.command([*command]),
+            None => {}
+        }
+    }
+
+    fn show_room(&mut self, id: RoomId) {
+        self.talk.open_room(id);
+        self.lobby.open = false;
+        self.close_phrase();
+        self.create_open = false;
+        self.panel.close();
+    }
+
+    pub fn hide_listed(&mut self, index: i32) {
+        self.lobby.hide(index);
+    }
+
+    pub fn copy_address(&mut self) {
+        self.command([Command::CopyLobbyAddress]);
+    }
+
+    pub fn paste_address(&mut self, typed: &str) -> Result<(), String> {
+        let typed = typed.trim();
+        if typed.is_empty() {
+            return Err("Paste someone's lobby address first.".into());
+        }
+        self.lobby.set_status("");
+        self.command([Command::PasteLobbyAddress(PastedAddress::from(typed))]);
+        Ok(())
+    }
+
+    pub fn admit_at(&mut self, index: i32) {
+        let request = self.lobby.request_at(index);
+        self.command(request.map(|(room, who)| Command::Admit { room, who }));
+    }
+
+    pub fn deny_at(&mut self, index: i32) {
+        let request = self.lobby.request_at(index);
+        self.command(request.map(|(room, who)| Command::Deny { room, who }));
+    }
+
+    /// Proposed by the person, once asked: never on its own.
+    pub fn ban_flooder(&mut self) {
+        let Some(room) = self.current_room() else {
+            return;
+        };
+        let Some(who) = self.lobby.flooder(&room) else {
+            return;
+        };
+        let Some(nick) = self.talk.card_nick(&room, &who) else {
+            return;
+        };
+        self.lobby.answered(&room);
+        self.command([Command::ChangeRoom {
+            room,
+            op: RoomOp::Ban { who, nick },
+        }]);
+    }
+
+    pub fn keep_flooder(&mut self) {
+        if let Some(room) = self.current_room() {
+            self.lobby.answered(&room);
+        }
+    }
+
     pub fn open_create(&mut self) {
+        self.lobby.open = false;
         self.close_phrase();
         self.panel.close();
         self.create_open = true;
@@ -211,11 +317,12 @@ impl MainScreen {
 
     /// From the panel: a name, with or without its `#`.
     pub fn create_room(&mut self, typed: &str) -> Result<(), String> {
+        self.create_as(RoomKind::Unlisted, typed)
+    }
+
+    fn create_as(&mut self, kind: RoomKind, typed: &str) -> Result<(), String> {
         let name = RoomName::parse(typed.trim()).map_err(room_name_error)?;
-        self.command([Command::CreateRoom {
-            name,
-            kind: RoomKind::Unlisted,
-        }]);
+        self.command([Command::CreateRoom { name, kind }]);
         self.create_open = false;
         Ok(())
     }
@@ -303,23 +410,45 @@ impl MainScreen {
                 );
             }
             ParsedInput::Clear => self.ask_erase = true,
-            ParsedInput::Create {
-                private: false,
-                name,
-            } => {
-                let name = if name.is_empty() {
-                    "#name".into()
-                } else {
-                    name
-                };
-                return Err(format!(
-                    "Public rooms come later. Use /create -private {name}."
-                ));
+            ParsedInput::Create { kind, name } => self.create_as(kind, &name)?,
+            ParsedInput::List => self.open_lobby(),
+            ParsedInput::Join { name, key } => {
+                let command = self.lobby.enter(false, &name, &key)?;
+                self.command([command]);
             }
-            ParsedInput::Create {
-                private: true,
-                name,
-            } => self.create_room(&name)?,
+            ParsedInput::Knock { name, key } => {
+                let command = self.lobby.enter(true, &name, &key)?;
+                self.command([command]);
+            }
+            ParsedInput::Admit { who, key } => {
+                let room = in_room("/admit")?;
+                let who = self
+                    .lobby
+                    .find_request(room, &typed("/admit", who)?, &key)?;
+                self.command([Command::Admit { room, who }]);
+            }
+            ParsedInput::Deny { who, key } => {
+                let room = in_room("/deny")?;
+                let who = self.lobby.find_request(room, &typed("/deny", who)?, &key)?;
+                self.command([Command::Deny { room, who }]);
+            }
+            ParsedInput::Ignore(who) => {
+                let typed = typed("/ignore", who)?;
+                // Someone of the room on screen, else one of the contacts.
+                let member = room.map(|room| self.talk.find_member(&room, &typed));
+                let who = match member {
+                    Some(Ok(who)) => who,
+                    Some(Err(why)) => self.talk.find(&typed).map_err(|_| why)?,
+                    None => self.talk.find(&typed)?,
+                };
+                self.command([Command::Ignore(who)]);
+            }
+            ParsedInput::Unignore(who) => {
+                let typed = typed("/unignore", who)?;
+                let found = self.talk.find_person(self.talk.ignored_people(), &typed)?;
+                let who = found.ok_or_else(|| format!("You are not ignoring {typed}."))?;
+                self.command([Command::Unignore(who)]);
+            }
             ParsedInput::Part => {
                 let room = in_room("/part")?;
                 if !self.talk.room_writable(&room) {
@@ -386,9 +515,6 @@ impl MainScreen {
                     op: RoomOp::Topic(topic),
                 }]);
             }
-            ParsedInput::NotAvailableYet(name) => {
-                return Err(format!("{name} is not available yet."));
-            }
             ParsedInput::Unknown(name) => {
                 return Err(format!(
                     "There is no command {name}. To send this line as it is, start it with a space."
@@ -414,6 +540,13 @@ impl MainScreen {
     /// would be gone.
     fn send(&mut self, talk: Talk, chat: RoomId, body: Body) -> Result<(), String> {
         let (Body::Text(text) | Body::Action(text)) = &body;
+        let public = match talk {
+            Talk::Room(room) => self.talk.public_view(&room).is_some(),
+            Talk::Contact(_) => false,
+        };
+        if public && text.chars().count() > MAX_PUBLIC_CHARS {
+            return Err("The message is too long: 300 characters at most in a public room.".into());
+        }
         if text.len() > MAX_TEXT_BYTES {
             return Err("The message is too long.".into());
         }
@@ -489,6 +622,7 @@ impl MainScreen {
     }
 
     pub fn open_phrase(&mut self) {
+        self.lobby.open = false;
         self.phrase_open = true;
         self.create_open = false;
         self.panel.close();
@@ -537,6 +671,7 @@ impl MainScreen {
 
     pub fn open_invite(&mut self) {
         if let Some(room) = self.current_room() {
+            self.lobby.open = false;
             self.close_phrase();
             self.create_open = false;
             self.panel.open_invite(&self.talk, room);
@@ -567,6 +702,7 @@ impl MainScreen {
 
     pub fn open_settings(&mut self) {
         if let Some(room) = self.current_room() {
+            self.lobby.open = false;
             self.close_phrase();
             self.create_open = false;
             self.panel.open_settings(&self.talk, room);
@@ -712,7 +848,8 @@ impl MainScreen {
     fn refresh_talk(&mut self, ui: &AppWindow) {
         let view = ui.global::<TalkView>();
         self.panel.check(&self.talk, self.current_room());
-        let covered = self.phrase_open || self.create_open || self.panel.covers();
+        let covered =
+            self.phrase_open || self.create_open || self.panel.covers() || self.lobby.open;
         let current = self.talk.talk().filter(|_| !covered);
         let open = current.and_then(|talk| Some((talk, self.talk.chat_of(talk)?)));
         if open != self.shown {
@@ -769,6 +906,8 @@ impl MainScreen {
         view.set_open(open.is_some());
         view.set_creating(self.create_open);
         view.set_alone(self.talk.is_empty());
+        let public = matches!(open, Some((_, id)) if self.talk.public_view(&id).is_some());
+        view.set_public_room(public);
         let mut members = Vec::new();
         match open.map(|(talk, _)| talk) {
             Some(Talk::Contact(_)) | None => {
@@ -806,8 +945,11 @@ impl MainScreen {
         let selected = open.map(|(talk, _)| talk);
         update(&self.rooms, self.talk.room_rows(selected));
         update(&self.contacts, self.talk.contact_rows(selected));
+        update(&self.public_rooms, self.talk.public_rows(selected));
         update(&self.members, members);
         self.panel.refresh(ui, &self.talk, self.current_room());
+        let shown = open.map(|(_, room)| room);
+        self.lobby.refresh(ui, &self.talk, shown);
     }
 
     fn refresh_phrase(&mut self, ui: &AppWindow) {

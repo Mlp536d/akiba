@@ -46,10 +46,12 @@ impl Conversations {
         self.keep_current();
     }
 
-    /// A room forgotten closes.
-    fn keep_current(&mut self) {
+    /// A room forgotten or left closes.
+    pub(crate) fn keep_current(&mut self) {
         if let Some(Talk::Room(id)) = self.current {
-            let known = self.room_view(&id).is_some() || self.unreadable.contains(&id);
+            let known = self.room_view(&id).is_some()
+                || self.unreadable.contains(&id)
+                || self.public_view(&id).is_some();
             self.current = known.then_some(Talk::Room(id));
         }
     }
@@ -135,8 +137,18 @@ impl Conversations {
         rows
     }
 
+    /// The private room of this name and owner.
+    pub(crate) fn room_of(&self, name: &RoomName, owner: &PublicIdentity) -> Option<RoomId> {
+        let mut rooms = self.rooms.iter();
+        let room = rooms.find(|r| r.name == *name && self.owners.get(&r.room) == Some(owner));
+        room.map(|r| r.room)
+    }
+
     /// `#family`, then `private room · 6 members · topic: ...`.
     pub fn room_header(&self, id: &RoomId) -> (String, String) {
+        if let Some(room) = self.public_view(id) {
+            return self.public_header(room);
+        }
         let Some(room) = self.room_view(id) else {
             return ("unreadable room".into(), format!("#{}", short(id)));
         };
@@ -264,6 +276,10 @@ impl Conversations {
 
     /// The nickname of this member's card.
     pub fn card_nick(&self, id: &RoomId, who: &PublicIdentity) -> Option<Nick> {
+        // A public room has no member list.
+        if self.public_view(id).is_some() {
+            return self.known_nick(who);
+        }
         card(self.room_view(id)?, who).map(|m| m.nick.clone())
     }
 
@@ -273,6 +289,9 @@ impl Conversations {
 
     /// The member named `sam` or `sam#a3f9`, or why there is not exactly one.
     pub fn find_member(&self, id: &RoomId, typed: &str) -> Result<PublicIdentity, String> {
+        if self.public_view(id).is_some() {
+            return self.find_author(id, typed);
+        }
         let room = self
             .room_view(id)
             .ok_or("You are not in this room any more.")?;
@@ -283,6 +302,9 @@ impl Conversations {
 
     /// The person banned here as `sam` or `sam#a3f9`.
     pub fn find_banned(&self, id: &RoomId, typed: &str) -> Result<PublicIdentity, String> {
+        if self.public_view(id).is_some() {
+            return self.find_author(id, typed);
+        }
         let room = self
             .room_view(id)
             .ok_or("You are not in this room any more.")?;
@@ -475,6 +497,9 @@ impl Conversations {
     /// Why this person cannot write in this room now, while still in it: closed
     /// for want of its owner or a moderator online, or muted.
     pub fn room_blocked(&self, id: &RoomId, now: Timestamp) -> Option<String> {
+        if let Some(room) = self.public_view(id) {
+            return self.public_blocked(room, now);
+        }
         let room = self.room_view(id)?;
         if room.status != RoomStatus::Active {
             return None;
@@ -487,12 +512,20 @@ impl Conversations {
     }
 
     pub fn room_writable(&self, id: &RoomId) -> bool {
-        self.room_view(id)
-            .is_some_and(|r| r.status == RoomStatus::Active)
+        self.public_view(id).is_some()
+            || self
+                .room_view(id)
+                .is_some_and(|r| r.status == RoomStatus::Active)
     }
 
     /// What happens next if this person leaves.
     pub fn leave_question(&self, id: &RoomId) -> Option<String> {
+        if let Some(room) = self.public_view(id) {
+            return Some(format!(
+                "Leave {}? You can join it again from the lobby.",
+                room.name
+            ));
+        }
         let room = self.room_view(id)?;
         if room.my_role != Some(Role::Owner) {
             let back = "To come back, someone must invite you again.";
