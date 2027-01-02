@@ -1,6 +1,8 @@
 //! The mesh of a private room, without I/O: which members to call, which link
 //! to let go, and what not to open or relay again. [`crate::room_session`] and
-//! the runtime call it; the simulated bench runs it as it is.
+//! the runtime call it; the simulated bench runs it as it is. The directory of
+//! listed rooms calls and rotates its neighbours the same way, under
+//! [`Rules::Directory`].
 //!
 //! - Each member aims at [`target`] links: six, or every other member in a
 //!   room of seven or fewer. It accepts [`MAX_LINKS`] at most.
@@ -41,14 +43,95 @@ pub const AUTHOR_LIMIT: usize = 30;
 /// Authors counted at once: the members, and those who left lately.
 pub const MAX_AUTHORS: usize = MAX_MEMBERS + MAX_AUTHORIZED_CLIENTS;
 
+/// Directory links this node calls, when it knows that many peers (plan 5,
+/// decision 15).
+pub const DIRECTORY_NEIGHBOURS: usize = 6;
+/// Directory links at most, those that came in and those called.
+pub const DIRECTORY_MAX_LINKS: usize = 12;
+/// Messages of one author relayed per [`RATE_PERIOD`] in a public room (plan
+/// 5, decision 19).
+pub const PUBLIC_AUTHOR_LIMIT: usize = 5;
+/// Authors counted at once in a public room: those present, at most.
+pub const MAX_PUBLIC_AUTHORS: usize = 1024;
+
+/// What a mesh carries, and the numbers that come with it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rules {
+    /// A private room: links between members, who prove who they are.
+    Private,
+    /// The directory of listed rooms: anonymous links between the public
+    /// services of sessions, which cannot tell a link that came in from whom.
+    Directory,
+    /// Public rooms: neighbours chosen among those present, each one
+    /// relaying (plan 5, decision 19).
+    Public,
+}
+
+impl Rules {
+    /// Links called when there are that many others.
+    pub fn neighbours(self) -> usize {
+        match self {
+            Rules::Private => NEIGHBOURS,
+            Rules::Directory => DIRECTORY_NEIGHBOURS,
+            Rules::Public => NEIGHBOURS,
+        }
+    }
+
+    /// Links at most.
+    pub fn max_links(self) -> usize {
+        match self {
+            Rules::Private => MAX_LINKS,
+            Rules::Directory => DIRECTORY_MAX_LINKS,
+            Rules::Public => MAX_LINKS,
+        }
+    }
+
+    /// Links that came in, accepted at most. A directory keeps the rest for
+    /// those it calls: callers cannot take every place and leave it alone
+    /// among them.
+    pub fn max_incoming(self) -> usize {
+        match self {
+            Rules::Private => MAX_LINKS,
+            Rules::Directory => DIRECTORY_MAX_LINKS - DIRECTORY_NEIGHBOURS,
+            Rules::Public => MAX_LINKS - NEIGHBOURS,
+        }
+    }
+
+    /// Messages of one author relayed per [`RATE_PERIOD`].
+    pub fn author_limit(self) -> usize {
+        match self {
+            Rules::Private | Rules::Directory => AUTHOR_LIMIT,
+            Rules::Public => PUBLIC_AUTHOR_LIMIT,
+        }
+    }
+
+    /// Authors counted at once.
+    pub fn max_authors(self) -> usize {
+        match self {
+            Rules::Private | Rules::Directory => MAX_AUTHORS,
+            Rules::Public => MAX_PUBLIC_AUTHORS,
+        }
+    }
+
+    /// Links aimed at among `nodes`, this one included.
+    pub fn target(self, nodes: usize) -> usize {
+        self.neighbours().min(nodes.saturating_sub(1))
+    }
+
+    /// Whether one more link is accepted, with `linked` already.
+    pub fn accepts(self, linked: usize) -> bool {
+        linked < self.max_links()
+    }
+}
+
 /// Links aimed at in a room of `members`, this one included.
 pub fn target(members: usize) -> usize {
-    NEIGHBOURS.min(members.saturating_sub(1))
+    Rules::Private.target(members)
 }
 
 /// Whether one more link is accepted, with `linked` member links already.
 pub fn accepts(linked: usize) -> bool {
-    linked < MAX_LINKS
+    Rules::Private.accepts(linked)
 }
 
 /// A link to a member, as the mesh needs to know it.
@@ -111,7 +194,8 @@ impl Neighbours {
         }
     }
 
-    fn rank(&self, who: &[u8; 32]) -> [u8; 32] {
+    /// The place of `who` in the order of the calls, until the next rotation.
+    pub(crate) fn rank(&self, who: &[u8; 32]) -> [u8; 32] {
         let mut hash = Sha256::new();
         hash.update(self.seed);
         hash.update(who);
@@ -123,6 +207,21 @@ impl Neighbours {
     /// `reseed`: a fresh seed, taken when [`ROTATE_PERIOD`] has passed.
     pub fn plan(
         &mut self,
+        members: &[[u8; 32]],
+        linked: &[LinkInfo],
+        ringing: &[[u8; 32]],
+        now: Duration,
+        reseed: impl FnOnce() -> [u8; 32],
+    ) -> MeshPlan {
+        self.plan_with(Rules::Private, members, linked, ringing, now, reseed)
+    }
+
+    /// As [`Neighbours::plan`], under `rules`. For the directory, `members`
+    /// are the public addresses known and `linked` the links called: one that
+    /// came in has no address to count.
+    pub fn plan_with(
+        &mut self,
+        rules: Rules,
         members: &[[u8; 32]],
         linked: &[LinkInfo],
         ringing: &[[u8; 32]],
@@ -147,7 +246,7 @@ impl Neighbours {
             .map(|m| (self.rank(m), **m))
             .collect();
         free.sort_unstable();
-        let aim = target(members.len() + 1);
+        let aim = rules.target(members.len() + 1);
         let wanted = aim.saturating_sub(peers.len() + ringing.len());
         let mut plan = MeshPlan {
             call: free.iter().take(wanted).map(|(_, m)| *m).collect(),
@@ -156,7 +255,7 @@ impl Neighbours {
         if rotate && peers.len() >= aim && aim < members.len() {
             // A member full of links that came in rotates one of those: else
             // members that call it first could keep it among them for good.
-            let full = !accepts(peers.len());
+            let full = !rules.accepts(peers.len());
             let oldest = linked
                 .iter()
                 .filter(|l| l.called)
@@ -377,16 +476,22 @@ impl AuthorRates {
     /// false for a new author while [`MAX_AUTHORS`] others sent in the period,
     /// which members alone never reach.
     pub fn hit(&mut self, author: &PublicIdentity, now: Duration) -> bool {
-        if !self.rates.contains_key(author) && self.rates.len() >= MAX_AUTHORS {
+        self.hit_under(Rules::Private, author, now)
+    }
+
+    /// [`AuthorRates::hit`], with the limits of `rules`.
+    pub fn hit_under(&mut self, rules: Rules, author: &PublicIdentity, now: Duration) -> bool {
+        let max = rules.max_authors();
+        if !self.rates.contains_key(author) && self.rates.len() >= max {
             self.rates.retain(|_, rate| rate.count(now) > 0);
-            if self.rates.len() >= MAX_AUTHORS {
+            if self.rates.len() >= max {
                 return false;
             }
         }
         self.rates
             .entry(*author)
             .or_default()
-            .hit_over(now, AUTHOR_LIMIT, RATE_PERIOD)
+            .hit_over(now, rules.author_limit(), RATE_PERIOD)
     }
 }
 
@@ -438,6 +543,27 @@ mod tests {
         called.sort_unstable();
         assert_eq!(called, others);
         assert_eq!(plan.close, None);
+    }
+
+    #[test]
+    fn the_directory_calls_six_and_keeps_places_for_its_calls() {
+        let rules = Rules::Directory;
+        assert_eq!((rules.neighbours(), rules.max_links()), (6, 12));
+        // Links that come in leave room for those this node calls.
+        assert_eq!(rules.max_incoming(), 6);
+        assert_eq!(Rules::Private.max_incoming(), MAX_LINKS);
+        assert_eq!(rules.target(1000), 6);
+        let peers = ids(20);
+        let mut mesh = Neighbours::new([0; 32], secs(0));
+        let plan = mesh.plan_with(rules, &peers, &[], &[], secs(1), never);
+        assert_eq!(plan.call.len(), DIRECTORY_NEIGHBOURS);
+        // With its six called, it calls nobody until the rotation.
+        let linked: Vec<LinkInfo> = plan.call.iter().map(|p| link(*p, true, 1)).collect();
+        let plan = mesh.plan_with(rules, &peers, &linked, &[], secs(2), never);
+        assert!(plan.call.is_empty() && plan.close.is_none());
+        let plan = mesh.plan_with(rules, &peers, &linked, &[], ROTATE_PERIOD, || [9; 32]);
+        assert_eq!(plan.call.len(), 1);
+        assert!(plan.close.is_some());
     }
 
     #[test]

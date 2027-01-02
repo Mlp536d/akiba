@@ -101,15 +101,29 @@ pub(crate) fn digest_for<C: Clock + Clone>(
     since: Since,
     own: Since,
 ) -> Result<RoomDigest, RoomError> {
+    digest_within(env, room, since, own, MAX_BUCKETS)
+}
+
+/// [`digest_for`] with `max` periods at most: a public room's digest fits in
+/// one of its frames.
+pub(crate) fn digest_within<C: Clock + Clone>(
+    env: &mut Env<'_, C>,
+    room: &RoomId,
+    since: Since,
+    own: Since,
+    max: usize,
+) -> Result<RoomDigest, RoomError> {
+    let max = max.min(MAX_BUCKETS);
     let mut buckets = env.ephemeral.digest(room, since.ephemeral);
     buckets.extend(PermanentLog::new(env.store).digest(room, since.permanent)?);
-    // Hours first, then days: the oldest days go.
-    let excess = buckets.len().saturating_sub(MAX_BUCKETS);
+    // Hours first, then days: the oldest days go, then the oldest hours.
+    let excess = buckets.len().saturating_sub(max);
     if excess > 0 {
         let first_day = buckets
             .iter()
             .position(|(b, _)| matches!(b, Bucket::Day(_)))
-            .unwrap_or(0);
+            .unwrap_or(0)
+            .min(buckets.len() - excess);
         buckets.drain(first_day..first_day + excess);
     }
     Ok(RoomDigest {
@@ -126,6 +140,19 @@ pub(crate) fn keys_for<C: Clock + Clone>(
     since: Since,
     buckets: &[Bucket],
 ) -> Result<Vec<RoomBody>, RoomError> {
+    keys_within(env, room, since, buckets, MAX_KEYS)
+}
+
+/// As [`keys_for`], `chunk` keys a body at most: a public link carries
+/// smaller frames (plan 5, task 13). A body of fewer ends the answer.
+pub(crate) fn keys_within<C: Clock + Clone>(
+    env: &mut Env<'_, C>,
+    room: &RoomId,
+    since: Since,
+    buckets: &[Bucket],
+    chunk: usize,
+) -> Result<Vec<RoomBody>, RoomError> {
+    let chunk = chunk.clamp(1, MAX_KEYS);
     let log = PermanentLog::new(env.store);
     let mut entries = Vec::new();
     for bucket in buckets.iter().take(BUCKETS_PER_ASK) {
@@ -137,12 +164,12 @@ pub(crate) fn keys_for<C: Clock + Clone>(
             Bucket::Day(day) => entries.extend(log.keys(room, *day, since.permanent)?),
         }
     }
-    entries.truncate((KEYS_BODIES - 1) * MAX_KEYS);
+    entries.truncate((KEYS_BODIES - 1) * chunk);
     let mut bodies: Vec<_> = entries
-        .chunks(MAX_KEYS)
+        .chunks(chunk)
         .map(|chunk| RoomBody::Keys(chunk.to_vec()))
         .collect();
-    if entries.len().is_multiple_of(MAX_KEYS) {
+    if entries.len().is_multiple_of(chunk) {
         bodies.push(RoomBody::Keys(Vec::new()));
     }
     Ok(bodies)
@@ -154,6 +181,18 @@ pub(crate) fn items_for<C: Clock + Clone>(
     room: &RoomId,
     since: Since,
     keys: &[MessageKey],
+) -> Result<Vec<RoomBody>, RoomError> {
+    items_within(env, room, since, keys, ITEMS_BYTES)
+}
+
+/// As [`items_for`], `bytes` a body at most: a public link carries smaller
+/// frames (plan 5, task 13).
+pub(crate) fn items_within<C: Clock + Clone>(
+    env: &mut Env<'_, C>,
+    room: &RoomId,
+    since: Since,
+    keys: &[MessageKey],
+    bytes: usize,
 ) -> Result<Vec<RoomBody>, RoomError> {
     let log = PermanentLog::new(env.store);
     let mut bodies = Vec::new();
@@ -178,7 +217,7 @@ pub(crate) fn items_for<C: Clock + Clone>(
             continue;
         };
         let len = item_size(&item);
-        if size + len > ITEMS_BYTES && !items.is_empty() {
+        if size + len > bytes && !items.is_empty() {
             bodies.push(RoomBody::Items(std::mem::take(&mut items)));
             size = 0;
         }
@@ -352,11 +391,21 @@ impl CatchUp {
 
     /// A body of keys, if it answers this side: the entries to look at.
     pub(crate) fn take_keys(&mut self, entries: Vec<KeyEntry>) -> Option<Vec<KeyEntry>> {
+        self.take_keys_within(entries, MAX_KEYS)
+    }
+
+    /// As [`CatchUp::take_keys`], from a side that sends `chunk` keys a body
+    /// at most: a body of fewer ends the answer.
+    pub(crate) fn take_keys_within(
+        &mut self,
+        entries: Vec<KeyEntry>,
+        chunk: usize,
+    ) -> Option<Vec<KeyEntry>> {
         let Some((_, Ask::Keys { buckets, bodies })) = &mut self.asked else {
             return None;
         };
         *bodies += 1;
-        if entries.len() < MAX_KEYS {
+        if entries.len() < chunk.clamp(1, MAX_KEYS) {
             for (bucket, sum) in std::mem::take(buckets) {
                 self.explored.insert(bucket, sum);
             }
@@ -405,12 +454,18 @@ impl CatchUp {
 
     /// The next ask, within this side's pace.
     pub(crate) fn next(&mut self, now: Duration) -> Option<RoomBody> {
+        self.next_within(now, MAX_BATCH)
+    }
+
+    /// As [`CatchUp::next`], `items` asked at once at most: a public link
+    /// takes fewer messages per period (plan 5, task 13).
+    pub(crate) fn next_within(&mut self, now: Duration, items: usize) -> Option<RoomBody> {
         let idle = self.wanted.is_empty() && self.buckets.is_empty();
         if self.asked.is_some() || idle || !self.asks.hit(now, OWN_ASKS) {
             return None;
         }
         if !self.wanted.is_empty() {
-            let n = self.wanted.len().min(MAX_BATCH);
+            let n = self.wanted.len().min(items.clamp(1, MAX_BATCH));
             let batch: HashMap<_, _> = self
                 .wanted
                 .drain(..n)

@@ -28,6 +28,7 @@ use akiba_proto::room::{OpRefusal, RoomName, RoomOp, Topic};
 use akiba_proto::room_link::{Parts, RoomBody};
 use akiba_proto::session::{DmPayload, RoomInviteId, decode_payload, encode_payload};
 use akiba_store::kdf::KdfParams;
+use akiba_store::record::Table;
 use akiba_store::store::EncryptedStore;
 use akiba_tor::{ClientAuthSecret, OnionIdentity};
 use tempfile::TempDir;
@@ -713,6 +714,28 @@ fn an_invitation_under_another_name_does_not_bring_in() {
     assert!(!bench.has_room(lina), "never in a room it did not accept");
     assert_eq!(bench.nodes[kenji].over, [id]);
     assert!(bench.idle(lina));
+}
+
+#[test]
+fn a_declined_invitation_leaves_no_trace_of_its_room() {
+    let mut bench = Bench::new(&["lina"]);
+    let (kenji, lina) = (0, 1);
+    bench.befriend(kenji, lina);
+    bench.invite(kenji, lina, false).unwrap();
+    bench.settle();
+    let (id, ..) = bench.nodes[lina].asked[0].clone();
+    let room = bench.room(kenji).id;
+    let saved = |bench: &Bench| {
+        let store = bench.nodes[lina].store.as_ref().unwrap();
+        let record = store.get(Table::Rooms, b"invites").unwrap().unwrap();
+        let holds = |needle: &[u8]| record.windows(needle.len()).any(|w| w == needle);
+        (holds(&room.0), holds(den().as_str().as_bytes()))
+    };
+    // The invitation asked is kept whole until it is answered.
+    assert_eq!(saved(&bench), (true, true));
+    bench.answer(lina, id, false);
+    bench.settle();
+    assert_eq!(saved(&bench), (false, false));
 }
 
 #[test]

@@ -6,6 +6,7 @@
 
 pub mod catch_up;
 pub mod contacts;
+pub mod directory;
 pub mod events;
 pub mod framing;
 pub mod handshake;
@@ -14,12 +15,16 @@ mod link;
 pub mod mesh;
 pub mod outbox;
 pub mod phrase;
+pub mod public_link;
+pub mod public_room;
+pub mod requests;
 pub mod room_link;
 pub mod room_session;
 pub mod rooms;
 pub mod runtime;
 pub mod session;
 mod settings;
+pub mod spam;
 
 pub use settings::Connection;
 

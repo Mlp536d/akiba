@@ -38,6 +38,9 @@ private = { ignore = true }
 # option-ext (MPL-2.0), async_executors (Unlicense, public domain) and xxhash-rust (BSL-1.0,
 # permissive) are pulled in by arti, unmodified as well.
 # clipboard-win and error-code (BSL-1.0) are pulled in by Slint for the Windows clipboard.
+# equix and hashx (Tor Project, Equi-X proof of work, ADR 0019) are LGPL-3.0-only, and
+# dynasm and dynasmrt (HashX's run-time assembler) MPL-2.0. All unmodified; Akiba's
+# source is public, so a user can rebuild it with a modified library.
 exceptions = [
     { allow = ["NCSA"], crate = "libfuzzer-sys" },
     { allow = ["MPL-2.0"], crate = "hpke-rs" },
@@ -48,6 +51,10 @@ exceptions = [
     { allow = ["BSL-1.0"], crate = "xxhash-rust" },
     { allow = ["BSL-1.0"], crate = "clipboard-win" },
     { allow = ["BSL-1.0"], crate = "error-code" },
+    { allow = ["LGPL-3.0-only"], crate = "equix" },
+    { allow = ["LGPL-3.0-only"], crate = "hashx" },
+    { allow = ["MPL-2.0"], crate = "dynasm" },
+    { allow = ["MPL-2.0"], crate = "dynasmrt" },
 ]
 
 [bans]

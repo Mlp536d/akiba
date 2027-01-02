@@ -10,6 +10,7 @@ use akiba_proto::identity::PublicIdentity;
 use akiba_proto::message::{
     Lifetime, MessageError, MessageKey, RoomId, SignedMessage, Timestamp, clamp,
 };
+use akiba_proto::pow::Proofs;
 use akiba_proto::room_link::{Bucket, BucketSum, Held, KeyEntry};
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
@@ -70,6 +71,9 @@ struct Entry {
     deadline: Duration,
     /// Wall-clock deadline (`sent_at` plus its lifetime), milliseconds since the epoch.
     expiry_wall: u64,
+    /// The proof of work of a message of a public room: served with it, and
+    /// gone with it.
+    proofs: Option<Proofs>,
 }
 
 /// In-memory store of ephemeral messages.
@@ -111,8 +115,16 @@ impl<C: Clock + Clone> EphemeralStore<C> {
         }
     }
 
-    fn room_count(&self, room: &RoomId) -> usize {
+    /// Messages held for `room`: a public room holds fewer than the store
+    /// does (plan 5, decision 19).
+    pub fn room_count(&self, room: &RoomId) -> usize {
         self.per_room.get(room).copied().unwrap_or(0)
+    }
+
+    /// Messages of `author` held for `room`: a public room holds fewer per
+    /// author than the store does (plan 5, decision 19).
+    pub fn author_count(&self, room: &RoomId, author: &PublicIdentity) -> usize {
+        self.per_author.get(&(*room, *author)).copied().unwrap_or(0)
     }
 
     fn full_for(&self, room: &RoomId, author: &PublicIdentity) -> bool {
@@ -135,6 +147,27 @@ impl<C: Clock + Clone> EphemeralStore<C> {
         &mut self,
         msg: SignedMessage,
         max: Lifetime,
+    ) -> Result<InsertOutcome, EphemeralError> {
+        self.insert_entry(msg, max, None)
+    }
+
+    /// [`EphemeralStore::insert_within`], with the [`Proofs`] of a message of
+    /// a public room, held as long as the message is. They are the caller's to
+    /// check.
+    pub fn insert_worked(
+        &mut self,
+        msg: SignedMessage,
+        max: Lifetime,
+        proofs: Proofs,
+    ) -> Result<InsertOutcome, EphemeralError> {
+        self.insert_entry(msg, max, Some(proofs))
+    }
+
+    fn insert_entry(
+        &mut self,
+        msg: SignedMessage,
+        max: Lifetime,
+        proofs: Option<Proofs>,
     ) -> Result<InsertOutcome, EphemeralError> {
         msg.verify().map_err(EphemeralError::Invalid)?;
         let Some(lifetime) = clamp(msg.message.mode, max).lifetime() else {
@@ -175,6 +208,7 @@ impl<C: Clock + Clone> EphemeralStore<C> {
                 msg,
                 deadline,
                 expiry_wall: expiry,
+                proofs,
             },
         );
         *self.per_room.entry(room).or_insert(0) += 1;
@@ -206,6 +240,13 @@ impl<C: Clock + Clone> EphemeralStore<C> {
         let e = self.entries.get(key)?;
         let live = self.clock.mono() < e.deadline && self.clock.wall().0 < e.expiry_wall;
         live.then_some(&e.msg)
+    }
+
+    /// The [`Proofs`] held with a live message, if it came with them.
+    pub fn proofs(&self, key: &MessageKey) -> Option<Proofs> {
+        let e = self.entries.get(key)?;
+        let live = self.clock.mono() < e.deadline && self.clock.wall().0 < e.expiry_wall;
+        live.then_some(e.proofs).flatten()
     }
 
     /// Whether the message is stored, or was and is still remembered: it is not
@@ -323,6 +364,75 @@ impl<C: Clock + Clone> EphemeralStore<C> {
         self.per_room.remove(room);
         self.per_author.retain(|(r, _), _| r != room);
         removed
+    }
+
+    /// Brings `room` under `max` messages, for one more: the expired ones go
+    /// first, then, one at a time, the oldest of the author who holds the most
+    /// there (the oldest message first between authors who hold as many).
+    /// Many authors who fill a room push each other out before anyone who
+    /// holds fewer: a newcomer always fits. Returns the keys gone; they stay
+    /// in the seen cache, so a replay is a duplicate.
+    pub fn make_room(&mut self, room: &RoomId, max: usize) -> Vec<MessageKey> {
+        let mut gone = Vec::new();
+        if self.room_count(room) < max {
+            return gone;
+        }
+        self.purge_expired();
+        while self.room_count(room) >= max {
+            let per_author = &self.per_author;
+            let heaviest = (self.entries.iter())
+                .filter(|(_, e)| e.msg.message.room == *room)
+                .min_by_key(|(_, e)| {
+                    let m = &e.msg.message;
+                    let held = per_author.get(&(m.room, m.author)).copied().unwrap_or(0);
+                    (
+                        std::cmp::Reverse(held),
+                        m.sent_at,
+                        m.id.0,
+                        m.author.to_bytes(),
+                    )
+                })
+                .map(|(key, _)| *key);
+            let Some(key) = heaviest else {
+                break;
+            };
+            self.remove(&key);
+            gone.push(key);
+        }
+        gone
+    }
+
+    /// Forgets the messages of `author` in `room` and returns their keys,
+    /// which stay in the seen cache: a replay is a duplicate.
+    pub fn remove_author(&mut self, room: &RoomId, author: &PublicIdentity) -> Vec<MessageKey> {
+        let keys: Vec<MessageKey> = (self.entries.iter())
+            .filter(|(_, e)| e.msg.message.room == *room && e.msg.message.author == *author)
+            .map(|(key, _)| *key)
+            .collect();
+        for key in &keys {
+            self.remove(key);
+        }
+        keys
+    }
+
+    /// Takes one message out, with its counts.
+    fn remove(&mut self, key: &MessageKey) {
+        let Some(e) = self.entries.remove(key) else {
+            return;
+        };
+        let (room, author) = (e.msg.message.room, e.msg.message.author);
+        if let Some(n) = self.per_room.get_mut(&room) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                self.per_room.remove(&room);
+            }
+        }
+        if let Some(n) = self.per_author.get_mut(&(room, author)) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                self.per_author.remove(&(room, author));
+            }
+        }
     }
 
     pub fn len(&self) -> usize {

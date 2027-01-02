@@ -10,7 +10,7 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{Instant, timeout, timeout_at};
 use zeroize::Zeroizing;
 
-use crate::framing::{FrameOpener, FrameSealer, read_frame, write_frame};
+use crate::framing::{FrameOpener, FrameSealer, read_frame_within, write_frame};
 
 /// Frames waiting to be written. Past it the other side is not reading.
 const QUEUE: usize = 256;
@@ -42,13 +42,15 @@ pub(crate) struct Link {
 
 impl Link {
     /// Each frame received goes to `inbox` through `wrap`, then `None` once the
-    /// connection is over. `keep` lives until the last frame is written.
+    /// connection is over: also when a frame is longer than `max`, before it is
+    /// read. `keep` lives until the last frame is written.
     pub(crate) fn open<S, M>(
         stream: S,
         inbox: mpsc::Sender<M>,
         wrap: impl Fn(Option<Vec<u8>>) -> M + Clone + Send + Sync + 'static,
         writers: &mut JoinSet<()>,
         keep: Option<Arc<Task>>,
+        max: usize,
     ) -> Link
     where
         S: AsyncRead + AsyncWrite + Send + 'static,
@@ -76,7 +78,7 @@ impl Link {
         });
         let reader = Task::spawn(async move {
             loop {
-                let frame = read_frame(&mut reading).await.ok();
+                let frame = read_frame_within(&mut reading, max).await.ok();
                 let over = frame.is_none();
                 if inbox.send(wrap(frame)).await.is_err() || over {
                     return;
@@ -112,6 +114,12 @@ impl Link {
         self.queue.try_send(frame).is_ok()
     }
 
+    /// Frames queued and not yet taken by the writer: what the other side has
+    /// not drained. Past [`QUEUE`], [`Link::send`] fails.
+    pub(crate) fn pending(&self) -> usize {
+        QUEUE.saturating_sub(self.queue.capacity())
+    }
+
     /// A frame received, as it was before sealing; `None` if it is not the next one
     /// of the other side: the connection must then be closed.
     pub(crate) fn unseal(&self, frame: Vec<u8>) -> Option<Zeroizing<Vec<u8>>> {
@@ -126,13 +134,41 @@ impl Link {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::framing::{MAX_FRAME, read_frame};
+
+    #[tokio::test(start_paused = true)]
+    async fn a_link_tells_how_many_frames_wait() {
+        // A buffer of one frame, and nobody reading.
+        let (ours, mut theirs) = tokio::io::duplex(64);
+        let (inbox, _messages) = mpsc::channel(8);
+        let mut writers = JoinSet::new();
+        let link = Link::open(ours, inbox, |frame| frame, &mut writers, None, MAX_FRAME);
+        assert_eq!(link.pending(), 0);
+        for _ in 0..10 {
+            assert!(link.send(vec![0; 60]));
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        // One or two are in the stream or being written, the rest wait.
+        assert!((8..=9).contains(&link.pending()), "{}", link.pending());
+        // Read, they drain.
+        for _ in 0..10 {
+            read_frame(&mut theirs).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(link.pending(), 0);
+        // Past the queue, a frame is refused.
+        for _ in 0..QUEUE + 1 {
+            link.send(vec![0; 60]);
+        }
+        assert!(!link.send(vec![0; 60]));
+    }
 
     #[tokio::test(start_paused = true)]
     async fn a_slow_reader_does_not_keep_a_dropped_link() {
         let (ours, mut theirs) = tokio::io::duplex(64);
         let (inbox, _messages) = mpsc::channel(8);
         let mut writers = JoinSet::new();
-        let link = Link::open(ours, inbox, |frame| frame, &mut writers, None);
+        let link = Link::open(ours, inbox, |frame| frame, &mut writers, None, MAX_FRAME);
         for _ in 0..100 {
             assert!(link.send(vec![0; 60]));
         }

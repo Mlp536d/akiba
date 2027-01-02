@@ -855,6 +855,7 @@ fn room_types_never_print_names_or_addresses() {
         name: RoomName::parse("#tea").unwrap(),
         topic: Topic::parse("tides at dawn").unwrap(),
         settings: RoomSettings::default(),
+        on_lobby: false,
         status: RoomStatus::Active,
         my_role: Some(Role::Owner),
         me,

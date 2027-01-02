@@ -842,3 +842,68 @@ fn a_v3_permanent_message_still_loads() {
         other => panic!("{other:?}"),
     }
 }
+
+fn a_work(byte: u8) -> akiba_proto::pow::Proofs {
+    use akiba_proto::pow::{PROOFS_BYTES, Proofs};
+    let mut bytes = [byte; PROOFS_BYTES];
+    // The profile work differs from the message's.
+    bytes[PROOFS_BYTES - 1] = byte.wrapping_add(1);
+    Proofs::from_bytes(&bytes)
+}
+
+#[test]
+fn the_work_of_a_permanent_message_is_kept_with_it_and_sealed() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = EncryptedStore::create(dir.path(), b"correct horse", FAST).unwrap();
+    let worked = say(1, ROOM, MessageMode::Permanent, "worked one");
+    let plain = say(2, ROOM, MessageMode::Permanent, "plain one");
+    let work = a_work(0xA7);
+    let log = PermanentLog::new(&store);
+    assert_eq!(
+        log.append_worked_with(&worked, &work, &Quota::ROOM)
+            .unwrap(),
+        AppendOutcome::Appended(0)
+    );
+    log.append(&plain).unwrap();
+    // Read as any other message.
+    assert!(matches!(
+        log.get(&ROOM, &worked.key()).unwrap(),
+        Some(StoredEntry::Message { seq: 0, .. })
+    ));
+    assert_eq!(log.read(&ROOM, 0, 10).unwrap().len(), 2);
+    drop(store);
+    // After a restart: both works are there, and only with their message.
+    let store = EncryptedStore::open(dir.path(), b"correct horse").unwrap();
+    let log = PermanentLog::new(&store);
+    assert_eq!(log.proofs(&ROOM, &worked.key()).unwrap(), Some(work));
+    assert_eq!(log.proofs(&ROOM, &plain.key()).unwrap(), None);
+    assert_eq!(log.proofs(&OTHER, &worked.key()).unwrap(), None);
+    // A duplicate keeps the first work.
+    assert_eq!(
+        log.append_worked_with(&worked, &a_work(1), &Quota::ROOM)
+            .unwrap(),
+        AppendOutcome::Duplicate(0)
+    );
+    assert_eq!(log.proofs(&ROOM, &worked.key()).unwrap(), Some(work));
+    drop(store);
+    // Nothing of it in clear on disk.
+    for entry in std::fs::read_dir(dir.path()).unwrap() {
+        let bytes = std::fs::read(entry.unwrap().path()).unwrap();
+        assert!(!contains(&bytes, &work.message.to_bytes()));
+        assert!(!contains(&bytes, &work.profile.to_bytes()));
+        assert!(!contains(&bytes, b"worked one"));
+    }
+}
+
+#[test]
+fn the_work_goes_with_its_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = EncryptedStore::create(dir.path(), b"correct horse", FAST).unwrap();
+    let log = PermanentLog::new(&store);
+    let m = say(1, ROOM, MessageMode::Permanent, "soon gone");
+    log.append_worked_with(&m, &a_work(3), &Quota::ROOM)
+        .unwrap();
+    let deletion = SignedDeletion::sign(&Identity::from_secret_bytes(&[1; 32]), ROOM, m.key(), T);
+    assert!(log.delete_for_everyone(&deletion).unwrap());
+    assert_eq!(log.proofs(&ROOM, &m.key()).unwrap(), None);
+}

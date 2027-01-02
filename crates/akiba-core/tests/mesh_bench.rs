@@ -1,7 +1,7 @@
 //! The simulated mesh bench: the `mesh` module as it is, over a model of the
 //! network (a delay per hop, members offline, groups kept apart), without MLS
 //! or Tor. A discrete event simulation on a simulated clock: 2 000 nodes run
-//! in seconds. Every number comes from `SHA-256(seed ‖ counter)`.
+//! in seconds. The clock, the numbers and the report are in `bench_model`.
 //!
 //! The rules are those of `RoomHub` and the runtime: links to [`target`]
 //! members, [`MAX_LINKS`] at most, taken or refused by [`admit`] on both sides
@@ -20,8 +20,7 @@
 //! `cargo test -q --locked -p akiba-core --test mesh_bench -- --nocapture`
 //! prints each report.
 
-use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::Duration;
 
 use akiba_core::catch_up::DIGEST_PERIOD;
@@ -31,7 +30,9 @@ use akiba_core::mesh::{
 };
 use akiba_proto::identity::{Identity, PublicIdentity};
 use akiba_proto::message::{MessageId, MessageKey};
-use sha2::{Digest, Sha256};
+
+mod bench_model;
+use bench_model::{HopModel, Model, Report, pick, print, secs};
 
 /// The pauses of the runtime (`runtime/rooms.rs`) before a member is called
 /// again: after a failed call, then once 3 have failed, for [`ROOM_BURST`]
@@ -52,31 +53,6 @@ const P95_BEYOND: Duration = secs(10);
 /// The author limit is counted over this.
 const RATE_PERIOD: Duration = secs(10);
 
-const fn secs(n: u64) -> Duration {
-    Duration::from_secs(n)
-}
-
-/// The delay of one hop, drawn uniformly in `low..=high`.
-#[derive(Clone, Copy, Debug)]
-struct HopModel {
-    low: Duration,
-    high: Duration,
-}
-
-impl Default for HopModel {
-    /// From `three_runtimes_in_a_room_over_real_tor` (`docs/spikes/tor.md`):
-    /// 12 hops measured between 0.12 s and 0.37 s on links already up, so
-    /// 0.1 s at the least. The most is kept at 2.5 s, seven times the
-    /// slowest measured, for the slow circuits a few hops on one PC do not
-    /// show.
-    fn default() -> HopModel {
-        HopModel {
-            low: Duration::from_millis(100),
-            high: Duration::from_millis(2_500),
-        }
-    }
-}
-
 /// `nodes` nodes, in `rooms` (each the node indices of its members); each
 /// node online with the chance `online`.
 #[derive(Clone, Debug)]
@@ -86,19 +62,6 @@ struct Bench {
     hop: HopModel,
     online: f64,
     seed: [u8; 32],
-}
-
-/// Over the honest messages of one burst, among the members online but the
-/// author.
-#[derive(Clone, Copy, Debug)]
-struct Report {
-    delivered: f64,
-    p95: Duration,
-    max: Duration,
-    /// Copies received over live links per message taken.
-    copies_per_node: f64,
-    /// Messages taken by a node not member of their room.
-    outsiders_reached: usize,
 }
 
 /// `count` messages in `room` from `start`, one every `every`, each from a
@@ -276,12 +239,7 @@ struct Message {
 }
 
 struct Sim {
-    hop: HopModel,
-    seed: [u8; 32],
-    counter: u64,
-    now: Duration,
-    queue: BinaryHeap<Reverse<(Duration, u64, Event)>>,
-    order: u64,
+    model: Model<Event>,
     ids: Vec<PublicIdentity>,
     bytes: Vec<[u8; 32]>,
     index: HashMap<[u8; 32], usize>,
@@ -309,12 +267,7 @@ impl Bench {
 impl Sim {
     fn new(bench: &Bench, traffic: Traffic) -> Sim {
         let mut sim = Sim {
-            hop: bench.hop,
-            seed: bench.seed,
-            counter: 0,
-            now: Duration::ZERO,
-            queue: BinaryHeap::new(),
-            order: 0,
+            model: Model::new(bench.seed, bench.hop),
             ids: Vec::new(),
             bytes: Vec::new(),
             index: HashMap::new(),
@@ -341,11 +294,11 @@ impl Sim {
             },
         };
         for _ in 0..bench.nodes {
-            let identity = Identity::from_secret_bytes(&sim.draw()).public();
+            let identity = Identity::from_secret_bytes(&sim.model.draw()).public();
             sim.index.insert(identity.to_bytes(), sim.ids.len());
             sim.bytes.push(identity.to_bytes());
             sim.ids.push(identity);
-            let online = sim.chance(bench.online);
+            let online = sim.model.unit() < bench.online;
             sim.online.push(online);
             sim.members.push(HashMap::new());
         }
@@ -369,8 +322,8 @@ impl Sim {
                 );
                 if sim.online[node] {
                     // Nodes start within the first 10 s, each on its own.
-                    let at = sim.within(secs(10));
-                    sim.at(at, Event::Start { node, room });
+                    let at = sim.model.within(secs(10));
+                    sim.model.at(at, Event::Start { node, room });
                 }
             }
         }
@@ -381,10 +334,10 @@ impl Sim {
                 .filter(|n| sim.online[*n] && Some(*n) != flooder)
                 .collect();
             for i in 0..burst.count {
-                let author = online[sim.below(online.len())];
+                let author = online[sim.model.below(online.len())];
                 let message = sim.message(burst.room, author, Some(b));
                 let at = burst.start + burst.every * i as u32;
-                sim.at(
+                sim.model.at(
                     at,
                     Event::Send {
                         node: author,
@@ -395,52 +348,14 @@ impl Sim {
             }
         }
         if let Some(f) = sim.traffic.flooder {
-            sim.at(f.start, Event::Flood { second: 0 });
+            sim.model.at(f.start, Event::Flood { second: 0 });
         }
         sim
     }
 
-    // Numbers.
-
-    fn draw(&mut self) -> [u8; 32] {
-        let mut hash = Sha256::new();
-        hash.update(self.seed);
-        hash.update(self.counter.to_le_bytes());
-        self.counter += 1;
-        hash.finalize().into()
-    }
-
-    fn unit(&mut self) -> f64 {
-        let bytes = self.draw();
-        let mut word = [0u8; 8];
-        word.copy_from_slice(&bytes[..8]);
-        (u64::from_le_bytes(word) >> 11) as f64 / (1u64 << 53) as f64
-    }
-
-    fn chance(&mut self, p: f64) -> bool {
-        self.unit() < p
-    }
-
-    fn below(&mut self, n: usize) -> usize {
-        ((self.unit() * n as f64) as usize).min(n.saturating_sub(1))
-    }
-
-    fn within(&mut self, span: Duration) -> Duration {
-        span.mul_f64(self.unit())
-    }
-
-    fn hop(&mut self) -> Duration {
-        let HopModel { low, high } = self.hop;
-        low + (high - low).mul_f64(self.unit())
-    }
-
-    fn hops(&mut self, n: u32) -> Duration {
-        (0..n).map(|_| self.hop()).sum()
-    }
-
     fn message(&mut self, room: usize, author: usize, burst: Option<usize>) -> usize {
         let mut id = [0u8; 16];
-        id.copy_from_slice(&self.draw()[..16]);
+        id.copy_from_slice(&self.model.draw()[..16]);
         self.messages.push(Message {
             room,
             author,
@@ -456,21 +371,8 @@ impl Sim {
 
     // Events.
 
-    fn at(&mut self, at: Duration, event: Event) {
-        self.order += 1;
-        self.queue.push(Reverse((at, self.order, event)));
-    }
-
-    fn after(&mut self, delay: Duration, event: Event) {
-        self.at(self.now + delay, event);
-    }
-
     fn run(&mut self) {
-        while let Some(Reverse((at, _, event))) = self.queue.pop() {
-            if at > self.traffic.until {
-                break;
-            }
-            self.now = at;
+        while let Some(event) = self.model.next(self.traffic.until) {
             self.step(event);
         }
     }
@@ -485,17 +387,18 @@ impl Sim {
         self.traffic
             .apart
             .as_ref()
-            .is_some_and(|apart| self.now < apart.until && apart.group[a] != apart.group[b])
+            .is_some_and(|apart| self.model.now < apart.until && apart.group[a] != apart.group[b])
     }
 
     fn step(&mut self, event: Event) {
         match event {
             Event::Start { node, room } => {
-                let seed = self.draw();
-                let now = self.now;
+                let seed = self.model.draw();
+                let now = self.model.now;
                 self.member(node, room).mesh = Some(Neighbours::new(seed, now));
                 self.plan(node, room);
-                self.after(DIGEST_PERIOD, Event::Digest { node, room });
+                self.model
+                    .after(DIGEST_PERIOD, Event::Digest { node, room });
             }
             Event::Plan { node, room } => self.plan(node, room),
             Event::CallReached {
@@ -506,8 +409,8 @@ impl Sim {
                 let me = self.member(callee, room);
                 let linked = me.links.contains_key(&caller);
                 if !linked && admit(&others(me, caller), false) == Admit::Refuse {
-                    let back = self.hop();
-                    self.after(
+                    let back = self.model.hop();
+                    self.model.after(
                         back,
                         Event::Busy {
                             caller,
@@ -517,12 +420,12 @@ impl Sim {
                     );
                     return;
                 }
-                let now = self.now;
+                let now = self.model.now;
                 if !linked {
                     self.link(callee, caller, room, false, now);
                 }
-                let back = self.hop();
-                self.after(
+                let back = self.model.hop();
+                self.model.after(
                     back,
                     Event::LinkUp {
                         caller,
@@ -536,7 +439,7 @@ impl Sim {
                 callee,
                 room,
             } => {
-                let now = self.now;
+                let now = self.model.now;
                 let gone = !self.member(callee, room).links.contains_key(&caller);
                 let me = self.member(caller, room);
                 me.ringing.remove(&callee);
@@ -590,7 +493,7 @@ impl Sim {
                 callee,
                 room,
             } => {
-                let now = self.now;
+                let now = self.model.now;
                 let me = self.member(caller, room);
                 me.ringing.remove(&callee);
                 let call = me.calls.entry(callee).or_insert_with(|| Call::fresh(now));
@@ -603,7 +506,7 @@ impl Sim {
                 callee,
                 room,
             } => {
-                let now = self.now;
+                let now = self.model.now;
                 let me = self.member(caller, room);
                 me.ringing.remove(&callee);
                 let call = me.calls.entry(callee).or_insert_with(|| Call::fresh(now));
@@ -617,14 +520,15 @@ impl Sim {
                 for peer in peers {
                     self.catch_up(node, peer, room);
                 }
-                self.after(DIGEST_PERIOD, Event::Digest { node, room });
+                self.model
+                    .after(DIGEST_PERIOD, Event::Digest { node, room });
             }
             Event::Send {
                 node,
                 room,
                 message,
             } => {
-                let now = self.now;
+                let now = self.model.now;
                 self.messages[message].sent_at = now;
                 let key = self.messages[message].key;
                 let me = self.member(node, room);
@@ -632,8 +536,8 @@ impl Sim {
                 me.seen.insert(key, now);
                 let to: Vec<usize> = me.links.keys().copied().collect();
                 for peer in to {
-                    let delay = self.hop();
-                    self.after(
+                    let delay = self.model.hop();
+                    self.model.after(
                         delay,
                         Event::Live {
                             from: node,
@@ -651,8 +555,8 @@ impl Sim {
                 for _ in 0..f.per_second {
                     let message = self.message(f.room, f.node, None);
                     self.out.flood_sent += 1;
-                    let at = self.within(secs(1));
-                    self.after(
+                    let at = self.model.within(secs(1));
+                    self.model.after(
                         at,
                         Event::Send {
                             node: f.node,
@@ -663,7 +567,7 @@ impl Sim {
                 }
                 let next = second + 1;
                 if secs(next as u64) < f.lasting {
-                    self.after(secs(1), Event::Flood { second: next });
+                    self.model.after(secs(1), Event::Flood { second: next });
                 }
             }
             Event::Live {
@@ -677,7 +581,7 @@ impl Sim {
                     self.outsiders += 1;
                     return;
                 }
-                let now = self.now;
+                let now = self.model.now;
                 let key = self.messages[message].key;
                 let me = self.member(to, room);
                 me.seen.insert(key, now);
@@ -689,9 +593,9 @@ impl Sim {
     }
 
     fn took(&mut self, node: usize, message: usize) {
-        self.taken.entry((node, message)).or_insert(self.now);
+        self.taken.entry((node, message)).or_insert(self.model.now);
         if let Some(apart) = &self.traffic.apart
-            && self.now < apart.until
+            && self.model.now < apart.until
             && apart.group[node] != apart.group[self.messages[message].author]
         {
             self.out.crossed_early += 1;
@@ -710,7 +614,7 @@ impl Sim {
         if !me.links.contains_key(&from) {
             return;
         }
-        let now = self.now;
+        let now = self.model.now;
         let key = self.messages[message].key;
         let copies = self.copies.entry((to, message)).or_insert(0);
         *copies += 1;
@@ -735,8 +639,8 @@ impl Sim {
         };
         self.took(to, message);
         for peer in to_peers {
-            let delay = self.hop();
-            self.after(
+            let delay = self.model.hop();
+            self.model.after(
                 delay,
                 Event::Live {
                     from: to,
@@ -760,9 +664,9 @@ impl Sim {
         if lacks.is_empty() {
             return;
         }
-        let delay = self.hops(CATCH_UP_HOPS);
+        let delay = self.model.hops(CATCH_UP_HOPS);
         for message in lacks {
-            self.after(
+            self.model.after(
                 delay,
                 Event::CaughtUp {
                     to: peer,
@@ -787,7 +691,7 @@ impl Sim {
 
     /// Plans again now, and once the turn of `peer` comes.
     fn replan(&mut self, node: usize, room: usize, peer: usize) {
-        let now = self.now;
+        let now = self.model.now;
         self.plan(node, room);
         let turn = self
             .member(node, room)
@@ -797,27 +701,20 @@ impl Sim {
         if let Some(turn) = turn
             && turn > now
         {
-            self.at(turn, Event::Plan { node, room });
+            self.model.at(turn, Event::Plan { node, room });
         }
     }
 
     /// As `due_room_calls`: the mesh is given the members linked, ringing,
     /// or whose turn came.
     fn plan(&mut self, node: usize, room: usize) {
-        let now = self.now;
+        let now = self.model.now;
         let others: Vec<usize> = (self.rooms[room].iter())
             .copied()
             .filter(|n| *n != node)
             .collect();
         let bytes = &self.bytes;
-        let seed = {
-            let mut hash = Sha256::new();
-            hash.update(self.seed);
-            hash.update(self.counter.to_le_bytes());
-            self.counter += 1;
-            let seed: [u8; 32] = hash.finalize().into();
-            seed
-        };
+        let seed = self.model.draw();
         let me = self.members[node]
             .get_mut(&room)
             .expect("a member of the room");
@@ -858,8 +755,8 @@ impl Sim {
             self.member(node, room).ringing.insert(callee);
             let reachable = self.online[callee] && !self.apart(node, callee);
             if reachable {
-                let delay = self.hops(CALL_HOPS);
-                self.after(
+                let delay = self.model.hops(CALL_HOPS);
+                self.model.after(
                     delay,
                     Event::CallReached {
                         caller: node,
@@ -868,7 +765,7 @@ impl Sim {
                     },
                 );
             } else {
-                self.after(
+                self.model.after(
                     CALL_TIMEOUT,
                     Event::CallFailed {
                         caller: node,
@@ -879,13 +776,14 @@ impl Sim {
             }
         }
         // The next rotation.
-        self.at(now + ROTATE_PERIOD, Event::Plan { node, room });
+        self.model
+            .at(now + ROTATE_PERIOD, Event::Plan { node, room });
     }
 
     /// The link between `node` and `peer` let go, on both sides: each calls
     /// the other again only at its turn.
     fn unlink(&mut self, node: usize, peer: usize, room: usize) {
-        let now = self.now;
+        let now = self.model.now;
         for (a, b) in [(node, peer), (peer, node)] {
             let me = self.member(a, room);
             me.links.remove(&b);
@@ -893,15 +791,15 @@ impl Sim {
             call.ended = Some(now);
             call.failures = 0;
         }
-        let delay = self.hop();
-        self.after(delay, Event::Plan { node: peer, room });
+        let delay = self.model.hop();
+        self.model.after(delay, Event::Plan { node: peer, room });
         let turn = self
             .member(peer, room)
             .calls
             .get(&node)
             .and_then(|c| c.turn(now));
         if let Some(turn) = turn {
-            self.at(turn, Event::Plan { node: peer, room });
+            self.model.at(turn, Event::Plan { node: peer, room });
         }
         let turn = self
             .member(node, room)
@@ -909,7 +807,7 @@ impl Sim {
             .get(&peer)
             .and_then(|c| c.turn(now));
         if let Some(turn) = turn {
-            self.at(turn, Event::Plan { node, room });
+            self.model.at(turn, Event::Plan { node, room });
         }
     }
 
@@ -931,18 +829,7 @@ impl Sim {
                     }
                 }
             }
-            delays.sort_unstable();
-            let p95 = match delays.len() {
-                0 => Duration::ZERO,
-                n => delays[(n * 95).div_ceil(100) - 1],
-            };
-            self.out.reports.push(Report {
-                delivered: delays.len() as f64 / wanted.max(1) as f64,
-                p95,
-                max: delays.last().copied().unwrap_or_default(),
-                copies_per_node: copies as f64 / delays.len().max(1) as f64,
-                outsiders_reached: 0,
-            });
+            self.out.reports.push(Report::of(delays, wanted, copies));
         }
         // Reached a node out of the room, or taken by one.
         let outsiders = self.outsiders
@@ -977,37 +864,8 @@ impl Sim {
 
 // Rooms.
 
-/// `count` distinct nodes out of `nodes`, drawn from `seed`.
-fn pick(nodes: usize, count: usize, seed: &[u8; 32], room: usize) -> Vec<usize> {
-    let mut ranked: Vec<([u8; 32], usize)> = (0..nodes)
-        .map(|n| {
-            let mut hash = Sha256::new();
-            hash.update(seed);
-            hash.update(b"room");
-            hash.update((room as u64).to_le_bytes());
-            hash.update((n as u64).to_le_bytes());
-            (hash.finalize().into(), n)
-        })
-        .collect();
-    ranked.sort_unstable();
-    let mut members: Vec<usize> = ranked.into_iter().take(count).map(|(_, n)| n).collect();
-    members.sort_unstable();
-    members
-}
-
 fn seed(n: u8) -> [u8; 32] {
     [n; 32]
-}
-
-fn print(name: &str, report: &Report) {
-    println!(
-        "{name}: delivered {:.4}, p95 {:.2} s, max {:.2} s, copies per node {:.2}, outsiders reached {}",
-        report.delivered,
-        report.p95.as_secs_f64(),
-        report.max.as_secs_f64(),
-        report.copies_per_node,
-        report.outsiders_reached,
-    );
 }
 
 /// Messages from 2 min on, once the links are up.

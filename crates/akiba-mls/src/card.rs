@@ -7,6 +7,7 @@
 use akiba_proto::PROTOCOL_VERSION;
 use akiba_proto::identity::Nick;
 use akiba_proto::message::RoomId;
+use akiba_proto::room::RoomState;
 use akiba_proto::wire::{WireError, peek_version};
 use openmls::prelude::*;
 
@@ -129,6 +130,22 @@ pub fn key_package_room(key_package: &KeyPackage) -> Result<RoomId, Refusal> {
 /// The KeyPackage is for `room`.
 pub fn check_binding(key_package: &KeyPackage, room: RoomId) -> Result<(), Refusal> {
     if key_package_room(key_package)? != room {
+        return Err(Refusal::OtherRoom);
+    }
+    Ok(())
+}
+
+/// The KeyPackage is for `room`, or, for a listed private room, for the
+/// listing its `state` carries: what a knock binds it to (plan 5, decision
+/// 21), the knocker not knowing the group.
+pub fn check_binding_in(
+    key_package: &KeyPackage,
+    room: RoomId,
+    state: &RoomState,
+) -> Result<(), Refusal> {
+    let bound = key_package_room(key_package)?;
+    let listed = state.settings.listed.map(|l| RoomId::listed(&l));
+    if bound != room && Some(bound) != listed {
         return Err(Refusal::OtherRoom);
     }
     Ok(())

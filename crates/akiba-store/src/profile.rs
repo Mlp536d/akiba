@@ -4,7 +4,8 @@
 use std::fmt;
 use std::path::Path;
 
-use akiba_proto::identity::{Identity, Nick};
+use akiba_proto::identity::{Identity, Nick, PublicIdentity};
+use akiba_proto::pow::{ProfileWork, WORK_BYTES};
 use thiserror::Error;
 use unicode_normalization::UnicodeNormalization;
 use zeroize::Zeroizing;
@@ -40,6 +41,8 @@ fn check_length(password: &str) -> Result<(), ProfileError> {
 
 const IDENTITY_KEY: &[u8] = b"self";
 const NICK_KEY: &[u8] = b"nick";
+/// The profile's proof of work (plan 5, decision 13).
+const WORK_KEY: &[u8] = b"work";
 
 #[derive(Debug, Error)]
 pub enum ProfileError {
@@ -139,6 +142,29 @@ impl Profile {
         check_length(&new)?;
         let params = store.kdf_params()?;
         store.change_password(normalize(old).as_bytes(), new.as_bytes(), params)?;
+        Ok(())
+    }
+
+    /// The sealed proof of work of `me`. `None` when there is none, or when it
+    /// no longer proves the profile's effort for `me` (an effort raised since):
+    /// it is computed again. A record that does not open is damage.
+    pub fn load_work(
+        store: &EncryptedStore,
+        me: &PublicIdentity,
+    ) -> Result<Option<ProfileWork>, ProfileError> {
+        let Some(raw) = store.get(Table::Profile, WORK_KEY)? else {
+            return Ok(None);
+        };
+        let Ok(bytes) = <&[u8; WORK_BYTES]>::try_from(raw.as_slice()) else {
+            return Ok(None);
+        };
+        let work = ProfileWork::from_bytes(bytes);
+        Ok(work.verify(me).then_some(work))
+    }
+
+    /// Seals the proof of work, in place of any earlier one.
+    pub fn save_work(store: &EncryptedStore, work: &ProfileWork) -> Result<(), ProfileError> {
+        store.put(Table::Profile, WORK_KEY, &work.to_bytes())?;
         Ok(())
     }
 

@@ -42,6 +42,7 @@ export global RoomPanelView {
     in property <bool> ephemeral-only;
     in property <bool> history;
     in property <bool> moderator-required;
+    in property <bool> listed;
     in property <string> topic;
     in property <[string]> bans;
     callback open-settings();
@@ -49,6 +50,7 @@ export global RoomPanelView {
     callback toggle-ephemeral();
     callback toggle-history();
     callback toggle-moderator-required();
+    callback toggle-listed();
     // The longest an ephemeral message lives in the room: "24 h".
     in property <string> max-lifetime;
     // 0 for 1 h, up to 4 for 24 h.
@@ -185,10 +187,10 @@ component Setting inherits VerticalLayout {
     }
 }
 
-// "Room settings": its three settings, its topic, the people banned from it.
+// "Room settings": its settings, its topic, the people banned from it.
 export component RoomSettingsPanel inherits VerticalLayout {
     // Tight enough for all of it to fit a 640 x 480 window.
-    spacing: 6px;
+    spacing: 3px;
     alignment: start;
 
     anchor := FocusScope {
@@ -198,8 +200,19 @@ export component RoomSettingsPanel inherits VerticalLayout {
     }
     init => { anchor.focus(); }
 
-    PanelTitle {
-        text: "Settings of " + RoomPanelView.room;
+    HorizontalLayout {
+        spacing: 8px;
+        PanelTitle {
+            horizontal-stretch: 1;
+            text: "Settings of " + RoomPanelView.room;
+        }
+        Btn {
+            text: "Close";
+            label: "Close the settings";
+            framed: true;
+            pad-y: 4px;
+            clicked => { RoomPanelView.close-settings(); }
+        }
     }
     if !RoomPanelView.owner: Paragraph {
         text: "Only the owner changes these settings.";
@@ -224,6 +237,31 @@ export component RoomSettingsPanel inherits VerticalLayout {
         changeable: RoomPanelView.owner;
         about: "On, members write only while you or a moderator is online.";
         toggled => { RoomPanelView.toggle-moderator-required(); }
+    }
+    // The switch beside its words, and not above them: the panel fits as before.
+    HorizontalLayout {
+        spacing: 8px;
+        if RoomPanelView.owner: VerticalLayout {
+            alignment: center;
+            Btn {
+                text: "Listed in the lobby: " + (RoomPanelView.listed ? "on" : "off");
+                label: "Listed in the lobby, " + (RoomPanelView.listed ? "on" : "off");
+                accessible-description: RoomPanelView.listed ? "Turns it off" : "Turns it on";
+                framed: true;
+                pad-y: 3px;
+                clicked => { RoomPanelView.toggle-listed(); }
+            }
+        }
+        if !RoomPanelView.owner: Text {
+            text: "Listed in the lobby: " + (RoomPanelView.listed ? "on" : "off");
+            color: Theme.fg;
+            vertical-alignment: center;
+        }
+        Paragraph {
+            horizontal-stretch: 1;
+            text: "Shows name, topic, owner, moderators; no members. Off: stays up to 30 days.";
+            font-size: 12px;
+        }
     }
     VerticalLayout {
         spacing: 2px;
@@ -311,16 +349,6 @@ export component RoomSettingsPanel inherits VerticalLayout {
                     clicked => { RoomPanelView.unban(i); }
                 }
             }
-        }
-    }
-    HorizontalLayout {
-        alignment: start;
-        Btn {
-            text: "Close";
-            label: "Close the settings";
-            framed: true;
-            pad-y: 4px;
-            clicked => { RoomPanelView.close-settings(); }
         }
     }
 }

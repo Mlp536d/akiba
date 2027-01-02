@@ -1,10 +1,12 @@
 //! Between the core and the windows: the only place where what the core says becomes
 //! properties of the interface.
 
-use akiba_core::events::{Event, UserError};
+use akiba_core::events::{ADDRESS_BUSY, Event, NO_ONE_ANSWERED, UserError};
+use akiba_core::spam::SLOW_DOWN;
 use akiba_proto::identity::NickError;
 use akiba_tor::{BridgeError, BridgeKind, Reachability};
 
+use crate::lobby::{muted_until, which_room};
 use crate::main_screen::MainScreen;
 use crate::{AppWindow, Screen};
 
@@ -74,10 +76,19 @@ fn apply(event: &Event, ui: &AppWindow) {
             ui.set_notice("".into());
         }
         Event::Error(error) => ui.set_notice(text(error).into()),
+        // To give to someone who knows none.
+        Event::LobbyAddress(address) => {
+            ui.invoke_copy_text(address.to_string().into());
+            ui.set_notice("Lobby address copied.".into());
+        }
+        Event::LobbyAddressUnreachable => ui.set_notice(sentence(NO_ONE_ANSWERED).into()),
+        Event::LobbyAddressBusy => ui.set_notice(ADDRESS_BUSY.into()),
+        Event::SlowDown { .. } => ui.set_notice(SLOW_DOWN.into()),
         // Seen even with the passphrase panel closed.
         Event::PhraseCancelled { reason, .. } => ui.set_notice(reason.to_string().into()),
         // Of the main screen.
         Event::Reachability(_)
+        | Event::PublicAddress(_)
         | Event::PhraseCreated { .. }
         | Event::ExchangeCode { .. }
         | Event::ExchangeEnded { .. }
@@ -98,7 +109,14 @@ fn apply(event: &Event, ui: &AppWindow) {
         | Event::RoomsUnreadable(_)
         | Event::RoomNotice { .. }
         | Event::RoomInvited { .. }
-        | Event::RoomInviteOver(_) => {}
+        | Event::RoomInviteOver(_)
+        | Event::Directory(_)
+        | Event::PublicRooms(_)
+        | Event::Muted { .. }
+        | Event::SuggestBan { .. }
+        | Event::Requests(_)
+        | Event::Knocks(_)
+        | Event::Ignored(_) => {}
     }
 }
 
@@ -106,6 +124,8 @@ fn apply(event: &Event, ui: &AppWindow) {
 /// is made here.
 pub fn text(error: &UserError) -> String {
     match error {
+        UserError::AmbiguousRoom(entries) => which_room(entries),
+        UserError::Muted { until } => format!("{}.", muted_until(*until)),
         // A nickname stays as written: "lina", not "Lina".
         UserError::OldVersion { name: Some(_) } => format!("{error}."),
         _ => sentence(&error.to_string()),

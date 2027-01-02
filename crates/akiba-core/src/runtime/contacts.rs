@@ -1,6 +1,7 @@
 //! Calls to the contacts, their sessions, messages, contacts, erase and delete.
 
 use super::*;
+use crate::directory::peers::LobbyStep;
 
 impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
     // Calls to the contacts.
@@ -177,6 +178,8 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
                 }
                 self.carry_out(&contact, out);
                 self.resume_invites(contact);
+                // A node short of the directory asks its contacts into it.
+                self.offer_lobby_peers(contact, LobbyStep::Opened);
             }
             Err(e) => {
                 send_close(&link);
@@ -242,6 +245,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
                 }
                 SessionOut::GroupRecreated => info!("conversation keys recreated"),
                 SessionOut::Room(payload) => self.on_room_payload(*contact, payload),
+                SessionOut::LobbyPeers(peers) => self.on_lobby_peers(*contact, peers),
                 SessionOut::Close(reason) => {
                     info!(?reason, "session closed");
                     over = true;
@@ -337,8 +341,12 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
                 Stage::Exchange(exchange) => {
                     self.abort(&connection.link, exchange, AbortReason::Cancelled);
                 }
-                // Room links have no word to close: the connection ends.
-                Stage::RoomIncoming(..) | Stage::RoomOutgoing(..) | Stage::RoomLinked(..) => {}
+                // Room and public links have no word to close: the connection ends.
+                Stage::RoomIncoming(..)
+                | Stage::RoomOutgoing(..)
+                | Stage::RoomLinked(..)
+                | Stage::PublicIncoming(_)
+                | Stage::PublicLinked(_) => {}
                 _ => send_close(&connection.link),
             }
         }
@@ -385,7 +393,11 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         }
     }
 
+    /// Shows `message`, unless its author is ignored.
     pub(super) fn show_message(&mut self, message: MessageView) {
+        if message.author != self.local.me() && self.local.ignored.contains(&message.author) {
+            return;
+        }
         if message.mode.is_ephemeral() {
             self.shown.insert(message.key);
         }
@@ -445,6 +457,24 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         self.show_rooms_at_start();
         self.show_modes();
         self.show_nick();
+        self.show_ignored();
+    }
+
+    pub(super) fn show_ignored(&mut self) {
+        let ignored = self.local.ignored.iter().copied().collect();
+        self.out.push_back(Event::Ignored(ignored));
+    }
+
+    /// Ignores `who`: their messages are no longer shown, and in a public
+    /// room no longer relayed. Those shown already stay on screen.
+    pub(super) fn ignore(&mut self, who: PublicIdentity) -> Result<(), UserError> {
+        if who == self.local.me() {
+            return Err(UserError::CannotIgnoreYourself);
+        }
+        if self.local.ignored.ignore(&self.local.store, who)? {
+            self.show_ignored();
+        }
+        Ok(())
     }
 
     pub(super) fn show_nick(&mut self) {

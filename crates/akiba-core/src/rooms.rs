@@ -16,6 +16,7 @@
 use std::collections::HashSet;
 use std::fmt;
 
+use crate::public_room::{MAX_PUBLIC_OPS, PublicChain};
 use akiba_messages::ephemeral::{EphemeralError, MAX_FUTURE_SKEW};
 use akiba_messages::permanent::PermanentError;
 use akiba_mls::MlsError;
@@ -25,11 +26,14 @@ use akiba_mls::checks::Refusal;
 use akiba_mls::room::{IncomingRoomCommit, OwnRoomCommit, RoomGroup};
 use akiba_proto::chain::CommitCert;
 use akiba_proto::identity::{Identity, Nick, PublicIdentity};
+use akiba_proto::listing::{ListingId, ListingKind, SignedListing};
 use akiba_proto::message::{MessageError, RoomId, Timestamp};
 use akiba_proto::presence::PRESENCE_TIMEOUT;
+use akiba_proto::public::SignedPublicOp;
 use akiba_proto::room::{Authority, MAX_MEMBERS, Mute, RoomName, RoomOp, RoomState, Topic};
 use akiba_store::record::{RecordError, Table};
 use akiba_store::store::{EncryptedStore, StoreError, StoreTxn};
+
 use akiba_tor::{
     AuthorizedClients, ClientAuthPublic, ClientAuthSecret, ClientLabel, MAX_AUTHORIZED_CLIENTS,
     OnionAddress, OnionIdentity,
@@ -104,6 +108,9 @@ pub enum RoomError {
     /// Not a permanent message here, or not this member's to delete.
     #[error("this message cannot be deleted")]
     CannotDelete,
+    /// A public room followed with the listing of another.
+    #[error("this listing is not the room's")]
+    NotTheListing,
     /// It needs its owner or a moderator online, and none is.
     #[error("the room is closed: no owner or moderator online")]
     RoomClosed,
@@ -1601,6 +1608,295 @@ fn delete_room(txn: &mut StoreTxn<'_>, id: &RoomId) -> Result<(), RoomError> {
     Ok(())
 }
 
+/// Public rooms followed at most, as many as private ones: each may hold
+/// [`MAX_PUBLIC_OPS`] operations, a few megabytes.
+pub const MAX_PUBLIC_ROOMS: usize = MAX_ROOMS;
+const PUBLIC_VERSION: u8 = 1;
+/// The list of the public rooms followed.
+const PUBLIC_INDEX_KEY: &[u8] = b"public-index";
+/// Before the 32 bytes of a listing: 33 bytes, so never a private room.
+const PUBLIC_PREFIX: u8 = b'P';
+/// Kind of the records of [`Table::RoomChain`] that hold the operations of
+/// a public room, under its [`RoomId::public`].
+const PUBLIC_OP: u8 = b'o';
+
+/// A public room followed: its listing, and the chain of its state.
+pub struct PublicRoom {
+    pub listing: SignedListing,
+    pub chain: PublicChain,
+    /// The hashes of the operations stored, in order.
+    saved: Vec<[u8; 32]>,
+}
+
+impl fmt::Debug for PublicRoom {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "PublicRoom({:?})", self.chain)
+    }
+}
+
+impl PublicRoom {
+    pub fn id(&self) -> ListingId {
+        self.chain.room()
+    }
+}
+
+/// What a public room's record holds, after its version: the operations are
+/// records of their own.
+#[derive(Serialize, Deserialize)]
+struct PublicRecord {
+    listing: Vec<u8>,
+    genesis: Vec<u8>,
+    ops: u64,
+}
+
+fn public_key(id: &ListingId) -> [u8; 33] {
+    let mut key = [PUBLIC_PREFIX; 33];
+    key[1..].copy_from_slice(&id.0);
+    key
+}
+
+fn public_op_key(id: &ListingId, seq: u64) -> [u8; 41] {
+    chain_key(RoomId::public(id), PUBLIC_OP, seq)
+}
+
+fn put_public_index<'a>(
+    txn: &mut StoreTxn<'_>,
+    ids: impl Iterator<Item = &'a ListingId>,
+) -> Result<(), StoreError> {
+    let mut index = vec![PUBLIC_VERSION];
+    ids.for_each(|id| index.extend_from_slice(&id.0));
+    txn.put(Table::Rooms, PUBLIC_INDEX_KEY, &index)
+}
+
+fn parse_public_index(index: &[u8]) -> Option<Vec<ListingId>> {
+    let (&PUBLIC_VERSION, ids) = index.split_first()? else {
+        return None;
+    };
+    let (ids, rest) = ids.as_chunks::<32>();
+    if !rest.is_empty() || ids.len() > MAX_PUBLIC_ROOMS {
+        return None;
+    }
+    let unique = (1..ids.len()).all(|i| !ids[..i].contains(&ids[i]));
+    unique.then(|| ids.iter().map(|id| ListingId(*id)).collect())
+}
+
+/// Whether `genesis` is the state every node starts a public room of
+/// `listing` from: a public listing, and its owner as the owner, alone.
+fn genesis_of(listing: &SignedListing, genesis: &RoomState) -> bool {
+    let l = &listing.listing;
+    l.kind == ListingKind::Public && *genesis == RoomState::public(l.name.clone(), l.owner)
+}
+
+fn load_public(store: &EncryptedStore, id: ListingId) -> Result<PublicRoom, RoomError> {
+    let record = (store.get(Table::Rooms, &public_key(&id))?).ok_or(RoomError::Damaged)?;
+    let (&PUBLIC_VERSION, record) = record.split_first().ok_or(RoomError::Damaged)? else {
+        return Err(RoomError::Damaged);
+    };
+    let (record, rest) =
+        postcard::take_from_bytes::<PublicRecord>(record).map_err(|_| RoomError::Damaged)?;
+    let count = usize::try_from(record.ops).map_err(|_| RoomError::Damaged)?;
+    if !rest.is_empty() || count > MAX_PUBLIC_OPS {
+        return Err(RoomError::Damaged);
+    }
+    let listing = SignedListing::decode(&record.listing).map_err(|_| RoomError::Damaged)?;
+    let genesis = RoomState::decode_public(&record.genesis).map_err(|_| RoomError::Damaged)?;
+    if listing.listing.id != id || !genesis_of(&listing, &genesis) {
+        return Err(RoomError::Damaged);
+    }
+    let ops = (1..=record.ops)
+        .map(|seq| {
+            let bytes = store.get(Table::RoomChain, &public_op_key(&id, seq))?;
+            let bytes = bytes.ok_or(RoomError::Damaged)?;
+            SignedPublicOp::decode(&bytes).map_err(|_| RoomError::Damaged)
+        })
+        .collect::<Result<Vec<_>, RoomError>>()?;
+    let chain = PublicChain::restore(id, genesis, ops).map_err(|_| RoomError::Damaged)?;
+    let saved = chain.held().map(|(_, hash)| *hash).collect();
+    Ok(PublicRoom {
+        listing,
+        chain,
+        saved,
+    })
+}
+
+/// Writes the operations that the store lacks or holds otherwise, deletes
+/// those the chain dropped, then the record. Returns the hashes stored.
+fn save_public(txn: &mut StoreTxn<'_>, room: &PublicRoom) -> Result<Vec<[u8; 32]>, RoomError> {
+    let id = room.id();
+    let mut saved = Vec::with_capacity(room.saved.len());
+    for (i, (op, hash)) in room.chain.held().enumerate() {
+        if room.saved.get(i) != Some(hash) {
+            txn.put(
+                Table::RoomChain,
+                &public_op_key(&id, op.op.seq),
+                &op.encode(),
+            )?;
+        }
+        saved.push(*hash);
+    }
+    for seq in saved.len() + 1..=room.saved.len() {
+        txn.delete(Table::RoomChain, &public_op_key(&id, seq as u64))?;
+    }
+    let record = PublicRecord {
+        listing: room.listing.encode(),
+        genesis: room.chain.genesis().encode(),
+        ops: saved.len() as u64,
+    };
+    let mut bytes = vec![PUBLIC_VERSION];
+    bytes.extend(postcard::to_allocvec(&record).map_err(|_| RoomError::Damaged)?);
+    txn.put(Table::Rooms, &public_key(&id), &bytes)?;
+    Ok(saved)
+}
+
+/// The public rooms a profile follows, in the order they were followed, and
+/// those that do not read back. Each is sealed with the profile key: its
+/// listing, its genesis and its operations (plan 5, task 12).
+pub struct PublicRoomBook {
+    rooms: Vec<PublicRoom>,
+    /// Set aside: kept in the index, never written.
+    unreadable: Vec<ListingId>,
+}
+
+impl fmt::Debug for PublicRoomBook {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "PublicRoomBook({} rooms, {} unreadable)",
+            self.rooms.len(),
+            self.unreadable.len()
+        )
+    }
+}
+
+impl PublicRoomBook {
+    /// Reads every public room back; a damaged one is set aside, as a
+    /// private room is.
+    pub fn load(store: &EncryptedStore) -> Result<PublicRoomBook, RoomError> {
+        let ids = match store.get(Table::Rooms, PUBLIC_INDEX_KEY)? {
+            Some(index) => parse_public_index(&index).ok_or(RoomError::Damaged)?,
+            None => Vec::new(),
+        };
+        let mut book = PublicRoomBook {
+            rooms: Vec::new(),
+            unreadable: Vec::new(),
+        };
+        for id in ids {
+            match load_public(store, id) {
+                Ok(room) => book.rooms.push(room),
+                Err(e) if damaged(&e) => book.unreadable.push(id),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(book)
+    }
+
+    fn ids(&self) -> impl Iterator<Item = &ListingId> {
+        let ids = self.rooms.iter().map(|r| &r.listing.listing.id);
+        ids.chain(&self.unreadable)
+    }
+
+    pub fn get(&self, id: &ListingId) -> Option<&PublicRoom> {
+        self.rooms.iter().find(|r| r.id() == *id)
+    }
+
+    pub fn get_mut(&mut self, id: &ListingId) -> Option<&mut PublicRoom> {
+        self.rooms.iter_mut().find(|r| r.id() == *id)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &PublicRoom> {
+        self.rooms.iter()
+    }
+
+    pub fn unreadable(&self) -> &[ListingId] {
+        &self.unreadable
+    }
+
+    /// Follows the room of `listing`, whose state is `chain`, and writes it.
+    pub fn follow(
+        &mut self,
+        store: &EncryptedStore,
+        listing: SignedListing,
+        chain: PublicChain,
+    ) -> Result<(), RoomError> {
+        let id = listing.listing.id;
+        if chain.room() != id || !genesis_of(&listing, chain.genesis()) {
+            return Err(RoomError::NotTheListing);
+        }
+        if self.ids().any(|known| *known == id) {
+            return Err(RoomError::Exists);
+        }
+        if self.ids().count() >= MAX_PUBLIC_ROOMS {
+            return Err(RoomError::Full {
+                max: MAX_PUBLIC_ROOMS,
+            });
+        }
+        let mut room = PublicRoom {
+            listing,
+            chain,
+            saved: Vec::new(),
+        };
+        room.saved = store.update(|txn| {
+            let saved = save_public(txn, &room)?;
+            put_public_index(txn, self.ids().chain([&id]))?;
+            Ok::<_, RoomError>(saved)
+        })?;
+        self.rooms.push(room);
+        Ok(())
+    }
+
+    /// Writes what changed in a room of the book: its listing, and its
+    /// operations since the first one the store holds otherwise.
+    pub fn save(store: &EncryptedStore, room: &mut PublicRoom) -> Result<(), RoomError> {
+        room.saved = store.update(|txn| save_public(txn, room))?;
+        Ok(())
+    }
+
+    /// Keeps `listing` for its room if it is newer than the one held and of
+    /// the same room: its identifier, its owner and its name, as the genesis
+    /// says. Whoever passes it checked its signature and its work. Written at
+    /// once: a node that restarts while the owner is away offers it again to
+    /// its directory. Returns whether it was kept.
+    pub fn renew_listing(
+        &mut self,
+        store: &EncryptedStore,
+        listing: &SignedListing,
+    ) -> Result<bool, RoomError> {
+        let id = listing.listing.id;
+        let Some(room) = self.get_mut(&id) else {
+            return Ok(false);
+        };
+        let newer = listing.listing.signed_at > room.listing.listing.signed_at;
+        if !newer || !genesis_of(listing, room.chain.genesis()) {
+            return Ok(false);
+        }
+        let held = std::mem::replace(&mut room.listing, listing.clone());
+        if let Err(e) = PublicRoomBook::save(store, room) {
+            room.listing = held;
+            return Err(e);
+        }
+        Ok(true)
+    }
+
+    /// Stops following a room: its record and its operations go. Returns
+    /// whether it was followed; one set aside stays as it is.
+    pub fn unfollow(&mut self, store: &EncryptedStore, id: &ListingId) -> Result<bool, RoomError> {
+        let Some(position) = self.rooms.iter().position(|r| r.id() == *id) else {
+            return Ok(false);
+        };
+        let stored = self.rooms[position].saved.len() as u64;
+        store.update(|txn| {
+            for seq in 1..=stored {
+                txn.delete(Table::RoomChain, &public_op_key(id, seq))?;
+            }
+            txn.delete(Table::Rooms, &public_key(id))?;
+            put_public_index(txn, self.ids().filter(|other| *other != id))?;
+            Ok::<_, RoomError>(())
+        })?;
+        self.rooms.remove(position);
+        Ok(true)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1723,5 +2019,75 @@ mod tests {
         assert!(!damaged(&RoomError::Store(StoreError::Backend(
             "upgrade".into()
         ))));
+    }
+
+    fn public_book_store() -> (tempfile::TempDir, EncryptedStore) {
+        let dir = tempfile::tempdir().unwrap();
+        let fast = akiba_store::kdf::KdfParams {
+            m_cost_kib: 64,
+            t_cost: 1,
+            p_cost: 1,
+        };
+        let store = EncryptedStore::create(dir.path(), b"password", fast).unwrap();
+        (dir, store)
+    }
+
+    fn public_room(n: u8) -> (SignedListing, PublicChain) {
+        use akiba_proto::listing::Listing;
+        let owner = Identity::from_secret_bytes(&[1; 32]);
+        let name = RoomName::parse("tea-house").unwrap();
+        let id = ListingId::derive(&owner.public(), &[n; 32]);
+        let listing = SignedListing::sign(
+            &owner,
+            Listing {
+                id,
+                salt: [n; 32],
+                kind: ListingKind::Public,
+                name: name.clone(),
+                topic: Topic::default(),
+                owner: owner.public(),
+                owner_nick: Nick::parse("kenji").unwrap(),
+                moderators: Vec::new(),
+                signed_at: Timestamp(1),
+                work: akiba_proto::pow::Work::from_bytes(&[0; 24]),
+            },
+        );
+        let chain = PublicChain::new(id, RoomState::public(name, owner.public())).unwrap();
+        (listing, chain)
+    }
+
+    #[test]
+    fn a_damaged_public_room_is_set_aside_and_the_cap_holds() {
+        let (_dir, store) = public_book_store();
+        let mut book = PublicRoomBook::load(&store).unwrap();
+        for n in 0..MAX_PUBLIC_ROOMS as u8 {
+            let (listing, chain) = public_room(n);
+            book.follow(&store, listing, chain).unwrap();
+        }
+        let (listing, chain) = public_room(200);
+        assert!(matches!(
+            book.follow(&store, listing, chain),
+            Err(RoomError::Full {
+                max: MAX_PUBLIC_ROOMS
+            })
+        ));
+        // One record damaged: the others still load, it still counts.
+        let damaged = public_room(3).0.listing.id;
+        store
+            .put(Table::Rooms, &public_key(&damaged), &[PUBLIC_VERSION, 9])
+            .unwrap();
+        let mut book = PublicRoomBook::load(&store).unwrap();
+        assert_eq!(book.unreadable(), &[damaged]);
+        assert_eq!(book.iter().count(), MAX_PUBLIC_ROOMS - 1);
+        let (listing, chain) = public_room(200);
+        assert!(matches!(
+            book.follow(&store, listing, chain),
+            Err(RoomError::Full { .. })
+        ));
+        assert!(!book.unfollow(&store, &damaged).unwrap());
+        assert_eq!(
+            PublicRoomBook::load(&store).unwrap().unreadable(),
+            &[damaged]
+        );
     }
 }

@@ -3,17 +3,20 @@
 use std::{cell::RefCell, rc::Rc, time::Duration};
 
 use akiba_core::Connection;
+use akiba_core::directory::Entry;
 use akiba_core::events::{
     Command, ContactView, Event, ExchangeId, ExchangeOutcome, MessageState, MessageView,
-    RoomMember, RoomView, Target, UserError,
+    PublicRoomView, RequestView, RoomMember, RoomView, Target, UserError,
 };
 use akiba_core::handshake::InviteId;
 use akiba_core::phrase::VerificationCode;
-use akiba_core::rooms::RoomStatus;
+use akiba_core::rooms::{RoomKind, RoomStatus};
 use akiba_messages::clock::{Clock, ManualClock};
 use akiba_proto::identity::{Identity, Nick, PublicIdentity};
+use akiba_proto::listing::{Listing, ListingId, ListingKind};
 use akiba_proto::message::{Body, Lifetime, MessageId, MessageKey, MessageMode, RoomId, Timestamp};
 use akiba_proto::phrase::AbortReason;
+use akiba_proto::pow::Work;
 use akiba_proto::room::{Ban, OpRecord, Role, RoomName, RoomOp, RoomSettings, Topic};
 use akiba_proto::session::RoomInviteId;
 use akiba_tor::{BootstrapProgress, BridgeConfig, BridgeError, BridgeKind, Reachability};
@@ -92,6 +95,14 @@ impl App {
         ElementHandle::find_by_accessible_label(&self.windows.app, label)
             .next()
             .unwrap_or_else(|| panic!("no {label:?} in:\n{}", self.text()))
+    }
+
+    /// Clicks the element of this label at this place among those that bear it.
+    fn click_at(&self, label: &str, at: usize) {
+        let found = ElementHandle::find_by_accessible_label(&self.windows.app, label).nth(at);
+        let element = found.unwrap_or_else(|| panic!("no {label:?} {at} in:\n{}", self.text()));
+        element.mock_single_click(PointerEventButton::Left);
+        wait(0);
     }
 
     fn click(&self, label: &str) {
@@ -1300,17 +1311,12 @@ fn commands_are_parsed() {
         ("/CLEAR", Clear),
         ("/nick sam", Nick("sam".into())),
         ("/nick  sam ", Nick("sam".into())),
-        ("/join #x", NotAvailableYet("/join".into())),
         ("/meet", Unknown("/meet".into())),
         ("/", Unknown("/".into())),
     ] {
         assert_eq!(parse(input), parsed, "{input:?}");
     }
     // The others are parsed with the rooms: see every_room_command_is_parsed.
-    for command in ["list", "join", "ignore", "unignore"] {
-        let input = format!("/{command} x");
-        assert_eq!(parse(&input), NotAvailableYet(format!("/{command}")));
-    }
 }
 
 #[test]
@@ -1628,7 +1634,7 @@ fn refused_input_stays_and_says_why() {
     main.app.click("lina, contact, online");
     let long = "é".repeat(2049);
     for (line, why) in [
-        ("/join #x", "/join is not available yet."),
+        ("/knock", "Write: /knock #name"),
         ("/foo", "There is no command /foo."),
         ("/me", "/me"),
         ("/msg lina", "/msg nickname text"),
@@ -1798,6 +1804,26 @@ fn the_composer_spells_the_mode_out() {
         state: MessageState::Received,
     }));
     main.shows(&["ephemeral, 3h59 left"]);
+}
+
+#[test]
+fn a_public_room_offers_only_the_modes_its_settings_allow() {
+    let main = Main::with(&["lina"]);
+    let garden = entry("#garden", ListingKind::Public, "kenji", 1, true);
+    let mut view = public_view(&garden, 2);
+    view.max_lifetime = Lifetime::H4;
+    view.ephemeral_only = true;
+    main.event(Event::Directory(vec![garden.clone()]));
+    main.event(Event::PublicRooms(vec![view]));
+    main.app.click(&format!(
+        "#garden, owner #{}, public room",
+        garden.listing.owner.fingerprint()
+    ));
+    main.shows(&["Message mode: Ephemeral 4 h"]);
+    main.app.click("Message mode: Ephemeral 4 h");
+    assert!(main.has("Ephemeral 1 h"));
+    assert!(!main.has("Ephemeral 8 h"));
+    assert!(!main.has("Permanent"));
 }
 
 #[test]
@@ -2555,6 +2581,7 @@ fn room(id: RoomId, name: &str, me: &PublicIdentity, members: Vec<RoomMember>) -
         name: RoomName::parse(name).unwrap(),
         topic: Topic::parse("").unwrap(),
         settings: RoomSettings::default(),
+        on_lobby: false,
         status: RoomStatus::Active,
         my_role: members.iter().find(|m| m.identity == *me).map(|m| m.role),
         me: *me,
@@ -2666,7 +2693,12 @@ fn a_room_is_created_from_the_left_column_or_by_command() {
         .set_accessible_value("#family");
     main.app.click("Create");
     match main.commands().as_slice() {
-        [Command::CreateRoom(name)] => assert_eq!(name.as_str(), "family"),
+        [
+            Command::CreateRoom {
+                name,
+                kind: RoomKind::Unlisted,
+            },
+        ] => assert_eq!(name.as_str(), "family"),
         other => panic!("{other:?}"),
     }
     main.app.click("Create a room");
@@ -2683,16 +2715,21 @@ fn a_room_is_created_from_the_left_column_or_by_command() {
 
     main.app.click("lina, contact, online");
     main.say("/create #x");
-    assert!(main.commands().is_empty());
-    assert!(
-        main.notice()
-            .contains("Public rooms come later. Use /create -private #x."),
-        "{}",
-        main.notice()
-    );
+    assert!(matches!(
+        main.commands().as_slice(),
+        [Command::CreateRoom {
+            kind: RoomKind::Public,
+            ..
+        }]
+    ));
     main.say("/create -private #x");
     match main.commands().as_slice() {
-        [Command::CreateRoom(name)] => assert_eq!(name.as_str(), "x"),
+        [
+            Command::CreateRoom {
+                name,
+                kind: RoomKind::Unlisted,
+            },
+        ] => assert_eq!(name.as_str(), "x"),
         other => panic!("{other:?}"),
     }
 }
@@ -3047,6 +3084,7 @@ fn a_removed_room_is_read_only_and_says_by_whom() {
         name: RoomName::parse("#family").unwrap(),
         topic: Topic::parse("").unwrap(),
         settings: RoomSettings::default(),
+        on_lobby: false,
         status,
         my_role: None,
         me: main.me,
@@ -3691,6 +3729,27 @@ fn a_dangerous_action_is_never_the_focused_button() {
 }
 
 #[test]
+fn the_listed_switch_takes_a_room_off_the_lobby() {
+    let main = Main::with(&["lina"]);
+    let family = room_id(1);
+    let members = vec![member(main.me, "kenji", Role::Owner, true)];
+    let mut view = room(family, "#family", &main.me, members);
+    view.settings.listed = Some(ListingId([7; 32]));
+    view.on_lobby = true;
+    main.event(Event::Rooms(vec![view.clone()]));
+    main.app.click("#family, private room");
+    main.app.click("Room settings");
+    main.shows(&["owner, moderators; no members", "Off: stays up to 30 days."]);
+    main.app.click("Listed in the lobby, on");
+    assert_eq!(main.change_in(family), RoomOp::Listed(None));
+    // Handed over: listed in the state, by nobody. A click lists it.
+    view.on_lobby = false;
+    main.event(Event::Rooms(vec![view]));
+    main.app.click("Listed in the lobby, off");
+    assert!(matches!(main.change_in(family), RoomOp::Listed(Some(_))));
+}
+
+#[test]
 fn settings_are_read_only_for_a_moderator() {
     let main = Main::with(&["lina"]);
     let family = room_id(1);
@@ -3728,6 +3787,9 @@ fn settings_are_read_only_for_a_moderator() {
     );
     main.app.click("History for new members, off");
     assert_eq!(main.change_in(family), RoomOp::History(true));
+    // The core draws the listing's identifier: any one asks for it.
+    main.app.click("Listed in the lobby, off");
+    assert!(matches!(main.change_in(family), RoomOp::Listed(Some(_))));
     main.app
         .find("Topic of #family")
         .set_accessible_value("plans for june");
@@ -3749,6 +3811,7 @@ fn settings_are_read_only_for_a_moderator() {
     set(Role::Moderator, Role::Owner);
     main.shows(&[
         "Settings of #family",
+        "Listed in the lobby: off",
         "Ephemeral only: off",
         "History for new members: off",
         "Only the owner changes these settings.",
@@ -3985,4 +4048,622 @@ fn a_closed_room_or_a_mute_greys_the_composer_and_says_why() {
     assert!(!greyed());
     main.say("back");
     assert!(matches!(main.commands().as_slice(), [Command::Send { .. }]));
+}
+
+// The lobby, the public rooms and their commands.
+
+fn entry(name: &str, kind: ListingKind, owner_nick: &str, seed: u8, online: bool) -> Entry {
+    let owner = Identity::generate().public();
+    let salt = [seed; 32];
+    let listing = Listing {
+        id: ListingId::derive(&owner, &salt),
+        salt,
+        kind,
+        name: RoomName::parse(name).unwrap(),
+        topic: Topic::parse("plants and seeds").unwrap(),
+        owner,
+        owner_nick: nick(owner_nick),
+        moderators: Vec::new(),
+        signed_at: Timestamp(START),
+        work: Work::from_bytes(&[0; 24]),
+    };
+    Entry {
+        listing,
+        online,
+        announcers: Vec::new(),
+    }
+}
+
+fn public_view(entry: &Entry, present: usize) -> PublicRoomView {
+    PublicRoomView {
+        listing: entry.listing.id,
+        room: RoomId::public(&entry.listing.id),
+        name: entry.listing.name.clone(),
+        topic: entry.listing.topic.clone(),
+        owner: entry.listing.owner,
+        owned: false,
+        open: true,
+        present,
+        max_lifetime: Lifetime::H24,
+        ephemeral_only: false,
+    }
+}
+
+fn received_in(room: RoomId, author: PublicIdentity, text: &str) -> MessageView {
+    MessageView {
+        key: MessageKey {
+            author,
+            id: MessageId::random(),
+        },
+        room,
+        author,
+        sent_at: Timestamp(START),
+        mode: MessageMode::Ephemeral(Lifetime::H24),
+        body: Body::Text(text.into()),
+        state: MessageState::Received,
+    }
+}
+
+fn key_of(entry: &Entry) -> String {
+    format!(
+        "{}#{}",
+        entry.listing.owner_nick,
+        entry.listing.owner.fingerprint()
+    )
+}
+
+/// lina's conversation on screen, to type commands in.
+fn talking() -> Main {
+    let main = Main::online(&["lina"]);
+    main.app.click("lina, contact, online");
+    main.commands();
+    main
+}
+
+#[test]
+fn the_lobby_shows_offline_rooms() {
+    let main = Main::with(&["lina"]);
+    let garden = entry("#garden", ListingKind::Public, "sam", 1, false);
+    main.event(Event::Directory(vec![garden.clone()]));
+    main.app.click("Lobby");
+    main.shows(&[
+        "#garden",
+        "Public",
+        "offline",
+        "plants and seeds",
+        &key_of(&garden),
+    ]);
+}
+
+#[test]
+fn two_rooms_with_the_same_name_show_their_owner_fingerprint() {
+    let main = Main::with(&["lina"]);
+    let first = entry("#general", ListingKind::Public, "sam", 1, true);
+    let second = entry("#general", ListingKind::Public, "sam", 2, true);
+    main.event(Event::Directory(vec![first.clone(), second.clone()]));
+    main.app.click("Lobby");
+    assert_ne!(key_of(&first), key_of(&second));
+    main.shows(&[&key_of(&first), &key_of(&second), "Online"]);
+}
+
+#[test]
+fn join_with_an_ambiguous_name_asks_which() {
+    let main = talking();
+    let first = entry("#general", ListingKind::Public, "sam", 1, true);
+    let second = entry("#general", ListingKind::Public, "yuki", 2, true);
+    main.event(Event::Directory(vec![first.clone(), second.clone()]));
+
+    main.say("/join #general");
+    assert!(main.commands().is_empty());
+    for which in [&first, &second] {
+        assert!(main.notice().contains(&key_of(which)), "{}", main.notice());
+    }
+
+    let prefix = second.listing.owner.fingerprint().to_string();
+    main.say(&format!("/join #general {}", &prefix[..4]));
+    let key = second.listing.owner.fingerprint();
+    assert!(matches!(
+        main.commands().as_slice(),
+        [Command::Join { name, owner }] if *name == second.listing.name && *owner == Some(key)
+    ));
+}
+
+#[test]
+fn a_listed_private_room_offers_ask_to_join_not_join() {
+    let main = Main::with(&["lina"]);
+    let club = entry("#club", ListingKind::Listed, "kenji2", 3, true);
+    main.event(Event::Directory(vec![club.clone()]));
+    main.app.click("Lobby");
+    main.shows(&["#club", "Private"]);
+    main.hides(&format!("Join #club, owner {}", key_of(&club)));
+    main.app
+        .click(&format!("Ask to join #club, owner {}", key_of(&club)));
+    let listing = club.listing.id;
+    assert!(matches!(
+        main.commands().as_slice(),
+        [Command::KnockListing(id)] if *id == listing
+    ));
+}
+
+#[test]
+fn rows_with_one_name_and_one_fingerprint_are_marked_and_aim_at_their_own_room() {
+    let main = Main::with(&["lina"]);
+    let first = entry("#garden", ListingKind::Public, "sam", 1, true);
+    // The same owner again: a fingerprint ground to collide reads the same.
+    let mut second = first.clone();
+    second.listing.salt = [2; 32];
+    second.listing.id = ListingId::derive(&second.listing.owner, &second.listing.salt);
+    let alone = entry("#kitchen", ListingKind::Public, "noor", 3, true);
+    let entries = vec![first.clone(), second.clone(), alone.clone()];
+    main.event(Event::Directory(entries));
+    main.app.click("Lobby");
+    let key: String = (first.listing.owner.to_bytes()[..8].iter())
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let marked = format!(
+        "{}, same fingerprint as another room, key {key}",
+        key_of(&first)
+    );
+    main.shows(&[&marked]);
+    main.hides(&format!("{}, same fingerprint", key_of(&alone)));
+    let label = format!("Join #garden, owner {marked}");
+    for (at, entry) in [&first, &second].into_iter().enumerate() {
+        main.app.click_at(&label, at);
+        let listing = entry.listing.id;
+        assert!(matches!(
+            main.commands().as_slice(),
+            [Command::JoinListing(id)] if *id == listing
+        ));
+    }
+    // One of the two hidden, the other is no longer marked.
+    main.app
+        .click_at(&format!("Hide #garden, owner {marked}"), 1);
+    main.hides("same fingerprint");
+}
+
+#[test]
+fn the_public_room_header_says_not_private() {
+    let main = Main::with(&["lina"]);
+    let garden = entry("#garden", ListingKind::Public, "sam", 1, true);
+    main.event(Event::Directory(vec![garden.clone()]));
+    main.event(Event::PublicRooms(vec![public_view(&garden, 3)]));
+    main.hides("Not private");
+    main.app.click(&format!(
+        "#garden, owner #{}, public room",
+        garden.listing.owner.fingerprint()
+    ));
+    main.shows(&["Not private", "3 present"]);
+}
+
+#[test]
+fn the_empty_lobby_explains_how_to_find_rooms() {
+    let main = Main::with(&["lina"]);
+    main.app.click("Lobby");
+    main.shows(&["No room is listed yet. Ask a contact, or paste someone's lobby address."]);
+}
+
+#[test]
+fn the_lobby_hides_an_entry_and_takes_a_pasted_address() {
+    let main = Main::with(&["lina"]);
+    let garden = entry("#garden", ListingKind::Public, "sam", 1, true);
+    main.event(Event::Directory(vec![garden.clone()]));
+    main.app.click("Lobby");
+    main.app
+        .click(&format!("Hide #garden, owner {}", key_of(&garden)));
+    main.hides("#garden");
+    // Hidden for the session: the next directory does not bring it back.
+    main.event(Event::Directory(vec![garden]));
+    main.hides("#garden");
+
+    main.app.click("Copy lobby address");
+    assert!(matches!(
+        main.commands().as_slice(),
+        [Command::CopyLobbyAddress]
+    ));
+
+    main.app.find("Lobby address").set_accessible_value("abc");
+    main.app.click("Paste address");
+    assert!(matches!(
+        main.commands().as_slice(),
+        [Command::PasteLobbyAddress(_)]
+    ));
+    main.event(Event::LobbyAddressUnreachable);
+    main.shows(&["No one answered at this address"]);
+    main.event(Event::LobbyAddressBusy);
+    main.shows(&["This address is busy"]);
+}
+
+#[test]
+fn list_create_and_ignore_ask_the_core() {
+    let main = talking();
+    main.say("/create -listed #club");
+    main.say("/create #garden");
+    assert!(matches!(
+        main.commands().as_slice(),
+        [
+            Command::CreateRoom {
+                name: club,
+                kind: RoomKind::Listed,
+            },
+            Command::CreateRoom {
+                name: garden,
+                kind: RoomKind::Public,
+            },
+        ] if club.to_string() == "#club" && garden.to_string() == "#garden"
+    ));
+    let lina = main.people[0].id;
+    main.say("/ignore lina");
+    assert!(matches!(main.commands().as_slice(), [Command::Ignore(who)] if *who == lina));
+    main.event(Event::Ignored(vec![lina]));
+    main.say("/unignore lina");
+    assert!(matches!(main.commands().as_slice(), [Command::Unignore(who)] if *who == lina));
+    main.say("/list");
+    main.shows(&["No room is listed yet."]);
+}
+
+#[test]
+fn the_staff_answers_requests_in_the_room_or_by_command() {
+    let main = Main::with(&["lina"]);
+    let (id, _) = main.family();
+    main.app.click("#family, private room");
+    main.commands();
+    let (sam, other) = (stranger(), stranger());
+    let request = |who| RequestView {
+        room: id,
+        who,
+        nick: nick("sam"),
+        at: Timestamp(START),
+    };
+    main.event(Event::Requests(vec![request(sam), request(other)]));
+
+    main.say("/admit sam");
+    assert!(main.commands().is_empty());
+    assert!(
+        main.notice()
+            .contains(&format!("sam#{}", sam.fingerprint()))
+    );
+    main.say(&format!("/admit sam {}", sam.fingerprint()));
+    main.say(&format!("/deny sam {}", other.fingerprint()));
+    assert!(matches!(
+        main.commands().as_slice(),
+        [
+            Command::Admit { room: a, who: x },
+            Command::Deny { room: b, who: y },
+        ] if *a == id && *b == id && *x == sam && *y == other
+    ));
+    main.app.click(&format!("Admit sam#{}", sam.fingerprint()));
+    main.app.click(&format!("Deny sam#{}", other.fingerprint()));
+    assert!(matches!(
+        main.commands().as_slice(),
+        [
+            Command::Admit { room: a, who: x },
+            Command::Deny { room: b, who: y },
+        ] if *a == id && *b == id && *x == sam && *y == other
+    ));
+}
+
+#[test]
+fn a_public_message_says_sending_and_never_stays_stuck() {
+    let main = Main::with(&["lina"]);
+    let garden = entry("#garden", ListingKind::Public, "sam", 1, true);
+    let view = public_view(&garden, 2);
+    let room = view.room;
+    main.event(Event::Directory(vec![garden.clone()]));
+    main.event(Event::PublicRooms(vec![view.clone()]));
+    let label = format!(
+        "#garden, owner #{}, public room",
+        garden.listing.owner.fingerprint()
+    );
+    main.app.click(&label);
+    main.commands();
+
+    main.say(&"a".repeat(301));
+    assert!(main.commands().is_empty());
+    assert!(
+        main.notice().contains("300 characters"),
+        "{}",
+        main.notice()
+    );
+
+    let me = main.me;
+    main.event(Event::Message(MessageView {
+        key: MessageKey {
+            author: me,
+            id: MessageId::random(),
+        },
+        room,
+        author: me,
+        sent_at: main.app.clock.wall(),
+        mode: MessageMode::Ephemeral(Lifetime::DEFAULT),
+        body: Body::Text("hello garden".into()),
+        state: MessageState::Pending,
+    }));
+    main.shows(&["Sending…"]);
+    main.hides("Delivered once a member is online");
+    // Left, then joined again: what was being sent is gone.
+    main.event(Event::PublicRooms(Vec::new()));
+    main.event(Event::PublicRooms(vec![view]));
+    main.app.click(&label);
+    main.hides("Sending…");
+    main.shows(&["not delivered"]);
+}
+
+#[test]
+fn a_flooder_is_banned_only_after_a_question() {
+    let main = Main::with(&["lina"]);
+    let garden = entry("#garden", ListingKind::Public, "sam", 1, true);
+    let view = public_view(&garden, 2);
+    let room = view.room;
+    main.event(Event::Directory(vec![garden.clone()]));
+    main.event(Event::PublicRooms(vec![view]));
+    main.app.click(&format!(
+        "#garden, owner #{}, public room",
+        garden.listing.owner.fingerprint()
+    ));
+    main.commands();
+    let mika = stranger();
+    main.event(Event::SuggestBan { room, who: mika });
+    assert!(main.commands().is_empty());
+    main.app.click("Suggest ban");
+    assert!(main.commands().is_empty());
+    main.app.click("Ban");
+    let shown = nick(&mika.fingerprint().to_string());
+    assert!(matches!(
+        main.commands().as_slice(),
+        [Command::ChangeRoom {
+            room: banned_from,
+            op: RoomOp::Ban { who, nick },
+        }] if *banned_from == room && *who == mika && *nick == shown
+    ));
+    main.event(Event::SlowDown { room });
+    assert_eq!(
+        main.notice(),
+        "Slow down: you'll be muted for 12 h if this continues"
+    );
+    main.event(Event::Muted {
+        room,
+        until: Timestamp(START + 12 * 3_600_000),
+    });
+    let placeholder = main.composer().accessible_placeholder_text().unwrap();
+    assert!(
+        placeholder.starts_with("You are muted in this room until "),
+        "{placeholder}"
+    );
+}
+
+#[test]
+fn a_public_author_is_banned_by_command_and_the_ignored_are_not_shown() {
+    let main = Main::with(&["lina"]);
+    let garden = entry("#garden", ListingKind::Public, "sam", 1, true);
+    let view = public_view(&garden, 2);
+    let room = view.room;
+    main.event(Event::Directory(vec![garden.clone()]));
+    main.event(Event::PublicRooms(vec![view]));
+    let label = format!(
+        "#garden, owner #{}, public room",
+        garden.listing.owner.fingerprint()
+    );
+    main.app.click(&label);
+    let mika = stranger();
+    main.event(Event::Message(received_in(room, mika, "buy now")));
+    main.shows(&["buy now"]);
+    main.commands();
+
+    main.say(&format!("/ban #{}", mika.fingerprint()));
+    let shown = nick(&mika.fingerprint().to_string());
+    assert!(matches!(
+        main.commands().as_slice(),
+        [Command::ChangeRoom {
+            room: banned_from,
+            op: RoomOp::Ban { who, nick },
+        }] if *banned_from == room && *who == mika && *nick == shown
+    ));
+
+    // What someone ignored wrote goes, and does not count as new.
+    main.event(Event::Ignored(vec![mika]));
+    main.hides("buy now");
+    main.app.click("lina, contact, offline");
+    main.event(Event::Message(received_in(room, mika, "buy again")));
+    // The label would end with "1 new".
+    main.app.find(&label);
+}
+
+/// kenji in #garden, where a stranger who calls themself `name` has written.
+fn with_a_namesake(main: &Main, name: &str, seed: u8) -> (RoomId, PublicIdentity) {
+    let garden = entry("#garden", ListingKind::Public, "yuki", 1, true);
+    let other = entry("#other", ListingKind::Public, name, seed, true);
+    let view = public_view(&garden, 2);
+    let room = view.room;
+    let who = other.listing.owner;
+    main.event(Event::Directory(vec![garden.clone(), other]));
+    main.event(Event::PublicRooms(vec![view]));
+    main.app.click(&format!(
+        "#garden, owner #{}, public room",
+        garden.listing.owner.fingerprint()
+    ));
+    main.event(Event::Message(received_in(room, who, "hello")));
+    main.commands();
+    (room, who)
+}
+
+#[test]
+fn ignore_never_falls_back_to_a_contact_on_an_ambiguous_name() {
+    let main = Main::with(&["sam"]);
+    let (room, first) = with_a_namesake(&main, "sam", 2);
+    let second = entry("#more", ListingKind::Public, "sam", 3, true);
+    main.event(Event::Directory(vec![
+        entry("#other", ListingKind::Public, "sam", 2, true),
+        second.clone(),
+    ]));
+    main.event(Event::Message(received_in(
+        room,
+        second.listing.owner,
+        "me too",
+    )));
+    main.commands();
+
+    main.say("/ignore sam");
+    assert!(main.commands().is_empty());
+    for who in [first, second.listing.owner] {
+        let key = who.fingerprint().to_string();
+        assert!(main.notice().contains(&key), "{}", main.notice());
+    }
+}
+
+#[test]
+fn a_public_author_with_a_contacts_name_is_asked_about() {
+    let main = Main::with(&["sam"]);
+    let (room, impostor) = with_a_namesake(&main, "sam", 2);
+    for command in [
+        "/ban sam",
+        "/mute sam",
+        "/op sam",
+        "/owner sam",
+        "/ignore sam",
+    ] {
+        main.say(command);
+        assert!(main.commands().is_empty(), "{command}");
+        let key = impostor.fingerprint().to_string();
+        assert!(main.notice().contains(&key), "{command}: {}", main.notice());
+    }
+    main.say(&format!("/ban sam#{}", impostor.fingerprint()));
+    assert!(matches!(
+        main.commands().as_slice(),
+        [Command::ChangeRoom { room: r, op: RoomOp::Ban { who, .. } }]
+            if *r == room && *who == impostor
+    ));
+}
+
+#[test]
+fn admit_and_deny_ask_when_the_name_is_a_contacts() {
+    let main = Main::with(&["sam"]);
+    let id = room_id(1);
+    let members = vec![member(main.me, "kenji", Role::Owner, true)];
+    main.event(Event::Rooms(vec![room(id, "#family", &main.me, members)]));
+    main.app.click("#family, private room");
+    main.commands();
+    let impostor = stranger();
+    main.event(Event::Requests(vec![RequestView {
+        room: id,
+        who: impostor,
+        nick: nick("sam"),
+        at: Timestamp(START),
+    }]));
+
+    for command in ["/admit sam", "/deny sam"] {
+        main.say(command);
+        assert!(main.commands().is_empty(), "{command}");
+        let key = format!("sam#{}", impostor.fingerprint());
+        assert!(main.notice().contains(&key), "{}", main.notice());
+    }
+    main.say(&format!("/admit sam#{}", impostor.fingerprint()));
+    assert!(matches!(
+        main.commands().as_slice(),
+        [Command::Admit { who, .. }] if *who == impostor
+    ));
+}
+
+#[test]
+fn the_owner_of_a_public_room_cannot_just_leave_it() {
+    let main = Main::with(&["lina"]);
+    let garden = entry("#garden", ListingKind::Public, "kenji", 1, true);
+    let mut view = public_view(&garden, 2);
+    view.owned = true;
+    main.event(Event::Directory(vec![garden.clone()]));
+    main.event(Event::PublicRooms(vec![view]));
+    main.app.click(&format!(
+        "#garden, owner #{}, public room",
+        garden.listing.owner.fingerprint()
+    ));
+    main.commands();
+
+    main.say("/part");
+    assert!(main.commands().is_empty());
+    assert!(main.notice().contains("/owner"), "{}", main.notice());
+
+    main.app.click("Leave the room");
+    main.shows(&["You own #garden", "/owner", "Stay in #garden"]);
+    // No button that could only fail.
+    main.hides("Leave #garden");
+    main.app.click("Stay in #garden");
+    assert!(main.commands().is_empty());
+}
+
+/// Tabs until a button that starts out below its list is brought inside it.
+#[track_caller]
+fn scrolls_to_the_focus(main: &Main, list: &str, labels: &[String]) {
+    let shown =
+        |label: &str| ElementHandle::find_by_accessible_label(&main.app.windows.app, label).next();
+    // What is clipped away is not found at all.
+    wait(1);
+    let hidden = labels.iter().find(|label| shown(label).is_none());
+    let hidden = hidden.expect("everything is on screen already");
+    let inside = || {
+        wait(1);
+        let list = main.app.find(list);
+        let (top, bottom) = (list.absolute_position().y, list.size().height);
+        shown(hidden).is_some_and(|row| {
+            let y = row.absolute_position().y;
+            y >= top - 1.0 && y + row.size().height <= top + bottom + 1.0
+        })
+    };
+    for _ in 0..200 {
+        main.app.key(Key::Tab);
+        if inside() {
+            return;
+        }
+    }
+    panic!("the keyboard never brings {hidden} into view");
+}
+
+#[test]
+fn the_keyboard_scrolls_the_lobby() {
+    let main = Main::with(&["lina"]);
+    let entries: Vec<_> = (1..=30)
+        .map(|i| entry(&format!("#room{i}"), ListingKind::Public, "sam", i, true))
+        .collect();
+    let labels: Vec<_> = (entries.iter())
+        .map(|e| format!("Join {}, owner {}", e.listing.name, key_of(e)))
+        .collect();
+    main.event(Event::Directory(entries));
+    main.app.click("Lobby");
+    scrolls_to_the_focus(&main, "Listed rooms", &labels);
+}
+
+#[test]
+fn the_keyboard_scrolls_the_requests() {
+    let main = Main::with(&["lina"]);
+    let (id, _) = main.family();
+    main.app.click("#family, private room");
+    let requests: Vec<_> = (0..12)
+        .map(|_| RequestView {
+            room: id,
+            who: stranger(),
+            nick: nick("noor"),
+            at: Timestamp(START),
+        })
+        .collect();
+    let labels: Vec<_> = (requests.iter())
+        .map(|r| format!("Deny noor#{}", r.who.fingerprint()))
+        .collect();
+    main.event(Event::Requests(requests));
+    scrolls_to_the_focus(&main, "Requests to enter", &labels);
+}
+
+#[test]
+fn join_says_when_the_name_is_also_a_room_of_the_other_kind() {
+    let main = talking();
+    let open = entry("#club", ListingKind::Public, "sam", 1, true);
+    let closed = entry("#club", ListingKind::Listed, "yuki", 2, true);
+    main.event(Event::Directory(vec![open.clone(), closed.clone()]));
+    for command in ["/join #club", "/knock #club"] {
+        main.say(command);
+        assert!(main.commands().is_empty(), "{command}");
+        for which in [&open, &closed] {
+            assert!(main.notice().contains(&key_of(which)), "{}", main.notice());
+        }
+    }
+    let prefix = open.listing.owner.fingerprint().to_string();
+    main.say(&format!("/join #club {prefix}"));
+    assert!(matches!(main.commands().as_slice(), [Command::Join { .. }]));
 }

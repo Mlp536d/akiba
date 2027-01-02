@@ -10,11 +10,14 @@ use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::identity::{Identity, PublicIdentity};
+use crate::listing::ListingId;
 use crate::{PROTOCOL_VERSION, SUPPORTED_VERSIONS};
 
 const MESSAGE_DOMAIN: &[u8] = b"akiba/msg/v1";
 const DIRECT_ROOM_DOMAIN: &[u8] = b"akiba/dm/v1";
 const PRIVATE_ROOM_DOMAIN: &[u8] = b"akiba/room/v1";
+const PUBLIC_ROOM_DOMAIN: &[u8] = b"akiba/public/v1";
+const LISTED_ROOM_DOMAIN: &[u8] = b"akiba/listed/v1";
 
 /// Maximum text size of a message, in UTF-8 bytes.
 pub const MAX_TEXT_BYTES: usize = 4096;
@@ -55,6 +58,25 @@ impl RoomId {
         let mut hasher = Sha256::new();
         hasher.update(PRIVATE_ROOM_DOMAIN);
         hasher.update(group_id);
+        RoomId(hasher.finalize().into())
+    }
+
+    /// Room of a public room: SHA-256("akiba/public/v1" || listing id).
+    pub fn public(listing: &ListingId) -> RoomId {
+        let mut hasher = Sha256::new();
+        hasher.update(PUBLIC_ROOM_DOMAIN);
+        hasher.update(listing.0);
+        RoomId(hasher.finalize().into())
+    }
+
+    /// What a knock's KeyPackage is bound to: the listing of a listed private
+    /// room, SHA-256("akiba/listed/v1" || listing id). The knocker does not
+    /// know the room's group; the room whose state carries this listing takes
+    /// it, no other room does.
+    pub fn listed(listing: &ListingId) -> RoomId {
+        let mut hasher = Sha256::new();
+        hasher.update(LISTED_ROOM_DOMAIN);
+        hasher.update(listing.0);
         RoomId(hasher.finalize().into())
     }
 }
@@ -204,6 +226,18 @@ impl Body {
     fn text_len(&self) -> usize {
         match self {
             Body::Text(s) | Body::Action(s) => s.len(),
+        }
+    }
+
+    /// Bytes of the text.
+    pub fn text_bytes(&self) -> usize {
+        self.text_len()
+    }
+
+    /// Characters (code points) of the text: what a public room bounds.
+    pub fn char_count(&self) -> usize {
+        match self {
+            Body::Text(s) | Body::Action(s) => s.chars().count(),
         }
     }
 }

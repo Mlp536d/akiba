@@ -82,8 +82,13 @@ struct Home<T> {
 
 impl<T: Transport + Clone> Home<T> {
     fn new(transport: T, name: &str) -> Home<T> {
+        // Made with its proof of work, as by `Runtime::create_profile`, in
+        // milliseconds.
+        akiba_proto::pow::fast_profile_work_for_tests();
         let dir = tempfile::tempdir().unwrap();
         let (store, profile) = Profile::create(dir.path(), nick(name), PASSWORD, FAST).unwrap();
+        let work = akiba_proto::pow::ProfileWork::solve(&profile.identity.public());
+        Profile::save_work(&store, &work).unwrap();
         let keys = OnionKeys::load_or_create(&store).unwrap();
         Home {
             dir,
@@ -1404,6 +1409,12 @@ async fn a_contact_that_lost_the_session_can_open_another() {
     let mut again = call(&transport, &noor, &seen.contact).await;
     let answer = next_frame(&mut again).await.body;
     assert!(matches!(answer, SessionBody::Sync { .. }));
+    // kenji, without a neighbour in the directory, gave the addresses it
+    // knows as the session opened (plan 5, task 11).
+    assert!(matches!(
+        next_frame(&mut first).await.body,
+        SessionBody::Mls(_)
+    ));
     // Silent for 61 s, the first one was asked for a pong.
     assert_eq!(next_frame(&mut first).await.body, SessionBody::Ping);
     assert_eq!(next_frame(&mut first).await.body, SessionBody::Close);
@@ -1555,8 +1566,9 @@ async fn a_message_deleted_before_it_left_is_not_sent() {
         let body = decode_frame(&frame).unwrap().body;
         sealed += usize::from(matches!(body, SessionBody::Mls(_)));
     }
-    // The deletion alone.
-    assert_eq!(sealed, 1);
+    // The deletion alone, besides the addresses of the directory kenji gives
+    // as the session opens, without a neighbour there (plan 5, task 11).
+    assert_eq!(sealed, 2);
 }
 
 // Remarks of the security review.
@@ -1695,6 +1707,7 @@ async fn opening_errors_are_told_apart() {
 
 #[test]
 fn a_created_profile_opens_with_its_password() {
+    akiba_proto::pow::fast_profile_work_for_tests();
     let dir = tempfile::tempdir().unwrap();
     let short = Runtime::create_profile(dir.path(), nick("kenji"), "short");
     assert_eq!(short, Err(UserError::PasswordTooShort));

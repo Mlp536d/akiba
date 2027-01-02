@@ -12,7 +12,7 @@ use akiba_core::events::{
 use akiba_core::framing::{read_frame, write_frame};
 use akiba_core::mesh::{AUTHOR_LIMIT, ROTATE_PERIOD};
 use akiba_core::room_link::{RoomClientAuth, RoomLink};
-use akiba_core::rooms::{RoomBook, RoomKeys, RoomStatus};
+use akiba_core::rooms::{RoomBook, RoomKeys, RoomKind, RoomStatus};
 use akiba_core::runtime::{Runtime, RuntimeHandle};
 use akiba_messages::clock::Clock;
 use akiba_mls::room::RoomGroup;
@@ -85,8 +85,13 @@ impl Home {
 
 impl<T: Transport + Clone, C: Clock + Clone + Send + 'static> Home<T, C> {
     fn with(transport: T, name: &str, clock: C) -> Home<T, C> {
+        // Made with its proof of work, as by `Runtime::create_profile`, in
+        // milliseconds.
+        akiba_proto::pow::fast_profile_work_for_tests();
         let dir = tempfile::tempdir().unwrap();
         let (store, profile) = Profile::create(dir.path(), nick(name), PASSWORD, FAST).unwrap();
+        let work = akiba_proto::pow::ProfileWork::solve(&profile.identity.public());
+        Profile::save_work(&store, &work).unwrap();
         OnionKeys::load_or_create(&store).unwrap();
         Home {
             dir,
@@ -219,7 +224,11 @@ impl<T: Transport + Clone, C: Clock + Clone + Send + 'static> Node<T, C> {
 
     async fn create_room(&mut self, name: &str) -> RoomId {
         let name = RoomName::parse(name).unwrap();
-        self.send(Command::CreateRoom(name.clone())).await;
+        self.send(Command::CreateRoom {
+            name: name.clone(),
+            kind: RoomKind::Unlisted,
+        })
+        .await;
         let view = self
             .wait("room created", |e| match e {
                 Event::Rooms(list) => list.iter().find(|r| r.name == name).cloned(),
@@ -1203,4 +1212,50 @@ async fn muting_someone_muted_for_longer_is_said_to_its_author() {
         })
         .await;
     assert!(ends.iter().all(|end| *end == Some(until)), "{ends:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_ignored_member_is_still_relayed_in_a_private_room() {
+    let (net, mut nodes, room) = room_of(&["lina", "sam", "yuki"]).await;
+    // sam comes back reaching lina only: yuki gets his messages through her.
+    let sam = nodes.remove(2).quit().await;
+    let others = [&nodes[0].home.transport, &nodes[2].home.transport];
+    for other in others {
+        net.set_apart(&sam.transport, other, true);
+    }
+    let mut sam = sam.start();
+    tokio::time::sleep(s(60)).await;
+    sam.say_in(room, MessageMode::Permanent, "first cup").await;
+    assert!(reads_within(&mut nodes[2], room, "first cup", s(120)).await);
+    assert!(reads_within(&mut nodes[1], room, "first cup", s(10)).await);
+    let who = sam.me();
+    nodes[1].send(Command::Ignore(who)).await;
+    nodes[1]
+        .wait("ignored", |e| match e {
+            Event::Ignored(list) => (list == &vec![who]).then_some(()),
+            _ => None,
+        })
+        .await;
+    sam.say_in(room, MessageMode::Permanent, "second cup").await;
+    assert!(
+        reads_within(&mut nodes[2], room, "second cup", s(120)).await,
+        "lina did not relay sam's message"
+    );
+    assert!(
+        !has_read(&mut nodes[1], room, "second cup", s(30)).await,
+        "lina was shown an ignored member's message"
+    );
+    // Nor is it in her history.
+    nodes[1].send(Command::ReadOlder { room }).await;
+    let older = nodes[1]
+        .wait("history", |e| match e {
+            Event::History {
+                room: r, messages, ..
+            } if *r == room => Some(messages.clone()),
+            _ => None,
+        })
+        .await;
+    assert!(older.iter().all(|m| m.author != who), "in lina's history");
+    drop(sam);
+    drop(nodes);
 }

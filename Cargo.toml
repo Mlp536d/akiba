@@ -40,3 +40,14 @@ opt-level = 3
 
 [profile.dev.package.ed25519-dalek]
 opt-level = 3
+
+# Equi-X proof of work in tests: solving is very slow without
+# optimisation. dynasmrt assembles each compiled HashX program.
+[profile.dev.package.equix]
+opt-level = 3
+
+[profile.dev.package.hashx]
+opt-level = 3
+
+[profile.dev.package.dynasmrt]
+opt-level = 3

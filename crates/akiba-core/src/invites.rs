@@ -264,6 +264,9 @@ enum Done {
     Entered,
 }
 
+/// What is kept of an invitation once over, to answer it the same way if it
+/// comes again. On purpose it holds no identifier nor name of the room: after
+/// a refusal, nothing here tells which room, maybe an invisible one, it was.
 #[derive(Clone, Serialize, Deserialize)]
 struct Finished {
     id: RoomInviteId,

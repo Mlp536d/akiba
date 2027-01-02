@@ -4,6 +4,7 @@ import { ListView, ScrollView } from "std-widgets.slint";
 import { Btn } from "button.slint";
 import { Field, Heading, Paragraph } from "form.slint";
 import { MemberRow, MembersColumn } from "members.slint";
+import { LobbyView, RoomBands } from "lobby.slint";
 import { ActionText, MessageText } from "message.slint";
 import { PhraseStep, PhraseView } from "phrase.slint";
 import { InvitationList, RoomPanelView } from "room.slint";
@@ -47,6 +48,8 @@ export struct MessageRow {
     // A change of the room: "sam joined, invited by kenji".
     notice: bool,
     pending: bool,
+    // Of a public room: its proof of work is being computed.
+    sending: bool,
     // It will not arrive.
     refused: bool,
     // One of the own permanent messages: it can be deleted for everyone.
@@ -75,6 +78,10 @@ export enum Asking {
 
 export global TalkView {
     in property <[RoomRow]> rooms;
+    // The public rooms joined, and whether the room on screen is one.
+    in property <[RoomRow]> public-rooms;
+    in property <bool> public-room;
+    callback open-public(int);
     in property <[ContactRow]> contacts;
     // No contact yet.
     in property <bool> alone: true;
@@ -105,6 +112,8 @@ export global TalkView {
     in property <bool> forgettable;
     in property <string> forget-question;
     in property <string> leave-question;
+    // False when leaving is refused: the question then says what to do instead.
+    in property <bool> may-leave: true;
     // The room takes ephemeral messages only: permanent is not a choice.
     in property <bool> mode-locked;
     // What the next message goes as: "Ephemeral 4 h", "Permanent".
@@ -344,6 +353,36 @@ export component SideColumn inherits VerticalLayout {
             }
         }
     }
+    if TalkView.public-rooms.length > 0: SectionTitle {
+        text: "PUBLIC ROOMS";
+        accessible-label: "Public rooms";
+    }
+    if TalkView.public-rooms.length > 0: public-list := ScrollView {
+        vertical-stretch: 0;
+        min-height: min(public-rows.preferred-height, 40px);
+        preferred-height: public-rows.preferred-height;
+        max-height: public-rows.preferred-height;
+        content-width: self.visible-width;
+        content-height: public-rows.preferred-height;
+        horizontal-scrollbar-policy: always-off;
+        accessible-role: AccessibleRole.list;
+        accessible-label: "Public rooms";
+        public-rows := VerticalLayout {
+            width: public-list.visible-width;
+            alignment: start;
+            for room[i] in TalkView.public-rooms: RoomItem {
+                room: room;
+                clicked => { TalkView.open-public(i); }
+                reached => {
+                    if self.y + public-list.content-y < 0px {
+                        public-list.content-y = -self.y;
+                    } else if self.y + self.height + public-list.content-y > public-list.visible-height {
+                        public-list.content-y = public-list.visible-height - self.y - self.height;
+                    }
+                }
+            }
+        }
+    }
     Text {
         text: "DIRECT";
         x: 12px;
@@ -390,6 +429,15 @@ export component SideColumn inherits VerticalLayout {
             text: "Create a room";
             underlined: true;
             clicked => { TalkView.open-create(); }
+        }
+    }
+    HorizontalLayout {
+        padding-left: 6px;
+        alignment: start;
+        Btn {
+            text: "Lobby";
+            underlined: true;
+            clicked => { LobbyView.open-lobby(); }
         }
     }
     HorizontalLayout {
@@ -458,7 +506,7 @@ component MessageItem inherits VerticalLayout {
         background: root.current || root.message.chosen ? Theme.current-bg : transparent;
         accessible-role: list-item;
         accessible-action-default => { root.chosen(); }
-        accessible-label: root.message.notice ? root.message.time + ": * " + root.message.text : (root.message.action ? "" : root.message.nick + ", ") + root.message.time + ", " + (root.message.permanent ? "permanent" : "ephemeral, " + root.message.left + " left") + ": " + (root.message.action ? "* " : "") + root.message.text + (root.message.pending ? ", pending" : "") + (root.message.refused ? ", not delivered" : "");
+        accessible-label: root.message.notice ? root.message.time + ": * " + root.message.text : (root.message.action ? "" : root.message.nick + ", ") + root.message.time + ", " + (root.message.permanent ? "permanent" : "ephemeral, " + root.message.left + " left") + ": " + (root.message.action ? "* " : "") + root.message.text + (root.message.pending ? ", pending" : "") + (root.message.sending ? ", Sending…" : "") + (root.message.refused ? ", not delivered" : "");
         HorizontalLayout {
             padding-left: 12px;
             padding-right: 16px;
@@ -509,8 +557,8 @@ component MessageItem inherits VerticalLayout {
                 font-size: root.font-size;
                 color: Theme.dim;
             }
-            if root.message.pending || root.message.refused: Text {
-                text: root.message.refused ? "not delivered" : "pending";
+            if root.message.pending || root.message.sending || root.message.refused: Text {
+                text: root.message.refused ? "not delivered" : root.message.sending ? "Sending…" : "pending";
                 font-size: 11px;
                 font-italic: true;
                 color: root.message.refused ? Theme.amber : Theme.dim;
@@ -569,6 +617,11 @@ export component ConversationScreen inherits VerticalLayout {
             vertical-alignment: center;
             overflow: elide;
         }
+        if TalkView.public-room: Text {
+            text: "Not private";
+            color: Theme.amber;
+            vertical-alignment: center;
+        }
         if !TalkView.room: Text {
             text: TalkView.key + " · " + (TalkView.online ? "online" : "offline");
             color: Theme.dim;
@@ -617,6 +670,7 @@ export component ConversationScreen inherits VerticalLayout {
             clicked => { TalkView.members-open = !TalkView.members-open; }
         }
     }
+    if TalkView.room: RoomBands { }
     if TalkView.room && RoomPanelView.menu != "" && TalkView.asking == Asking.nothing: VerticalLayout {
         padding: 12px;
         padding-top: 4px;
@@ -869,7 +923,7 @@ export component ConversationScreen inherits VerticalLayout {
         HorizontalLayout {
             alignment: start;
             spacing: 8px;
-            Btn {
+            if TalkView.may-leave: Btn {
                 text: "Leave " + TalkView.name;
                 framed: true;
                 pad-y: 4px;

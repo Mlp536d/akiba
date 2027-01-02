@@ -2,6 +2,7 @@ import { AboutWindow } from "about.slint";
 import { Btn } from "button.slint";
 import { ConversationScreen, CreateRoomPanel, SideColumn, TalkView } from "conversation.slint";
 import { Notice, Paragraph } from "form.slint";
+import { LobbyPanel, LobbyRow, LobbyView, RequestRow } from "lobby.slint";
 import { PhrasePanel, PhraseView } from "phrase.slint";
 import { CreateProfileScreen, UnlockScreen } from "profile.slint";
 import { ActionRow, InvitationRow, InvitePanel, RoomPanelView, RoomSettingsPanel } from "room.slint";
@@ -9,7 +10,7 @@ import { StatusBar } from "status.slint";
 import { AkibaWindow, Theme } from "theme.slint";
 import { BridgeOption, ConnectionScreen, TorScreen } from "tor.slint";
 
-export { AboutWindow, ActionRow, BridgeOption, InvitationRow, PhraseView, RoomPanelView, TalkView }
+export { AboutWindow, ActionRow, BridgeOption, InvitationRow, LobbyRow, LobbyView, PhraseView, RequestRow, RoomPanelView, TalkView }
 
 export enum Screen {
     // Before the profile is found, or after a failure: only the notice.
@@ -33,6 +34,21 @@ export component AppWindow inherits AkibaWindow {
     default-font-size: root.width < 1280px ? 13px : 14px;
 
     callback about-requested();
+
+    // Puts a text on the clipboard.
+    public function copy-text(text: string) {
+        clipboard.text = text;
+        clipboard.select-all();
+        clipboard.copy();
+        clipboard.text = "";
+    }
+
+    clipboard := TextInput {
+        width: 0px;
+        height: 0px;
+        visible: false;
+        accessible-role: none;
+    }
 
     in-out property <Screen> screen;
     // An error, for the screen shown.
@@ -59,7 +75,7 @@ export component AppWindow inherits AkibaWindow {
     in property <int> peers;
 
     // A panel takes the place of the conversation.
-    property <bool> covered: PhraseView.open || TalkView.creating || RoomPanelView.inviting || RoomPanelView.settings-open;
+    property <bool> covered: PhraseView.open || TalkView.creating || RoomPanelView.inviting || RoomPanelView.settings-open || LobbyView.open;
 
     property <bool> unlocked: root.screen == Screen.connection || root.screen == Screen.tor || root.screen == Screen.main;
 
@@ -229,6 +245,15 @@ export component AppWindow inherits AkibaWindow {
                                 x: 24px;
                                 y: 16px;
                                 width: content.column;
+                            }
+                        }
+                        if !PhraseView.open && LobbyView.open: Rectangle {
+                            vertical-stretch: 1;
+                            LobbyPanel {
+                                x: 24px;
+                                y: 16px;
+                                width: content.column;
+                                height: parent.height - 16px;
                             }
                         }
                         if !root.covered && TalkView.open: ConversationScreen {

@@ -1,0 +1,251 @@
+// The lobby, the list of the rooms anyone may find, and what a room asks its staff.
+// Names, topics and nicknames come from the network: drawn as they are, never as markup.
+
+import { ScrollView } from "std-widgets.slint";
+import { Btn } from "button.slint";
+import { Field, Heading, Notice, Paragraph } from "form.slint";
+import { Theme } from "theme.slint";
+
+export struct LobbyRow {
+    name: string,
+    // "Public" or "Private".
+    kind: string,
+    // "3 present", for a public room someone is in; else empty.
+    present: string,
+    topic: string,
+    // "sam#a3f9c2e1".
+    owner: string,
+    // "Online" or "offline".
+    state: string,
+    // "Join", "Ask to join", "Open" or "Asked".
+    action: string,
+    // What a screen reader says of the two buttons.
+    action-label: string,
+    hide-label: string,
+}
+
+export struct RequestRow {
+    // "sam#a3f9c2e1 asks to join."
+    text: string,
+    admit-label: string,
+    deny-label: string,
+}
+
+export global LobbyView {
+    in property <bool> open;
+    in property <[LobbyRow]> rows;
+    // What happened to the last address pasted.
+    in property <string> status;
+    // Of the room on screen, for its owner and moderators.
+    in property <[RequestRow]> requests;
+    // Someone flooding the room on screen: empty if nobody is.
+    in property <string> suggestion;
+    // The ban is asked about before it is proposed.
+    in-out property <bool> confirming;
+
+    callback open-lobby();
+    callback close();
+    callback act(int);
+    callback hide(int);
+    callback copy-address();
+    // Returns whether the text was taken.
+    callback paste-address(string) -> bool;
+    callback admit(int);
+    callback deny(int);
+    callback ban();
+    callback dismiss();
+}
+
+component LobbyEntry inherits VerticalLayout {
+    in property <LobbyRow> entry;
+    in property <int> index;
+
+    padding-top: 6px;
+    padding-bottom: 6px;
+    spacing: 2px;
+    HorizontalLayout {
+        spacing: 8px;
+        Text {
+            text: root.entry.name;
+            font-weight: 700;
+            color: Theme.fg;
+            overflow: elide;
+        }
+        Text {
+            text: root.entry.kind;
+            color: Theme.dim;
+        }
+        if root.entry.present != "": Text {
+            text: root.entry.present;
+            color: Theme.dim;
+        }
+        Text {
+            text: root.entry.state;
+            color: Theme.muted;
+            horizontal-stretch: 1;
+        }
+    }
+    if root.entry.topic != "": Text {
+        text: root.entry.topic;
+        color: Theme.dim;
+        overflow: elide;
+    }
+    HorizontalLayout {
+        spacing: 8px;
+        Text {
+            text: root.entry.owner;
+            color: Theme.muted;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            // A mark against a namesake is read whole.
+            wrap: word-wrap;
+        }
+        Btn {
+            text: root.entry.action;
+            label: root.entry.action-label;
+            framed: true;
+            clicked => { LobbyView.act(root.index); }
+        }
+        Btn {
+            text: "Hide";
+            label: root.entry.hide-label;
+            clicked => { LobbyView.hide(root.index); }
+        }
+    }
+    Rectangle {
+        height: 1px;
+        background: Theme.line;
+    }
+}
+
+export component LobbyPanel inherits VerticalLayout {
+    spacing: 8px;
+    padding-bottom: 12px;
+
+    HorizontalLayout {
+        Heading {
+            text: "Lobby";
+            horizontal-stretch: 1;
+        }
+        Btn {
+            text: "Close";
+            label: "Close the lobby";
+            clicked => { LobbyView.close(); }
+        }
+    }
+    if LobbyView.rows.length == 0: Paragraph {
+        text: "No room is listed yet. Ask a contact, or paste someone's lobby address.";
+    }
+    ScrollView {
+        vertical-stretch: 1;
+        content-width: self.visible-width;
+        content-height: list.preferred-height;
+        horizontal-scrollbar-policy: always-off;
+        accessible-role: AccessibleRole.list;
+        accessible-label: "Listed rooms";
+        list := VerticalLayout {
+            width: parent.visible-width;
+            alignment: start;
+            for entry[i] in LobbyView.rows: LobbyEntry {
+                entry: entry;
+                index: i;
+            }
+        }
+    }
+    Notice { text: LobbyView.status; }
+    address := Field {
+        label: "Lobby address";
+        bare: true;
+        placeholder: "Lobby address";
+        accepted => {
+            if LobbyView.paste-address(self.text) {
+                self.text = "";
+            }
+        }
+    }
+    HorizontalLayout {
+        spacing: 12px;
+        alignment: start;
+        Btn {
+            text: "Paste address";
+            framed: true;
+            clicked => {
+                if LobbyView.paste-address(address.text) {
+                    address.text = "";
+                }
+            }
+        }
+        Btn {
+            text: "Copy lobby address";
+            clicked => { LobbyView.copy-address(); }
+        }
+    }
+}
+
+// Above the messages of a room: who asks to enter, and who floods it.
+export component RoomBands inherits VerticalLayout {
+    if LobbyView.suggestion != "": VerticalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        padding-bottom: 6px;
+        spacing: 4px;
+        Paragraph {
+            text: LobbyView.confirming ? "Ban " + LobbyView.suggestion + " from this room?" : LobbyView.suggestion + " keeps writing after being silenced.";
+        }
+        HorizontalLayout {
+            spacing: 12px;
+            alignment: start;
+            if !LobbyView.confirming: Btn {
+                text: "Suggest ban";
+                framed: true;
+                clicked => { LobbyView.confirming = true; }
+            }
+            if LobbyView.confirming: Btn {
+                text: "Ban";
+                framed: true;
+                strong: true;
+                clicked => { LobbyView.ban(); }
+            }
+            Btn {
+                text: LobbyView.confirming ? "Keep" : "Ignore this warning";
+                clicked => { LobbyView.dismiss(); }
+            }
+        }
+    }
+    if LobbyView.requests.length > 0: ScrollView {
+        max-height: 96px;
+        preferred-height: min(requests.preferred-height, 96px);
+        content-width: self.visible-width;
+        content-height: requests.preferred-height;
+        horizontal-scrollbar-policy: always-off;
+        accessible-role: AccessibleRole.list;
+        accessible-label: "Requests to enter";
+        requests := VerticalLayout {
+            width: parent.visible-width;
+            alignment: start;
+            for request[i] in LobbyView.requests: HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 8px;
+                Text {
+                    text: request.text;
+                    color: Theme.fg;
+                    horizontal-stretch: 1;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                Btn {
+                    text: "Admit";
+                    label: request.admit-label;
+                    framed: true;
+                    clicked => { LobbyView.admit(i); }
+                }
+                Btn {
+                    text: "Deny";
+                    label: request.deny-label;
+                    clicked => { LobbyView.deny(i); }
+                }
+            }
+        }
+    }
+}

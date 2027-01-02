@@ -13,8 +13,9 @@ use akiba_proto::identity::Nick;
 use akiba_tor::problems::TorProblems;
 use akiba_tor::{BridgeConfig, BridgeKind, bridges};
 pub use akiba_ui_generated::{
-    AboutWindow, ActionRow, AppWindow, Asking, BridgeOption, ContactRow, InvitationRow, MemberRow,
-    MessageRow, PhraseStep, PhraseView, RoomPanelView, RoomRow, Screen, TalkView,
+    AboutWindow, ActionRow, AppWindow, Asking, BridgeOption, ContactRow, InvitationRow, LobbyRow,
+    LobbyView, MemberRow, MessageRow, PhraseStep, PhraseView, RequestRow, RoomPanelView, RoomRow,
+    Screen, TalkView,
 };
 use slint::{
     CloseRequestResponse, ComponentHandle, ModelRc, PlatformError, SharedString, Timer, TimerMode,
@@ -26,6 +27,7 @@ pub mod bridge;
 pub mod commands;
 mod conversations;
 pub mod flow;
+mod lobby;
 mod main_screen;
 mod password;
 mod phrase_panel;
@@ -175,11 +177,19 @@ fn wire_main(app: &AppWindow, main: &Rc<RefCell<MainScreen>>) {
             main.refresh(&app);
         }
     });
+    talk.on_open_public(at(weak(), MainScreen::open_public_at));
     talk.on_open_create(act(weak(), MainScreen::open_create));
     talk.on_close_create(act(weak(), MainScreen::close_create));
     talk.on_create_room(take(weak(), MainScreen::create_room));
     talk.on_forget(act(weak(), MainScreen::forget));
-    talk.on_leave(act(weak(), MainScreen::leave));
+    let (window, left) = (weak(), main.clone());
+    talk.on_leave(move || {
+        if let Some(app) = window.upgrade() {
+            let mut main = left.borrow_mut();
+            app.set_notice(main.leave().err().unwrap_or_default().into());
+            main.refresh(&app);
+        }
+    });
     talk.on_choose_mode(at(weak(), MainScreen::choose_mode));
     let (window, submitted) = (weak(), main.clone());
     talk.on_submit(move |line| {
@@ -225,6 +235,18 @@ fn wire_main(app: &AppWindow, main: &Rc<RefCell<MainScreen>>) {
     phrase.on_give_up(act(weak(), MainScreen::give_up_phrase));
     phrase.on_open_added(act(weak(), MainScreen::open_added));
 
+    let lobby = app.global::<LobbyView>();
+    lobby.on_open_lobby(act(weak(), MainScreen::open_lobby));
+    lobby.on_close(act(weak(), MainScreen::close_lobby));
+    lobby.on_act(at(weak(), MainScreen::enter_listed));
+    lobby.on_hide(at(weak(), MainScreen::hide_listed));
+    lobby.on_copy_address(act(weak(), MainScreen::copy_address));
+    lobby.on_paste_address(take(weak(), MainScreen::paste_address));
+    lobby.on_admit(at(weak(), MainScreen::admit_at));
+    lobby.on_deny(at(weak(), MainScreen::deny_at));
+    lobby.on_ban(act(weak(), MainScreen::ban_flooder));
+    lobby.on_dismiss(act(weak(), MainScreen::keep_flooder));
+
     let room = app.global::<RoomPanelView>();
     room.on_open_invite(act(weak(), MainScreen::open_invite));
     room.on_invite(at(weak(), MainScreen::invite_at));
@@ -235,6 +257,7 @@ fn wire_main(app: &AppWindow, main: &Rc<RefCell<MainScreen>>) {
     room.on_toggle_ephemeral(act(weak(), MainScreen::toggle_ephemeral));
     room.on_toggle_history(act(weak(), MainScreen::toggle_history));
     room.on_toggle_moderator_required(act(weak(), MainScreen::toggle_moderator_required));
+    room.on_toggle_listed(act(weak(), MainScreen::toggle_listed));
     room.on_set_max_lifetime(at(weak(), MainScreen::set_max_lifetime));
     room.on_save_topic(take(weak(), MainScreen::save_topic));
     room.on_unban(at(weak(), MainScreen::unban_at));

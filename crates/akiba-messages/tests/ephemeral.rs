@@ -459,3 +459,99 @@ fn a_lowered_room_limit_ends_held_messages_sooner_and_a_raised_one_never_later()
     assert_eq!(s.purge_expired(), 2, "the day-long one and the hour");
     assert!(s.get(&other_key).is_some());
 }
+
+#[test]
+fn the_work_of_an_ephemeral_message_lives_as_long_as_it() {
+    let (clock, mut s) = setup();
+    let work = akiba_proto::pow::Proofs::from_bytes(&[5; akiba_proto::pow::PROOFS_BYTES]);
+    let worked = msg(MessageMode::Ephemeral(Lifetime::H1), T);
+    let plain = SignedMessage::sign(
+        &Identity::from_secret_bytes(&[2u8; 32]),
+        ROOM,
+        T,
+        MessageMode::Ephemeral(Lifetime::H1),
+        Body::Text("hi".into()),
+    )
+    .unwrap();
+    assert_eq!(
+        s.insert_worked(worked.clone(), Lifetime::MAX, work),
+        Ok(InsertOutcome::Inserted)
+    );
+    s.insert(plain.clone()).unwrap();
+    assert_eq!(s.proofs(&worked.key()), Some(work));
+    assert_eq!(s.proofs(&plain.key()), None);
+    clock.advance(59 * MIN);
+    assert_eq!(s.proofs(&worked.key()), Some(work));
+    clock.advance(MIN);
+    assert_eq!(s.proofs(&worked.key()), None);
+    s.purge_expired();
+    assert_eq!(s.proofs(&worked.key()), None);
+}
+
+fn signed_at(seed: u8, room: RoomId, id: u16, sent_at: Timestamp) -> SignedMessage {
+    let identity = Identity::from_secret_bytes(&[seed; 32]);
+    let mut m = SignedMessage::sign(
+        &identity,
+        room,
+        sent_at,
+        MessageMode::Ephemeral(Lifetime::DEFAULT),
+        Body::Text(format!("cup {id}")),
+    )
+    .unwrap();
+    let mut bytes = [0u8; 16];
+    bytes[..2].copy_from_slice(&id.to_be_bytes());
+    m.message.id = MessageId(bytes);
+    m.signature = identity.sign(b"akiba/msg/v1", &m.message.signing_bytes());
+    m
+}
+
+#[test]
+fn a_full_room_makes_room_from_the_author_who_holds_the_most() {
+    let (_clock, mut s) = setup();
+    let at = |secs: u64| Timestamp(T.0 + secs * 1000);
+    // Author 1 holds three, author 2 two: the room holds five at most.
+    let heavy: Vec<SignedMessage> = (0..3)
+        .map(|n| signed_at(1, ROOM, n, at(n as u64)))
+        .collect();
+    for m in &heavy {
+        s.insert(m.clone()).unwrap();
+    }
+    s.insert(signed_at(2, ROOM, 10, T)).unwrap();
+    s.insert(signed_at(2, ROOM, 11, at(1))).unwrap();
+    // Another room is not counted.
+    s.insert(signed_at(3, RoomId([8u8; 32]), 20, T)).unwrap();
+    // Under the bound: nothing goes.
+    assert!(s.make_room(&ROOM, 6).is_empty());
+    // At it: the oldest of the heaviest goes, and only it.
+    assert_eq!(s.make_room(&ROOM, 5), vec![heavy[0].key()]);
+    assert_eq!(s.room_count(&ROOM), 4);
+    let ident = |seed: u8| Identity::from_secret_bytes(&[seed; 32]).public();
+    assert_eq!(s.author_count(&ROOM, &ident(1)), 2);
+    assert_eq!(s.len(), 5);
+    // Two each now: the oldest of the two goes first.
+    let gone = s.make_room(&ROOM, 4);
+    assert_eq!(gone, vec![signed_at(2, ROOM, 10, T).key()]);
+    // Still known: a replay is not taken again.
+    assert_eq!(
+        s.insert(heavy[0].clone()).unwrap(),
+        InsertOutcome::Duplicate
+    );
+}
+
+#[test]
+fn remove_author_forgets_only_their_messages_in_that_room() {
+    let (_clock, mut s) = setup();
+    let other = RoomId([8u8; 32]);
+    let theirs = signed_at(1, ROOM, 1, T);
+    s.insert(theirs.clone()).unwrap();
+    s.insert(signed_at(1, other, 2, T)).unwrap();
+    s.insert(signed_at(2, ROOM, 3, T)).unwrap();
+    let author = Identity::from_secret_bytes(&[1u8; 32]).public();
+    assert_eq!(s.remove_author(&ROOM, &author), vec![theirs.key()]);
+    assert_eq!(s.author_count(&ROOM, &author), 0);
+    assert_eq!(s.author_count(&other, &author), 1);
+    assert_eq!(s.room_count(&ROOM), 1);
+    assert_eq!(s.len(), 2);
+    assert!(s.remove_author(&ROOM, &author).is_empty());
+    assert_eq!(s.insert(theirs).unwrap(), InsertOutcome::Duplicate);
+}

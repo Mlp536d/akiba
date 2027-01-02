@@ -6,8 +6,13 @@
 //! Logs never hold a message, a phrase, a code, an address or who a contact is.
 
 mod contacts;
+mod directory;
 mod phrases;
+mod public;
+mod public_rooms;
+mod requests;
 mod rooms;
+mod work;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
@@ -24,6 +29,7 @@ use akiba_proto::deletion::SignedDeletion;
 use akiba_proto::identity::{Identity, Nick, PublicIdentity};
 use akiba_proto::message::{Body, MessageKey, MessageMode, RoomId, SignedMessage, Timestamp};
 use akiba_proto::phrase::{AbortReason, PhraseMsg};
+use akiba_proto::pow::ProfileWork;
 use akiba_proto::session::{
     SessionBody, SessionFrame, claimed_identity, decode_frame, encode_frame,
 };
@@ -42,12 +48,12 @@ use tokio::task::JoinSet;
 use tokio::time::MissedTickBehavior;
 use tracing::{debug, info, warn};
 
-use crate::contacts::{ContactBook, OnionKeys};
+use crate::contacts::{ContactBook, IgnoreList, OnionKeys};
 use crate::events::{
     CancelReason, Command, ContactView, Event, ExchangeId, ExchangeOutcome, MessageState,
     MessageView, PhraseText, Target, UserError,
 };
-use crate::framing::{FrameCryptoError, FrameKeys, FrameOpener, FrameSealer};
+use crate::framing::{FrameCryptoError, FrameKeys, FrameOpener, FrameSealer, MAX_FRAME};
 use crate::handshake::{
     Event as Step, HandshakeError, InviteId, IssuerHandshake, JoinerHandshake, MyCard, NewContact,
     Outcome, PhraseInvites,
@@ -56,13 +62,15 @@ use crate::invites::Invites;
 use crate::link::{Link, Task};
 use crate::outbox::Outbox;
 use crate::phrase::{PHRASE_KDF, PHRASE_TTL, Phrase, PhraseKeys};
+use crate::public_link::{PublicLink, PublicServerAuth};
 use crate::room_link::{RoomClientAuth, RoomLink, RoomServerAuth};
-use crate::rooms::RoomBook;
+use crate::rooms::{RoomBook, RoomKind};
 use crate::session::{
     Admission, AuthStep, ClientAuth, DmSession, Env, RATE_PERIOD, ServerAuth, SessionError,
     SessionOut, SessionRegistry,
 };
 use crate::settings::{self, change_connection, load_connection, save_connection};
+use work::WorkSlot;
 
 /// Drives the sessions, the deadlines and the calls.
 const TICK: Duration = Duration::from_secs(1);
@@ -120,21 +128,29 @@ impl Runtime {
         Ok(EncryptedStore::exists(dir)?)
     }
 
-    /// Slow on purpose (Argon2id), like [`Runtime::open`]: not on the interface
-    /// thread.
+    /// Slow on purpose (Argon2id, then the profile's proof of work, about a
+    /// minute), like [`Runtime::open`]: not on the interface thread. A profile
+    /// closed before its work is sealed computes it at its next opening.
     pub fn create_profile(dir: &Path, nick: Nick, password: &str) -> Result<(), UserError> {
-        Profile::create(dir, nick, password, KdfParams::PROFILE_DEFAULT)?;
+        let (store, profile) = Profile::create(dir, nick, password, KdfParams::PROFILE_DEFAULT)?;
+        let work = ProfileWork::solve(&profile.identity.public());
+        Profile::save_work(&store, &work)?;
         Ok(())
     }
 
     /// Before the transport starts: an open profile keeps a second Akiba out of the
-    /// directory, whose Tor files the transport cleans.
+    /// directory, whose Tor files the transport cleans. A profile without its
+    /// proof of work starts computing it in the background.
     pub fn open(dir: &Path, password: &str) -> Result<OpenProfile, UserError> {
         let (store, profile) = Profile::unlock(dir, password)?;
+        let store = Arc::new(store);
+        let work = WorkSlot::load_or_compute(&store, profile.identity.public())?;
         Ok(OpenProfile {
             store,
             profile,
             contact_quota: Quota::CONTACT,
+            work,
+            hasty: false,
         })
     }
 }
@@ -142,12 +158,34 @@ impl Runtime {
 /// An unlocked profile, not online yet.
 #[derive(Debug)]
 pub struct OpenProfile {
-    store: EncryptedStore,
+    store: Arc<EncryptedStore>,
     profile: Profile,
     contact_quota: Quota,
+    work: WorkSlot,
+    /// Sends at once in a public room, past its rate: only tests flood.
+    hasty: bool,
 }
 
 impl OpenProfile {
+    /// The profile's proof of work; `None` while it is computed in the
+    /// background (plan 5, decision 13).
+    pub fn profile_work(&self) -> Option<ProfileWork> {
+        self.work.get()
+    }
+
+    /// For tests: the profile as if its proof of work were still computed.
+    #[cfg(feature = "test-hooks")]
+    pub fn forget_profile_work_for_tests(&mut self) {
+        self.work = WorkSlot::default();
+    }
+
+    /// For tests: the app sends at once in a public room, never waiting for
+    /// its rate nor refusing its repeats, as a spammer's would.
+    #[cfg(feature = "test-hooks")]
+    pub fn send_without_waiting_for_tests(&mut self) {
+        self.hasty = true;
+    }
+
     /// For tests: the space for the permanent messages of each contact, otherwise
     /// [`Quota::CONTACT`]. 200 MB take long to fill.
     pub fn set_contact_quota(&mut self, quota: Quota) {
@@ -189,11 +227,16 @@ impl OpenProfile {
             store,
             profile,
             contact_quota,
+            // A computation under way seals the work on its own.
+            work,
+            hasty,
         } = self;
         let book = ContactBook::load(&store)?;
+        let ignored = IgnoreList::load(&store)?;
         finish_erases(&store, &book, clock.wall())?;
         drop_older_queues(&store, &profile.identity, &book, clock.wall())?;
         let rooms = RoomBook::load(&store)?;
+        let public_rooms = public_rooms::PublicRooms::load(&store, Duration::ZERO)?;
         let room_invites = Invites::load(&store)?;
         let keys = OnionKeys::load_or_create(&store)?;
         let own = keys.service.address();
@@ -201,6 +244,7 @@ impl OpenProfile {
         let authorized = book.authorized(probe).map_err(|_| UserError::Internal)?;
         transport.set_client_key(&own, Some(&keys.probe))?;
         let service = transport.launch(&keys.service, Some(&authorized.keys()))?;
+        let public = public::PublicService::new()?;
 
         let transport = Arc::new(transport);
         let (inbox, messages) = mpsc::channel(CHANNEL);
@@ -218,6 +262,7 @@ impl OpenProfile {
                 profile,
                 store,
                 book,
+                ignored,
                 ephemeral: EphemeralStore::new(clock.clone()),
                 outbox: Outbox::new(),
                 clock,
@@ -229,6 +274,8 @@ impl OpenProfile {
             service: Some(service),
             service_retry: Duration::ZERO,
             onion: keys.service,
+            public,
+            directory: directory::DirectoryRun::new(Duration::ZERO),
             probe,
             access_stale: false,
             shown: HashSet::new(),
@@ -252,13 +299,19 @@ impl OpenProfile {
             room_clocks: HashSet::new(),
             room_arrivals: HashMap::new(),
             joining_services: HashMap::new(),
+            public_rooms,
+            work,
+            hasty,
+            requests: requests::RequestRun::default(),
             writers: JoinSet::new(),
             inbox,
             out: VecDeque::from([Event::Bridges(bridges)]),
             _helpers: helpers,
         };
         core.sync_access();
+        core.launch_public(core.now());
         core.open_rooms(rooms);
+        core.open_public_rooms();
         core.show_everything();
         let (commands, received) = mpsc::channel(CHANNEL);
         let (sender, events) = mpsc::channel(CHANNEL);
@@ -284,6 +337,31 @@ enum Inbox<S> {
     RoomServiceDown(RoomId),
     /// The end of the call to this member of the room.
     RoomCalled(RoomId, PublicIdentity, u64, Result<S, ConnectError>),
+    /// Someone reached the public service.
+    PublicCaller(S),
+    PublicServiceDown,
+    /// The end of the call to this peer of the directory.
+    DirectoryCalled(OnionAddress, u64, Result<S, ConnectError>),
+    /// The work of a listing of this node, for this draft.
+    ListingWork(akiba_proto::listing::ListingId, u64, akiba_proto::pow::Work),
+    /// A call to someone present in a public room: the room, who, at which
+    /// address, the call's number.
+    PublicRoomCalled(
+        akiba_proto::listing::ListingId,
+        PublicIdentity,
+        OnionAddress,
+        u64,
+        Result<S, ConnectError>,
+    ),
+    /// The work of an own message of a public room is done.
+    MessageWork(
+        akiba_proto::listing::ListingId,
+        Box<akiba_proto::public::PublicMessage>,
+    ),
+    /// The work of the own knock with this number.
+    KnockWork(u64, akiba_proto::pow::Work),
+    /// The end of the request call with this number: a knock or an admission.
+    RequestCalled(u64, Result<S, ConnectError>),
 }
 
 type Sender<T> = mpsc::Sender<Inbox<<T as Transport>::Stream>>;
@@ -370,8 +448,10 @@ fn drop_older_queues(
 /// The profile and what is kept in memory beside it.
 struct Local<C: Clock + Clone> {
     profile: Profile,
-    store: EncryptedStore,
+    store: Arc<EncryptedStore>,
     book: ContactBook,
+    /// Those whose messages are never shown (`/ignore`).
+    ignored: IgnoreList,
     ephemeral: EphemeralStore<C>,
     outbox: Outbox,
     clock: C,
@@ -517,6 +597,15 @@ enum Stage {
     /// This side reached a member's service for a room.
     RoomOutgoing(RoomId, Box<RoomClientAuth>, PublicIdentity),
     RoomLinked(RoomId, PublicIdentity, Box<RoomLink>),
+    /// Someone reached the public service, and has not opened its link yet.
+    PublicIncoming(Box<PublicServerAuth>),
+    PublicLinked(Box<PublicLink>),
+    /// This side called someone present in a public room.
+    PublicOutgoing(
+        akiba_proto::listing::ListingId,
+        PublicIdentity,
+        Box<crate::public_link::PublicClientAuth>,
+    ),
 }
 
 /// A phrase exchange, on either side.
@@ -622,6 +711,8 @@ struct Core<T: Transport, C: Clock + Clone> {
     service: Option<T::Service>,
     service_retry: Duration,
     onion: OnionIdentity,
+    public: public::PublicService,
+    directory: directory::DirectoryRun,
     probe: ClientAuthPublic,
     /// The transport does not have the current keys yet.
     access_stale: bool,
@@ -662,6 +753,13 @@ struct Core<T: Transport, C: Clock + Clone> {
     /// Events the interface has not taken yet.
     out: VecDeque<Event>,
     _helpers: [Task; 2],
+    public_rooms: public_rooms::PublicRooms,
+    /// The profile's work, once done: given in attendances.
+    work: WorkSlot,
+    /// Sends past the rate of a public room: tests only.
+    hasty: bool,
+    /// The knocks, sent and received, in memory only.
+    requests: requests::RequestRun,
 }
 
 async fn accept<S: OnionService>(service: &mut Option<S>) -> Option<S::Stream> {
@@ -744,14 +842,53 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
                 to: Target::Room(room),
                 mode,
                 body,
-            } => self.send_to_room(room, mode, body)?,
+            } => match self.public_rooms.listing_of(&room) {
+                Some(id) => self.send_public_message(id, mode, body)?,
+                None => self.send_to_room(room, mode, body)?,
+            },
             Command::SetMode { conversation, mode } => self.set_mode(conversation, mode)?,
-            Command::CreateRoom(name) => self.create_room(name)?,
+            Command::CreateRoom {
+                name,
+                kind: RoomKind::Public,
+            } => self.create_public_room(name),
+            Command::CreateRoom {
+                name,
+                kind: RoomKind::Listed,
+            } => self.create_room(name, Some(*crate::random::<32>()))?,
+            Command::CreateRoom { name, .. } => self.create_room(name, None)?,
+            Command::Knock { name, owner } => self.knock(name, owner)?,
+            Command::KnockListing(id) => self.knock_listing(id)?,
+            Command::Admit { room, who } => self.admit(room, who)?,
+            Command::Deny { room, who } => self.deny(room, who)?,
+            Command::Join { name, owner } => self.join_public(name, owner)?,
+            Command::JoinListing(id) => self.join_listing(id)?,
             Command::Invite { room, who } => self.invite(room, who)?,
             Command::AnswerInvite { id, accept } => self.answer_invite(id, accept)?,
-            Command::ChangeRoom { room, op } => self.change_room(room, op)?,
-            Command::Mute { room, who } => self.mute_in_room(room, who)?,
-            Command::LeaveRoom(room) => self.leave_room(room)?,
+            Command::ChangeRoom { room, op } => match self.public_rooms.listing_of(&room) {
+                Some(id) => self.change_public(id, op)?,
+                // A listed room goes under a fresh identifier of its owner.
+                None if matches!(op, akiba_proto::room::RoomOp::Listed(Some(_))) => {
+                    self.list_private(room)?
+                }
+                None if matches!(op, akiba_proto::room::RoomOp::Listed(None)) => {
+                    self.unlist_private(room)?
+                }
+                None => self.change_room(room, op)?,
+            },
+            Command::Mute { room, who } => match self.public_rooms.listing_of(&room) {
+                Some(id) => self.mute_public(id, who)?,
+                None => self.mute_in_room(room, who)?,
+            },
+            Command::Ignore(who) => self.ignore(who)?,
+            Command::Unignore(who) => {
+                if self.local.ignored.unignore(&self.local.store, &who)? {
+                    self.show_ignored();
+                }
+            }
+            Command::LeaveRoom(room) => match self.public_rooms.listing_of(&room) {
+                Some(id) => self.leave_public(id)?,
+                None => self.leave_room(room)?,
+            },
             Command::ForgetRoom(room) => self.forget_room(room)?,
             Command::SetNick(nick) => {
                 self.local.profile.set_nick(&self.local.store, nick)?;
@@ -780,6 +917,11 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
                     let contact = self.contact_of(&room)?;
                     self.local.older(&contact, room)?
                 };
+                let me = self.local.me();
+                let ignored = &self.local.ignored;
+                let messages = (messages.into_iter())
+                    .filter(|m| m.author == me || !ignored.contains(&m.author))
+                    .collect();
                 self.out.push_back(Event::History {
                     room,
                     messages,
@@ -794,6 +936,8 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
                 self.out
                     .push_back(Event::Bridges(bridges.map(BridgeConfig::kind)));
             }
+            Command::CopyLobbyAddress => self.copy_lobby_address(),
+            Command::PasteLobbyAddress(text) => self.paste_lobby_address(&text)?,
             // Handled by `run`.
             Command::Quit => {}
         }
@@ -815,6 +959,18 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
             Inbox::RoomCalled(room, who, call, stream) => {
                 self.on_room_called(room, who, call, stream);
             }
+            Inbox::PublicCaller(stream) => self.on_public_caller(stream),
+            Inbox::PublicServiceDown => self.on_public_service_down(),
+            Inbox::DirectoryCalled(peer, call, stream) => {
+                self.on_directory_called(peer, call, stream);
+            }
+            Inbox::ListingWork(id, number, work) => self.on_listing_work(id, number, work),
+            Inbox::PublicRoomCalled(room, who, peer, number, stream) => {
+                self.on_public_room_called(room, who, peer, number, stream);
+            }
+            Inbox::MessageWork(room, message) => self.on_message_work(room, *message),
+            Inbox::KnockWork(number, work) => self.on_knock_work(number, work),
+            Inbox::RequestCalled(number, stream) => self.on_request_called(number, stream),
         }
     }
 
@@ -827,6 +983,9 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         if self.service.is_none() && now >= self.service_retry {
             self.relaunch(now);
         }
+        self.tick_public(now);
+        self.tick_directory(now);
+        self.tick_public_rooms(now);
         let late: Vec<u64> = self
             .connections
             .iter()
@@ -851,6 +1010,7 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
             }
         }
         self.tick_rooms();
+        self.tick_requests();
         self.place_calls(now);
     }
 
@@ -898,9 +1058,26 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
     // Connections.
 
     fn connect(&mut self, stream: T::Stream, keep: Option<Arc<Task>>) -> (u64, Link) {
+        self.connect_within(stream, keep, MAX_FRAME)
+    }
+
+    /// As [`Core::connect`], reading no frame longer than `max`.
+    fn connect_within(
+        &mut self,
+        stream: T::Stream,
+        keep: Option<Arc<Task>>,
+        max: usize,
+    ) -> (u64, Link) {
         let id = self.new_id();
         let wrap = move |frame| Inbox::Frame(id, frame);
-        let link = Link::open(stream, self.inbox.clone(), wrap, &mut self.writers, keep);
+        let link = Link::open(
+            stream,
+            self.inbox.clone(),
+            wrap,
+            &mut self.writers,
+            keep,
+            max,
+        );
         (id, link)
     }
 
@@ -1016,6 +1193,15 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
             Stage::RoomLinked(room, who, room_link) => {
                 self.on_room_frame(id, link, deadline, room, who, room_link, frame);
             }
+            Stage::PublicIncoming(auth) => {
+                self.on_public_incoming(id, link, deadline, auth, frame);
+            }
+            Stage::PublicLinked(public_link) => {
+                self.on_public_frame(id, link, public_link, frame);
+            }
+            Stage::PublicOutgoing(room, who, auth) => {
+                self.on_public_outgoing(id, link, deadline, (room, who, auth), frame);
+            }
         }
     }
 
@@ -1024,7 +1210,12 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
             return;
         };
         match connection.stage {
-            Stage::Incoming(_) | Stage::Session(_) => {}
+            Stage::Incoming(_) | Stage::Session(_) | Stage::PublicIncoming(_) => {}
+            Stage::PublicLinked(_) => {
+                self.directory_link_over(id);
+                self.public_room_link_over(id);
+            }
+            Stage::PublicOutgoing(room, who, _) => self.on_public_outgoing_deadline(room, who),
             Stage::Outgoing(_, contact) => self.call_ended(contact),
             Stage::Exchange(exchange) => {
                 let silent = exchange.silent_caller_of();

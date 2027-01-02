@@ -12,6 +12,7 @@ cargo-fuzz = true
 [workspace]
 
 [dependencies]
+akiba-core = { path = "../crates/akiba-core" }
 akiba-mls = { path = "../crates/akiba-mls" }
 akiba-proto = { path = "../crates/akiba-proto" }
 libfuzzer-sys = "0.4.13"
@@ -76,6 +77,34 @@ bench = false
 [[bin]]
 name = "room_frame"
 path = "fuzz_targets/room_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "public_body"
+path = "fuzz_targets/public_body.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "listing"
+path = "fuzz_targets/listing.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "public_op"
+path = "fuzz_targets/public_op.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "request"
+path = "fuzz_targets/request.rs"
 test = false
 doc = false
 bench = false

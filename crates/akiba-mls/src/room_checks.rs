@@ -16,7 +16,7 @@ use openmls_traits::crypto::OpenMlsCrypto;
 
 use crate::MlsError;
 use crate::card::{
-    BINDING_EXTENSION, CARD_EXTENSION, MemberCard, STATE_EXTENSION, check_binding, leaf_card,
+    BINDING_EXTENSION, CARD_EXTENSION, MemberCard, STATE_EXTENSION, check_binding_in, leaf_card,
 };
 use crate::checks::{
     ProposalKind, Refusal, TreeView, check_key_package, check_new_leaf, check_tree,
@@ -467,7 +467,7 @@ fn check_proposals(
             if check_key_package(key_package)? != *who {
                 return Err(Refusal::WrongProposals.into());
             }
-            check_binding(key_package, room_of(group)?)?;
+            check_binding_in(key_package, room_of(group)?, state)?;
             leaf_card(key_package.leaf_node())?;
             check_not_in_table(who, state)?;
             check_not_in_tree(who, &TreeView::from_tree(&group.export_ratchet_tree())?)?;

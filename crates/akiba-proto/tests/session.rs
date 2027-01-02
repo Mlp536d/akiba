@@ -5,12 +5,13 @@ use akiba_proto::message::{
     Body, Lifetime, MessageId, MessageKey, MessageMode, RoomId, SignedMessage, Timestamp,
 };
 use akiba_proto::phrase::MAX_KEY_PACKAGE_BYTES;
+use akiba_proto::public::OnionKey;
 use akiba_proto::room::{MAX_MEMBERS, RoomName};
 use akiba_proto::room_link::{self, RoomBody};
 use akiba_proto::session::{
-    DmPayload, MAX_MLS_BYTES, MAX_PAYLOAD_BYTES, MAX_SESSION_FRAME_BYTES, MAX_WELCOME_PIECE_BYTES,
-    MAX_WELCOME_PIECES, RoomInviteId, SessionBody, SessionFrame, claimed_identity, decode_frame,
-    decode_payload, encode_frame, encode_payload,
+    DmPayload, MAX_LOBBY_PEERS, MAX_MLS_BYTES, MAX_PAYLOAD_BYTES, MAX_SESSION_FRAME_BYTES,
+    MAX_WELCOME_PIECE_BYTES, MAX_WELCOME_PIECES, RoomInviteId, SessionBody, SessionFrame,
+    claimed_identity, decode_frame, decode_payload, encode_frame, encode_payload,
 };
 use akiba_proto::wire::WireError;
 use akiba_proto::{PROTOCOL_VERSION, SESSION_VERSIONS, SUPPORTED_VERSIONS, phrase};
@@ -192,6 +193,43 @@ fn room_invitation_payloads_out_of_bounds_are_refused() {
     }
 }
 
+/// A public address: an Ed25519 point, as the transport takes.
+fn onion(n: u8) -> OnionKey {
+    OnionKey::from_bytes(&identity(n).public().to_bytes()).unwrap()
+}
+
+fn lobby_peers(count: usize) -> DmPayload {
+    DmPayload::LobbyPeers((0..count).map(|n| onion(n as u8 + 1)).collect())
+}
+
+#[test]
+fn lobby_peers_carry_8_addresses_at_most() {
+    assert_eq!(MAX_LOBBY_PEERS, 8);
+    for count in [0, 1, MAX_LOBBY_PEERS] {
+        let payload = lobby_peers(count);
+        let bytes = encode_payload(&payload);
+        assert!(decode_payload(&bytes).unwrap() == payload);
+        assert!(decode_payload(&[&bytes[..], &[0]].concat()) == Err(WireError::TrailingBytes));
+        assert!(decode_payload(&bytes[..bytes.len() - 1]).is_err());
+    }
+    let nine = encode_payload(&lobby_peers(MAX_LOBBY_PEERS + 1));
+    assert!(decode_payload(&nine) == Err(WireError::Malformed));
+    // Bytes that are no point of the curve are no address.
+    let off_curve = (2..=255u8)
+        .map(|n| {
+            let mut bytes = [0u8; 32];
+            bytes[0] = n;
+            bytes
+        })
+        .find(|bytes| OnionKey::from_bytes(bytes).is_none())
+        .unwrap();
+    let mut bad = encode_payload(&lobby_peers(1)).to_vec();
+    let at = bad.len() - 32;
+    bad[at..].copy_from_slice(&off_curve);
+    assert!(decode_payload(&bad).is_err());
+    assert!(!lobby_peers(1).is_room());
+}
+
 #[test]
 fn debug_shows_no_content() {
     for frame in frames() {
@@ -204,6 +242,8 @@ fn debug_shows_no_content() {
         assert!(!text.contains("tanuki"), "{text}");
         assert!(text.len() < 60, "{text}");
     }
+    let text = format!("{:?}", lobby_peers(MAX_LOBBY_PEERS));
+    assert_eq!(text, "LobbyPeers(8)");
 }
 
 proptest! {
@@ -239,6 +279,20 @@ proptest! {
         let at = at.index(bytes.len());
         bytes[at] = byte;
         let _ = decode_payload(&bytes);
+    }
+
+    #[test]
+    fn changed_lobby_peers_never_panic(
+        count in 0..=MAX_LOBBY_PEERS + 1,
+        at in any::<prop::sample::Index>(),
+        byte in any::<u8>(),
+    ) {
+        let mut bytes = encode_payload(&lobby_peers(count)).to_vec();
+        let at = at.index(bytes.len());
+        bytes[at] = byte;
+        if let Ok(DmPayload::LobbyPeers(peers)) = decode_payload(&bytes) {
+            prop_assert!(peers.len() <= MAX_LOBBY_PEERS);
+        }
     }
 }
 

@@ -8,22 +8,27 @@ use akiba_messages::permanent::PermanentError;
 use akiba_mls::MlsError;
 use akiba_mls::checks::Refusal;
 use akiba_proto::identity::{Fingerprint, Nick, PublicIdentity};
-use akiba_proto::message::{Body, MessageError, MessageKey, MessageMode, RoomId, Timestamp};
+use akiba_proto::listing::ListingId;
+use akiba_proto::message::{
+    Body, Lifetime, MessageError, MessageKey, MessageMode, RoomId, Timestamp,
+};
 use akiba_proto::phrase::AbortReason;
 use akiba_proto::room::{Ban, OpRecord, OpRefusal, Role, RoomName, RoomOp, RoomSettings, Topic};
 use akiba_proto::session::RoomInviteId;
 use akiba_store::profile::ProfileError;
 use akiba_store::store::StoreError;
 use akiba_tor::{
-    BootstrapProgress, BridgeConfig, BridgeError, BridgeKind, Reachability, TransportError,
+    BootstrapProgress, BridgeConfig, BridgeError, BridgeKind, OnionAddress, Reachability,
+    TransportError,
 };
 use zeroize::Zeroizing;
 
 use crate::contacts::ContactError;
+use crate::directory::Entry;
 use crate::handshake::InviteId;
 use crate::invites::InviteError;
 use crate::phrase::{PhraseError, VerificationCode};
-use crate::rooms::{RoomError, RoomStatus};
+use crate::rooms::{RoomError, RoomKind, RoomStatus};
 use crate::session::SessionError;
 
 /// A contact phrase as typed or shown. Wiped on drop, hidden in `Debug`.
@@ -48,6 +53,35 @@ impl From<String> for PhraseText {
 impl fmt::Debug for PhraseText {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("PhraseText(..)")
+    }
+}
+
+/// A text pasted as a public address, as it came. Hidden in `Debug`: an
+/// address says where someone is.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PastedAddress(String);
+
+impl PastedAddress {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<String> for PastedAddress {
+    fn from(text: String) -> PastedAddress {
+        PastedAddress(text)
+    }
+}
+
+impl From<&str> for PastedAddress {
+    fn from(text: &str) -> PastedAddress {
+        PastedAddress(text.to_owned())
+    }
+}
+
+impl fmt::Debug for PastedAddress {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PastedAddress(..)")
     }
 }
 
@@ -91,8 +125,47 @@ pub enum Command {
         conversation: RoomId,
         mode: MessageMode,
     },
-    /// A new private room, with this profile as its owner, alone in it.
-    CreateRoom(RoomName),
+    /// A new room, with this profile as its owner, alone in it. Public: listed
+    /// in the directory at once, its listing signed with its work (plan 5).
+    /// Unlisted: a private room. Listed: a private room too, listed in the
+    /// directory by its name, its topic and its owner alone: whoever wants in
+    /// knocks ([`Command::Knock`]).
+    CreateRoom {
+        name: RoomName,
+        kind: RoomKind,
+    },
+    /// Enters the public room `name` of the directory; `owner`: the one whose
+    /// fingerprint starts so, when several rooms have this name (answered by
+    /// [`UserError::AmbiguousRoom`] otherwise).
+    Join {
+        name: RoomName,
+        owner: Option<Fingerprint>,
+    },
+    /// Enters the public room of this listing of the directory: the one the
+    /// interface shows, whatever other rooms bear its name and fingerprint.
+    JoinListing(ListingId),
+    /// Asks to enter the listed private room `name` of the directory, at its
+    /// owner or a moderator online; `owner` as for [`Command::Join`]. Shown
+    /// there as an [`Event::Requests`] line; nothing comes back on a refusal.
+    Knock {
+        name: RoomName,
+        owner: Option<Fingerprint>,
+    },
+    /// [`Command::Knock`] at the room of this listing, as
+    /// [`Command::JoinListing`] aims a join.
+    KnockListing(ListingId),
+    /// Lets in the person `who` of an [`Event::Requests`] line for `room`, as
+    /// owner or moderator of it: added as by an invitation, not made a
+    /// contact.
+    Admit {
+        room: RoomId,
+        who: PublicIdentity,
+    },
+    /// Drops the request of `who` for `room`: nothing is sent.
+    Deny {
+        room: RoomId,
+        who: PublicIdentity,
+    },
     /// Invites a contact into a room; as owner or moderator only.
     Invite {
         room: RoomId,
@@ -114,6 +187,11 @@ pub enum Command {
         room: RoomId,
         who: PublicIdentity,
     },
+    /// Hides everything `who` writes, everywhere, kept in the profile; in a
+    /// public room their messages are not relayed either. In a private room
+    /// they are relayed still: the room needs every member.
+    Ignore(PublicIdentity),
+    Unignore(PublicIdentity),
     /// Asks to leave; another member commits it.
     LeaveRoom(RoomId),
     /// Erases a room this profile is no longer in, its messages included.
@@ -144,6 +222,15 @@ pub enum Command {
     /// From now on and at the next starts; `None` for a direct connection. Answered
     /// by [`Event::Bridges`].
     UseBridges(Option<BridgeConfig>),
+    /// Answered by [`Event::LobbyAddress`]: the address of this session's
+    /// public service, to give to someone who knows none ("Copy lobby
+    /// address").
+    CopyLobbyAddress,
+    /// An address given by someone, to reach the directory through it ("Paste
+    /// address"). One that does not read is told [`UserError::InvalidLobbyAddress`];
+    /// one that does not answer, [`Event::LobbyAddressUnreachable`]. Another
+    /// one pasted meanwhile replaces it: nothing waits for it.
+    PasteLobbyAddress(PastedAddress),
     /// The event channel closes once the profile is closed.
     Quit,
 }
@@ -180,6 +267,10 @@ pub struct RoomView {
     pub name: RoomName,
     pub topic: Topic,
     pub settings: RoomSettings,
+    /// What "Listed in the lobby" shows: for the owner, whether this profile
+    /// is the one listing the room (not so after `/owner`, until it lists it
+    /// again); for the others, what the settings say.
+    pub on_lobby: bool,
     pub status: RoomStatus,
     /// `None` once out of the room.
     pub my_role: Option<Role>,
@@ -249,6 +340,75 @@ pub struct MessageView {
     pub state: MessageState,
 }
 
+/// A public room this profile is in.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PublicRoomView {
+    pub listing: ListingId,
+    /// Where its messages go: [`RoomId::public`] of its listing.
+    pub room: RoomId,
+    pub name: RoomName,
+    pub topic: Topic,
+    pub owner: PublicIdentity,
+    /// This profile is that owner: it cannot just leave.
+    pub owned: bool,
+    /// It takes messages: its owner or a moderator is online.
+    pub open: bool,
+    /// Those present, as their attendances say, this profile included.
+    pub present: usize,
+    /// The longest an ephemeral message lives in it, as its settings say.
+    pub max_lifetime: Lifetime,
+    /// Its settings take no permanent message.
+    pub ephemeral_only: bool,
+}
+
+/// Neither its name nor its owner.
+impl fmt::Debug for PublicRoomView {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PublicRoomView")
+            .field("open", &self.open)
+            .field("present", &self.present)
+            .finish()
+    }
+}
+
+/// A request to enter a listed private room, waiting at its owner or a
+/// moderator: one per person, an hour at most.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RequestView {
+    pub room: RoomId,
+    pub who: PublicIdentity,
+    /// As the knocker gave it: not checked against anything.
+    pub nick: Nick,
+    pub at: Timestamp,
+}
+
+/// Neither who nor the nick.
+impl fmt::Debug for RequestView {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RequestView")
+            .field("at", &self.at)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A knock of this profile, waiting: there is no answer to a refusal, so it
+/// goes after an hour.
+#[derive(Clone, PartialEq, Eq)]
+pub struct KnockView {
+    pub listing: ListingId,
+    pub name: RoomName,
+    pub sent_at: Timestamp,
+}
+
+/// Not the name of the room.
+impl fmt::Debug for KnockView {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KnockView")
+            .field("sent_at", &self.sent_at)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Why a phrase issued here was cancelled without the person asking.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CancelReason {
@@ -273,6 +433,9 @@ pub enum Event {
     /// The bridges in use, at the start and after every change.
     Bridges(Option<BridgeKind>),
     Reachability(Reachability),
+    /// The address of this session's public service, once it is up: drawn for
+    /// the session, and the one others find it at ("Copy lobby address").
+    PublicAddress(OnionAddress),
     PhraseCreated {
         id: InviteId,
         phrase: PhraseText,
@@ -365,8 +528,53 @@ pub enum Event {
     },
     /// Nothing more comes of this invitation, on either side.
     RoomInviteOver(RoomInviteId),
+    /// The directory of listed rooms, at most once a second, whenever what it
+    /// shows changed: rooms, whether they are open, who announces them.
+    Directory(Vec<Entry>),
+    /// The public rooms this profile is in, whenever what it shows changed.
+    PublicRooms(Vec<PublicRoomView>),
+    /// The answer to [`Command::CopyLobbyAddress`]: this session's public
+    /// address, to put in the clipboard. Displayed in full, it is the text
+    /// [`Command::PasteLobbyAddress`] takes.
+    LobbyAddress(OnionAddress),
+    /// Nobody answered at the address pasted last, or not as a session of
+    /// Akiba: say [`NO_ONE_ANSWERED`], and let the person paste another.
+    LobbyAddressUnreachable,
+    /// The session at the address pasted last has all the links it takes:
+    /// say [`ADDRESS_BUSY`], and let the person paste another.
+    LobbyAddressBusy,
+    /// This profile reached its rate in a public room: its next messages
+    /// wait. Say [`crate::spam::SLOW_DOWN`].
+    SlowDown {
+        room: RoomId,
+    },
+    /// The owner or a moderator muted this profile in a public room, until
+    /// then.
+    Muted {
+        room: RoomId,
+        until: Timestamp,
+    },
+    /// `who`, silenced here for flooding, still writes in a public room this
+    /// profile moderates: offer to ban them. Never done without a person.
+    SuggestBan {
+        room: RoomId,
+        who: PublicIdentity,
+    },
+    /// The requests to enter the listed rooms this profile runs, whenever
+    /// they change.
+    Requests(Vec<RequestView>),
+    /// The knocks of this profile still waiting, whenever they change.
+    Knocks(Vec<KnockView>),
+    /// Those this profile ignores, at start and whenever it changes.
+    Ignored(Vec<PublicIdentity>),
     Error(UserError),
 }
+
+/// What to show on [`Event::LobbyAddressUnreachable`].
+pub const NO_ONE_ANSWERED: &str = "No one answered at this address";
+/// What to show on [`Event::LobbyAddressBusy`].
+pub const ADDRESS_BUSY: &str =
+    "This address is busy: paste another one, or try again in a few minutes";
 
 /// One case per message shown to the person. Details stay out: they could name
 /// an address or a contact.
@@ -458,6 +666,40 @@ pub enum UserError {
     /// was sent.
     #[error("Closed: no owner or moderator online")]
     RoomClosed,
+    /// The proof of work of the profile is still being computed (about a
+    /// minute, once): nothing was sent to a public room meanwhile.
+    #[error("Your profile is still being prepared: try again in a minute")]
+    ProfileWorkPending,
+    /// Several public rooms of the directory have this name: say which, by
+    /// the fingerprint of its owner.
+    #[error("Several rooms have this name")]
+    AmbiguousRoom(Vec<Entry>),
+    /// No public room of the directory has this name, or none can be reached.
+    #[error("No such room in the lobby")]
+    NoSuchRoom,
+    /// The owner of a public room hands it over before leaving it.
+    #[error("You own this room: hand it over with /owner before leaving it")]
+    OwnerCannotLeave,
+    /// Leaving now would lose the handover, or the listing that names the new
+    /// owner.
+    #[error("Nobody has the handover yet: try leaving again in a minute")]
+    HandoverPending,
+    /// Three knocks at this room, or eight in all, wait already.
+    #[error("Your requests to enter wait already: try again later")]
+    TooManyKnocks,
+    /// Nobody of this identity asks to enter this room.
+    #[error("No such request")]
+    NoSuchRequest,
+    /// As many admissions as can be sent at once wait already for their
+    /// commit or their delivery.
+    #[error("Too many admissions are on their way: try again in a minute")]
+    TooManyAdmissions,
+    /// The room's listing is not its owner's any more, after a transfer:
+    /// whoever knocked expects the former owner's room, and is not let in.
+    #[error(
+        "This room is no longer listed by its owner: nobody can be let in until the owner lists it again"
+    )]
+    NotListedByOwner,
     /// Muted in this room by its owner or a moderator: nothing was sent. The
     /// interface says until when, by its own clock.
     #[error("You are muted in this room")]
@@ -466,6 +708,22 @@ pub enum UserError {
     /// a mute is never shortened.
     #[error("Already muted for longer")]
     AlreadyMuted,
+    /// A pasted text that is not a public address of Akiba.
+    #[error("This is not a lobby address")]
+    InvalidLobbyAddress,
+    #[error("This is your own lobby address")]
+    OwnLobbyAddress,
+    /// The same text as the previous one, within a minute: the room would
+    /// refuse it.
+    #[error("You just sent this")]
+    Repeated,
+    /// Too many messages wait for the rate of the room already.
+    #[error("Slow down: too many messages are waiting")]
+    TooManyWaiting,
+    #[error("You cannot ignore yourself")]
+    CannotIgnoreYourself,
+    #[error("You ignore too many people already")]
+    IgnoreListFull,
 }
 
 impl From<StoreError> for UserError {
@@ -541,6 +799,7 @@ impl From<ContactError> for UserError {
             ContactError::Full { max_contacts } => UserError::ContactsFull { max: max_contacts },
             ContactError::KeyInUse => UserError::Internal,
             ContactError::Damaged => UserError::ProfileDamaged,
+            ContactError::IgnoreListFull => UserError::IgnoreListFull,
             ContactError::Store(e) => e.into(),
             ContactError::Mls(e) => e.into(),
         }
@@ -603,9 +862,11 @@ impl From<RoomError> for UserError {
             RoomError::Store(e) => e.into(),
             RoomError::RoomClosed => UserError::RoomClosed,
             RoomError::Muted { until } => UserError::Muted { until },
-            RoomError::Unstaged | RoomError::TooFast | RoomError::Broken | RoomError::Chain(_) => {
-                UserError::Internal
-            }
+            RoomError::Unstaged
+            | RoomError::TooFast
+            | RoomError::Broken
+            | RoomError::Chain(_)
+            | RoomError::NotTheListing => UserError::Internal,
         }
     }
 }

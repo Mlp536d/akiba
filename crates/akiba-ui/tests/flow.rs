@@ -138,7 +138,10 @@ impl App {
     }
 }
 
+/// The nick of the profile each test makes. Its proof of work, made with it,
+/// then takes milliseconds.
 fn nick() -> Nick {
+    akiba_proto::pow::fast_profile_work_for_tests();
     Nick::parse("kenji").unwrap()
 }
 

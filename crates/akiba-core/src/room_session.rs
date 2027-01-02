@@ -119,8 +119,13 @@ const RENEWAL_RETRY: Duration = Duration::from_secs(60);
 const BLOCKED_TIMEOUT: Duration = Duration::from_secs(60);
 /// One presence per author is taken, and passed on, in this time at most.
 const PRESENCE_PACE: Duration = Duration::from_secs(PRESENCE_PERIOD.as_secs() / 2);
-/// The kind of every room so far: private, never listed.
-const KIND: RoomKind = RoomKind::Unlisted;
+/// The kind of a private room: listed in the lobby while its state says so.
+fn kind(state: &RoomState) -> RoomKind {
+    match state.settings.listed {
+        Some(_) => RoomKind::Listed,
+        None => RoomKind::Unlisted,
+    }
+}
 
 /// What the caller must do or show.
 // Kept unboxed: handled one at a time.
@@ -716,7 +721,7 @@ impl RoomHub {
             .map(|(_, heard)| heard.presence.presence.at.min(now))
             .chain(self.required_at)
             .max();
-        rooms::is_open(state, KIND, last, now)
+        rooms::is_open(state, kind(state), last, now)
     }
 
     /// Until when this member is muted here, if it is at `now`.
@@ -2599,7 +2604,7 @@ impl RoomHub {
             .chain(self.state().owner)
             .collect();
         self.presences.retain(|who, _| staff.contains(who));
-        if !rooms::needs_presence(self.state(), KIND) || !staff.contains(&self.me()) {
+        if !rooms::needs_presence(self.state(), kind(self.state())) || !staff.contains(&self.me()) {
             return;
         }
         let now = env.clock.mono();
@@ -2620,7 +2625,7 @@ impl RoomHub {
         let Some(peer) = self.links.get(key).map(|l| l.peer) else {
             return;
         };
-        if !rooms::needs_presence(self.state(), KIND) {
+        if !rooms::needs_presence(self.state(), kind(self.state())) {
             return;
         }
         let wall = env.clock.wall();

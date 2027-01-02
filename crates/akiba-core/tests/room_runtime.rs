@@ -13,7 +13,7 @@ use akiba_core::events::{
 };
 use akiba_core::framing::{read_frame, write_frame};
 use akiba_core::room_link::RoomClientAuth;
-use akiba_core::rooms::{FormerRoom, RoomBook, RoomKeys, RoomStatus};
+use akiba_core::rooms::{FormerRoom, RoomBook, RoomKeys, RoomKind, RoomStatus};
 use akiba_core::runtime::{Runtime, RuntimeHandle};
 use akiba_messages::clock::{Clock, SystemClock};
 use akiba_messages::permanent::PermanentLog;
@@ -87,8 +87,13 @@ impl Home {
 
 impl<T: Transport + Clone, C: Clock + Clone + Send + 'static> Home<T, C> {
     fn with(transport: T, name: &str, clock: C) -> Home<T, C> {
+        // Made with its proof of work, as by `Runtime::create_profile`, in
+        // milliseconds.
+        akiba_proto::pow::fast_profile_work_for_tests();
         let dir = tempfile::tempdir().unwrap();
         let (store, profile) = Profile::create(dir.path(), nick(name), PASSWORD, FAST).unwrap();
+        let work = akiba_proto::pow::ProfileWork::solve(&profile.identity.public());
+        Profile::save_work(&store, &work).unwrap();
         OnionKeys::load_or_create(&store).unwrap();
         Home {
             dir,
@@ -221,7 +226,11 @@ impl<T: Transport + Clone, C: Clock + Clone + Send + 'static> Node<T, C> {
 
     async fn create_room(&mut self, name: &str) -> RoomId {
         let name = RoomName::parse(name).unwrap();
-        self.send(Command::CreateRoom(name.clone())).await;
+        self.send(Command::CreateRoom {
+            name: name.clone(),
+            kind: RoomKind::Unlisted,
+        })
+        .await;
         let view = self
             .wait("room created", |e| match e {
                 Event::Rooms(list) => list.iter().find(|r| r.name == name).cloned(),
