@@ -820,3 +820,109 @@ async fn forgetting_a_listed_room_erases_its_salt() {
     let dir = kenji.stop().await;
     assert!(!keeps_salt(&dir, &room));
 }
+
+/// kenji's listed `#tea` with lina in it as a moderator, then in her hands:
+/// `/owner`.
+async fn tea_handed_to_lina(kenji: &mut Node, lina: &mut Node, room: RoomId) {
+    bring_in(kenji, lina, room).await;
+    kenji
+        .command(Command::ChangeRoom {
+            room,
+            op: RoomOp::Op(lina.me),
+        })
+        .await;
+    let lina_mod = move |n: &Node| {
+        n.room_in()
+            .is_some_and(|r| r.my_role == Some(Role::Moderator))
+    };
+    assert!(
+        wait_first(&mut [&mut *lina, &mut *kenji], s(120), lina_mod).await,
+        "not op"
+    );
+    kenji
+        .command(Command::ChangeRoom {
+            room,
+            op: RoomOp::Transfer(lina.me),
+        })
+        .await;
+    let handed = |n: &Node| n.room_in().is_some_and(|r| r.my_role == Some(Role::Owner));
+    assert!(
+        wait_first(&mut [&mut *lina, &mut *kenji], s(120), handed).await,
+        "not handed"
+    );
+    let former = |n: &Node| {
+        n.room_in()
+            .is_some_and(|r| r.my_role == Some(Role::Moderator))
+    };
+    assert!(wait_first(&mut [&mut *kenji, &mut *lina], s(120), former).await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn after_a_transfer_the_former_owner_lists_no_more() {
+    let net = MemNetwork::new();
+    let clock = TokioClock(Instant::now());
+    let mut kenji = Node::start(net.transport(), "kenji", clock.clone()).await;
+    let mut lina = Node::start(net.transport(), "lina", clock.clone()).await;
+    let mut yuki = Node::start(net.transport(), "yuki", clock).await;
+    yuki.command(paste(&kenji.public)).await;
+    befriend(&mut kenji, &mut lina).await;
+    let room = listed_tea(&mut kenji).await;
+    let online = |n: &Node| n.entry("#tea").is_some_and(|e| e.online);
+    assert!(
+        wait_all(&mut [&mut yuki], s(300), online).await,
+        "not listed"
+    );
+    tea_handed_to_lina(&mut kenji, &mut lina, room).await;
+    // Nobody announces the room any more: offline until lina lists it.
+    let offline = |n: &Node| n.directory.iter().all(|e| !e.online);
+    let limit = PRESENCE_TIMEOUT + s(120);
+    assert!(
+        wait_first(&mut [&mut yuki, &mut kenji, &mut lina], limit, offline).await,
+        "still online"
+    );
+    tokio::time::sleep(s(120)).await;
+    yuki.drain();
+    assert!(yuki.directory.iter().all(|e| !e.online), "online again");
+    let dir = kenji.stop().await;
+    assert!(!keeps_salt(&dir, &room), "the former owner keeps his salt");
+    lina.quit().await;
+    yuki.quit().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn after_a_transfer_a_knock_is_not_admitted() {
+    let net = MemNetwork::new();
+    let clock = TokioClock(Instant::now());
+    let mut kenji = Node::start(net.transport(), "kenji", clock.clone()).await;
+    let mut lina = Node::start(net.transport(), "lina", clock.clone()).await;
+    let mut sam = Node::start(net.transport(), "sam", clock).await;
+    sam.command(paste(&kenji.public)).await;
+    befriend(&mut kenji, &mut lina).await;
+    let room = listed_tea(&mut kenji).await;
+    let online = |n: &Node| n.entry("#tea").is_some_and(|e| e.online);
+    assert!(
+        wait_all(&mut [&mut sam], s(300), online).await,
+        "not listed"
+    );
+    sam.command(knock_tea(Some(&kenji))).await;
+    let sam_me = sam.me;
+    let asked = move |n: &Node| n.requests.iter().any(|r| r.who == sam_me);
+    assert!(wait_first(&mut [&mut kenji, &mut sam], s(120), asked).await);
+    tea_handed_to_lina(&mut kenji, &mut lina, room).await;
+    let members = kenji.room_in().unwrap().members.len();
+    // kenji, no longer the owner, may not let sam in: no Add.
+    kenji.command(Command::Admit { room, who: sam.me }).await;
+    assert_eq!(kenji.error().await, Some(UserError::NotListedByOwner));
+    tokio::time::sleep(s(120)).await;
+    for node in [&mut kenji, &mut lina, &mut sam] {
+        node.drain();
+    }
+    assert!(kenji.requests.is_empty(), "the request is dropped");
+    assert_eq!(kenji.room_in().unwrap().members.len(), members);
+    assert_eq!(lina.room_in().unwrap().members.len(), members);
+    assert!(sam.room_in().is_none());
+    assert!(sam.errors.is_empty(), "{:?}", sam.errors);
+    kenji.quit().await;
+    lina.quit().await;
+    sam.quit().await;
+}

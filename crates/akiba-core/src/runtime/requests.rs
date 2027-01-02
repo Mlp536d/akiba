@@ -165,8 +165,19 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         erase_salt(&self.local.store, room)
     }
 
-    /// Lists the listed rooms owned here, announces those moderated here, and
-    /// lets the others go: at each tick, after any change of their states.
+    /// Whether the current owner of `room` is the lister of `id`: by its salt
+    /// kept here, or by the listing this node holds.
+    fn listed_by_owner(&self, room: &RoomId, state: &RoomState, id: &ListingId) -> bool {
+        let own = self.requests.salts.get(room).copied().flatten();
+        let held = (self.directory.book().listing(id)).map(|s| s.listing.salt);
+        (own.into_iter().chain(held)).any(|salt| pure::is_listed_by_owner(state, id, &salt))
+    }
+
+    /// Lists the listed rooms owned here, announces those moderated here
+    /// while their owner lists them, and lets the others go: at each tick,
+    /// after any change of their states. A salt kept here for a room owned by
+    /// someone else now, after a transfer, is erased: only the current owner
+    /// lists (rule 4), and the room stays offline until it lists it again.
     fn sync_listed_rooms(&mut self) {
         let me = self.local.me();
         let rooms: Vec<(RoomId, RoomState)> = (self.active_states())
@@ -178,22 +189,31 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
             let Some(id) = state.settings.listed else {
                 continue;
             };
-            if !is_staff(&state, &me) {
-                continue;
-            }
-            listed.insert(id);
             let store = &self.local.store;
             let salt = *(self.requests.salts)
                 .entry(room)
                 .or_insert_with(|| load_salt(store, &room));
-            match salt {
-                Some(salt) if ListingId::derive(&me, &salt) == id => {
+            let mine = salt.filter(|salt| ListingId::derive(&me, salt) == id);
+            let owner = state.owner == Some(me);
+            if mine.is_some() && !owner && self.forget_salt(&room).is_err() {
+                debug!("salt of a former listing not erased");
+            }
+            if !is_staff(&state, &me) {
+                continue;
+            }
+            match mine {
+                Some(salt) if owner => {
+                    listed.insert(id);
                     let staff = pure::listed_staff(&state, &me);
                     let (name, topic) = (state.name, state.topic);
                     self.list_room(salt, ListingKind::Listed, name, topic, staff);
                 }
-                // Listed by another: this node announces what its lister signs.
-                _ => self.announce_room(id),
+                // Listed by its owner: this node announces what it signs.
+                _ if self.listed_by_owner(&room, &state, &id) => {
+                    listed.insert(id);
+                    self.announce_room(id);
+                }
+                _ => {}
             }
         }
         let gone: Vec<ListingId> = (self.requests.listed)
@@ -531,6 +551,16 @@ impl<T: Transport, C: Clock + Clone + Send + 'static> Core<T, C> {
         let knock = self.requests.pending.take(&listing, &who);
         self.show_requests();
         let knock = knock.ok_or(UserError::NoSuchRequest)?;
+        // The knocker takes only a room of the listing's owner: after a
+        // transfer, the Add would leave a member who never comes in. The
+        // request is dropped, as by a denial, and nothing is sent.
+        let state = (self.active_states())
+            .find(|(id, _)| *id == room)
+            .map(|(_, state)| state.clone())
+            .ok_or(UserError::NoSuchRequest)?;
+        if !self.listed_by_owner(&room, &state, &listing) {
+            return Err(UserError::NotListedByOwner);
+        }
         let admitted = Admitted {
             reply_to: knock.reply_to,
             reply_key: knock.reply_key,

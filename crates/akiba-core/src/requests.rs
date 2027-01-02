@@ -272,6 +272,13 @@ pub fn is_room_knocked_at(state: &RoomState, listing: &ListingId, owner: &Public
     state.settings.listed == Some(*listing) && state.owner == Some(*owner)
 }
 
+/// Whether the current owner of the room of `state` is the lister of
+/// `listing`, whose salt is `salt`: a listed room is listed only by its
+/// owner (rule 4), and a knocker takes only a room of the listing's owner.
+pub fn is_listed_by_owner(state: &RoomState, listing: &ListingId, salt: &[u8; 32]) -> bool {
+    (state.owner).is_some_and(|owner| ListingId::derive(&owner, salt) == *listing)
+}
+
 /// Who the listing of a listed room names besides its lister, `lister`: those
 /// whose beacons keep it open, the owner of its state if it is someone else,
 /// then its moderators. Never its members, nor how many they are.

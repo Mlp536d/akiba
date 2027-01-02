@@ -669,6 +669,12 @@ pub enum UserError {
     /// commit or their delivery.
     #[error("Too many admissions are on their way: try again in a minute")]
     TooManyAdmissions,
+    /// The room's listing is not its owner's any more, after a transfer:
+    /// whoever knocked expects the former owner's room, and is not let in.
+    #[error(
+        "This room is no longer listed by its owner: nobody can be let in until the owner lists it again"
+    )]
+    NotListedByOwner,
     /// Muted in this room by its owner or a moderator: nothing was sent. The
     /// interface says until when, by its own clock.
     #[error("You are muted in this room")]
